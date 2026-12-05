@@ -41,7 +41,9 @@ use std::sync::Mutex;
 
 use crate::clip::ClipInstance;
 use crate::descriptor::{ClipDescriptor, EffectDescriptor};
+#[cfg(test)]
 use crate::image::Image;
+use crate::image::ImageBacking;
 use crate::instance::{Instance, OfxRectD, RenderScale};
 use crate::property::PropertySet;
 use crate::suites::{status, tag};
@@ -87,10 +89,50 @@ pub struct ImageEffectSuiteV1 {
 	pub image_memory_unlock: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
-/// Live image table: produced by clipGetImage (props address -> strong reference; the sole owner,
-/// clipReleaseImage removes it and thereby releases — mirroring HS's get/release pairing).
-static LIVE_IMAGES: std::sync::LazyLock<Mutex<HashMap<usize, std::sync::Arc<Image>>>> =
+struct LiveImage {
+	/// Independent property-set storage whose stable address becomes the OFX
+	/// image handle. Repeated fetches never overwrite this handle's metadata.
+	_props: Box<PropertySet>,
+	/// Reference-counted pixels shared by handles that fetched the same image.
+	/// Dropping the last handle and the render driver's reference releases it.
+	_backing: ImageBacking,
+}
+
+/// Live image table. Every fetch owns a separate boxed property set, while
+/// the backing is reference-counted and may be shared by repeated fetches.
+static LIVE_IMAGES: std::sync::LazyLock<Mutex<HashMap<usize, LiveImage>>> =
 	std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Creates one independent OFX image handle for a CPU or CUDA backing.
+///
+/// OFX requires separate handles for repeated `clipGetImage` calls, even when
+/// their parameters match. Cloning only the property set gives each handle a
+/// distinct address while preserving the same pixel pointer and metadata.
+fn register_image(backing: ImageBacking) -> *mut c_void {
+	let props = Box::new(backing.props().clone());
+	let addr = &*props as *const PropertySet as usize;
+	LIVE_IMAGES
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.insert(
+			addr,
+			LiveImage {
+				_props: props,
+				_backing: backing,
+			},
+		);
+	tag::make(addr as *const PropertySet, tag::IMAGE)
+}
+
+/// Releases handles that a plug-in failed to release before returning from
+/// its action. This is a defensive cleanup, not permission for plug-ins to
+/// retain image handles beyond the action lifetime required by OFX.
+pub(crate) fn purge_leftovers() {
+	LIVE_IMAGES
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+}
 
 /// Common entry template: wraps a possibly panicking closure into an OFX status code.
 ///
@@ -343,6 +385,11 @@ unsafe extern "C" fn clip_get_property_set(clip: *mut c_void, out: *mut *mut c_v
 /// with no output image -> `FAILED`; all other clips go through `fetch_image`, with the render scale taken from the current
 /// render context (1:1 by default); a fetch failure -> `FAILED`. The returned handle must be released by
 /// `clipReleaseImage`; the caller gets the property set, while the image itself is held by the live table.
+/// With `CudaEnabled=1`, input images are uploaded to CUDA and the returned
+/// `OfxImagePropData` is a device pointer. Allocation failure maps to
+/// `kOfxStatErrMemory`; an image that cannot be fetched maps to
+/// `kOfxStatFailed`, and an invalid clip or output handle maps to
+/// `kOfxStatErrBadHandle`.
 ///
 /// `// TODO(clip)`: fetch_image awaits the clip migration to
 /// the `quercus_core::texture::Texture` value model (frame access is currently a local stub).
@@ -368,12 +415,7 @@ unsafe extern "C" fn clip_get_image(
 		// output image to the Output clip).
 		if c.name == "Output" {
 			if let Some(image) = crate::suites::current_output() {
-				let addr = &image.props as *const _ as usize;
-				LIVE_IMAGES
-					.lock()
-					.unwrap_or_else(|e| e.into_inner())
-					.insert(addr, image);
-				unsafe { *out = tag::make(addr as *const PropertySet, tag::IMAGE) };
+				unsafe { *out = register_image(image) };
 				return Ok(());
 			}
 			return Err(status::FAILED);
@@ -386,7 +428,8 @@ unsafe extern "C" fn clip_get_image(
 		};
 		// The render scale comes from the current render context (HS's clip gets
 		// the scale from in_args during render; this design uses TLS, see suites::RenderCtx).
-		let scale = crate::suites::render_ctx()
+		let render_ctx = crate::suites::render_ctx();
+		let scale = render_ctx
 			.map(|ctx| ctx.scale)
 			.unwrap_or(RenderScale { x: 1.0, y: 1.0 });
 		let image = c
@@ -404,13 +447,15 @@ unsafe extern "C" fn clip_get_image(
 				c.name
 			);
 		}
-		let image = std::sync::Arc::new(image);
-		let addr = &image.props as *const _ as usize;
-		LIVE_IMAGES
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.insert(addr, image);
-		unsafe { *out = tag::make(addr as *const PropertySet, tag::IMAGE) };
+		if render_ctx.is_some_and(|ctx| ctx.cuda_enabled) {
+			let cuda = crate::image::CudaImage::from_image(&image).map_err(|err| match err {
+				crate::error::Error::NoMem => status::ERR_MEMORY,
+				_ => status::FAILED,
+			})?;
+			unsafe { *out = register_image(ImageBacking::Cuda(std::sync::Arc::new(cuda))) };
+		} else {
+			unsafe { *out = register_image(ImageBacking::Cpu(std::sync::Arc::new(image))) };
+		}
 		Ok(())
 	})
 }
@@ -750,6 +795,7 @@ mod tests {
 			node_identity: std::sync::atomic::AtomicUsize::new(0),
 			destroyed: std::sync::atomic::AtomicBool::new(false),
 			sequence_range: std::sync::Mutex::new(None),
+			cuda_sequence: std::sync::Mutex::new(None),
 			progress_cb: std::sync::Mutex::new(None),
 			cancel: std::sync::atomic::AtomicBool::new(false),
 			edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
@@ -769,6 +815,116 @@ mod tests {
 		_: *mut c_void,
 	) -> c_int {
 		status::OK
+	}
+
+	struct CountedCudaMemory {
+		bytes: Vec<u8>,
+		drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	}
+
+	impl crate::host::CudaMemory for CountedCudaMemory {
+		fn device_ptr(&self) -> u64 {
+			0xabcd_1234
+		}
+
+		fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
+			Ok(self.bytes.clone())
+		}
+	}
+
+	impl Drop for CountedCudaMemory {
+		fn drop(&mut self) {
+			self.drops
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		}
+	}
+
+	fn counted_cuda_backing() -> (ImageBacking, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+		let image = Image::allocate(
+			crate::image::BitDepth::Float,
+			crate::image::Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: 1.0,
+				y2: 1.0,
+			},
+		);
+		let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let backing = ImageBacking::Cuda(std::sync::Arc::new(
+			crate::image::CudaImage::from_image_with_memory(
+				&image,
+				std::sync::Arc::new(CountedCudaMemory {
+					bytes: image.data.clone(),
+					drops: drops.clone(),
+				}),
+			),
+		));
+		(backing, drops)
+	}
+
+	#[test]
+	fn cuda_image_handles_balance_backing_on_release_and_purge() {
+		let (backing, drops) = counted_cuda_backing();
+		let first = register_image(backing.clone());
+		let second = register_image(backing.clone());
+		drop(backing);
+		unsafe {
+			assert_eq!((suite_v1().clip_release_image)(first), status::OK);
+			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+			assert_eq!((suite_v1().clip_release_image)(second), status::OK);
+			assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+		}
+
+		let (backing, drops) = counted_cuda_backing();
+		let leaked = register_image(backing);
+		assert!(!leaked.is_null());
+		purge_leftovers();
+		assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+	}
+
+	#[test]
+	fn repeated_output_fetches_have_independent_handles() {
+		let clip = crate::clip::ClipInstance::from_descriptor(
+			&crate::descriptor::ClipDescriptor::new("Output"),
+		);
+		let clip_handle = tag::make(&clip.props as *const PropertySet, tag::CLIP);
+		let image = Image::allocate(
+			crate::image::BitDepth::Float,
+			crate::image::Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: 1.0,
+				y2: 1.0,
+			},
+		);
+		crate::suites::set_current_output(Some(ImageBacking::Cpu(std::sync::Arc::new(image))));
+		let suite = suite_v1();
+		let mut first = ptr::null_mut();
+		let mut second = ptr::null_mut();
+		unsafe {
+			assert_eq!(
+				(suite.clip_get_image)(clip_handle, 0.0, ptr::null(), &mut first),
+				status::OK
+			);
+			assert_eq!(
+				(suite.clip_get_image)(clip_handle, 0.0, ptr::null(), &mut second),
+				status::OK
+			);
+			assert_ne!(first, second);
+			let first_props = &*(tag::strip(first) as *const PropertySet);
+			let second_props = &*(tag::strip(second) as *const PropertySet);
+			let first_data = first_props.get(crate::image::K_IMAGE_PROP_DATA, 0);
+			let second_data = second_props.get(crate::image::K_IMAGE_PROP_DATA, 0);
+			assert!(matches!(first_data, Some(Value::Pointer(_))));
+			assert!(matches!(second_data, Some(Value::Pointer(_))));
+			assert_eq!((suite.clip_release_image)(first), status::OK);
+			assert_eq!((suite.clip_release_image)(second), status::OK);
+			assert_eq!((suite.clip_release_image)(first), status::ERR_BAD_HANDLE);
+		}
+		crate::suites::set_current_output(None);
+		purge_leftovers();
 	}
 
 	/// imageMemoryAlloc/Free go through the memory ledger.

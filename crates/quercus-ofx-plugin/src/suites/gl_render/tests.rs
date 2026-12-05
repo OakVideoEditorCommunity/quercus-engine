@@ -632,6 +632,7 @@ fn clip_load_texture_uses_render_scale_and_rejects_zero_image() {
 		time: 1.0,
 		scale: crate::instance::RenderScale { x: 2.0, y: 2.0 },
 		range: crate::instance::OfxRangeD { min: 0.0, max: 1.0 },
+		cuda_enabled: false,
 	}));
 	crate::suites::set_gl_ctx(Some(gl_ctx(crate::render::Texture::dummy(), None)));
 	let mut handle: *mut c_void = std::ptr::null_mut();

@@ -92,6 +92,7 @@ fn build_test_plugin() {
 		// The test plugin's GL variant calls glClear; link libGL so the
 		// shared object resolves those symbols when dlopen'd.
 		args.push("-lGL".into());
+		args.push("-ldl".into());
 	}
 	let status = Command::new(&cc)
 		.args(&args)

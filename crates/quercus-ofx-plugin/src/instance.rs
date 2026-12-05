@@ -23,9 +23,13 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::clip::ClipInstance;
-use crate::host::Plugin;
+use crate::host::{Plugin, PROP_CUDA_RENDER_ENABLED, PROP_CUDA_STREAM, PROP_GL_ENABLED};
 use crate::param::ParamSetInstance;
-use crate::property::PropertySet;
+use crate::property::{PropertySet, Value};
+use crate::suites::{
+	gl_render, image_effect, interact, message, param, progress, set_current_output, set_gl_ctx,
+	set_render_ctx, status, tag, GlCtx, RenderCtx,
+};
 
 /// Edit-transaction state for paramEditBegin/End (undo grouping). Corresponds
 /// to `edit_depth_`/`edit_command_` in C++
@@ -91,13 +95,33 @@ pub struct RenderScale {
 	pub y: f64,
 }
 
+/// Pixel representation selected for the current render action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderMode {
+	/// `OfxImagePropData` points to host CPU memory.
+	Cpu,
+	/// Images are accessed through the OpenGL render suite.
+	OpenGl,
+	/// `OfxImagePropData` points to CUDA device memory.
+	Cuda,
+}
+
+/// CUDA state owned by one BeginSequenceRender/EndSequenceRender pair.
+///
+/// Keeping the stream here guarantees that all three render actions use the
+/// same stream and that cancellation or instance destruction cannot leave an
+/// unbalanced stream behind.
+pub struct CudaSequence {
+	stream: Option<Arc<crate::host::CudaStream>>,
+}
+
 /// A plugin instance. `Arc<RefBox<Instance>>` owns the lifetime (`RefBox` is
 /// the facade boundary type, see [`crate::handle`]); the param bridge looks
-/// instances up by props address ([`crate::suites::param`]), and node binding
+/// instances up by props address ([`param`]), and node binding
 /// goes through the [`crate::node`] identity registry.
 ///
 /// `#[repr(C)]` with props at offset 0 (handle convention, see
-/// [`crate::suites::tag`]; during the instance lifetime the effect/param-set
+/// [`tag`]; during the instance lifetime the effect/param-set
 /// handle is `&props`).
 #[repr(C)]
 pub struct Instance {
@@ -120,6 +144,8 @@ pub struct Instance {
 	/// Time domain of beginSequenceRender (used by the timeline
 	/// getTimeBounds; cleared by endSequenceRender).
 	pub sequence_range: std::sync::Mutex<Option<OfxRangeD>>,
+	/// CUDA stream and ownership state for the current render sequence.
+	pub cuda_sequence: std::sync::Mutex<Option<CudaSequence>>,
 	/// Progress callback registered by the facade
 	/// (`quercusplugin_instance_set_progress_cb`).
 	pub progress_cb: std::sync::Mutex<Option<(crate::progress::ProgressFn, usize)>>,
@@ -134,13 +160,11 @@ pub struct Instance {
 	pub render_lock: std::sync::Mutex<()>,
 	/// The associated interact (created by `new_interact`; lives as long as
 	/// the instance and is destroyed along with it in `notify_destroy`).
-	pub interact: std::sync::Mutex<Option<std::sync::Arc<crate::suites::interact::Interact>>>,
+	pub interact: std::sync::Mutex<Option<std::sync::Arc<interact::Interact>>>,
 }
 
-/// Instance destruction path: announce the destroyInstance action first, then
-/// remove the param write-back registrations. (Triggered by `Drop` when
-/// `Arc<RefBox<Instance>>` reaches zero — the action announcement must be
-/// emitted before the object is destroyed.)
+/// Instance destruction path: release CUDA sequence state and announce the
+/// destroyInstance action, then remove param write-back registrations.
 impl Drop for Instance {
 	fn drop(&mut self) {
 		if !self
@@ -149,12 +173,30 @@ impl Drop for Instance {
 		{
 			self.notify_destroy();
 		}
-		crate::suites::param::unregister_params_of(&self.props as *const _ as usize);
-		crate::suites::message::persistent_slot().clear(&self.props as *const _ as usize);
+		param::unregister_params_of(&self.props as *const _ as usize);
+		message::persistent_slot().clear(&self.props as *const _ as usize);
 	}
 }
 
 impl Instance {
+	pub(crate) fn cuda_sequence_active(&self) -> bool {
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.is_some()
+	}
+
+	fn cuda_stream_for_action(
+		&self,
+		fallback: Option<*mut std::ffi::c_void>,
+	) -> Option<*mut std::ffi::c_void> {
+		let sequence = self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner());
+		match sequence.as_ref() {
+			Some(sequence) => sequence.stream.as_ref().map(|stream| stream.raw()),
+			None => fallback,
+		}
+	}
+
 	/// Binds a quercusnode node (the Rust side of C++ `set_node_handle`;
 	/// called by the facade/tests during assembly). `identity` is the
 	/// quercusnode node identity returned by [`crate::node::register_node`]
@@ -302,10 +344,7 @@ impl Instance {
 		}
 
 		// 3. action.
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			eprintln!(
 				"[probe-args] getClipPreferences in_args NULL out {:p}",
@@ -316,7 +355,7 @@ impl Instance {
 			self.plugin
 				.call_action(ACTION_GET_CLIP_PREFERENCES, inst_handle, None, Some(&out))
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
 				"getClipPreferences failed: {stat}"
 			)));
@@ -442,15 +481,12 @@ impl Instance {
 			],
 		);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let stat = unsafe {
 			self.plugin
 				.call_action(ACTION_GET_ROD, inst_handle, Some(&in_args), Some(&out))
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
 				"getRoD failed: {stat}"
 			)));
@@ -519,15 +555,12 @@ impl Instance {
 			);
 		}
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let stat = unsafe {
 			self.plugin
 				.call_action(ACTION_GET_ROI, inst_handle, Some(&in_args), Some(&out))
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
 				"getRoI failed: {stat}"
 			)));
@@ -595,10 +628,7 @@ impl Instance {
 		out.set_one(PROP_NAME, Value::String(CString::new("").unwrap()));
 		out.set_one(PROP_TIME, Value::Double(time));
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			eprintln!(
 				"[ofx] isIdentity in_args {:p} out_args {:p}",
@@ -609,7 +639,7 @@ impl Instance {
 			self.plugin
 				.call_action(ACTION_IS_IDENTITY, inst_handle, Some(&in_args), Some(&out))
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			// A failed isIdentity is NOT fatal: the C++ plugin renderer
 			// never calls this action at all (plugins that error on it —
 			// the CImg suite answers MissingHostFeature — simply render
@@ -637,15 +667,15 @@ impl Instance {
 		}
 	}
 
-	/// Assembles the in args for the render action (shared by the CPU/GL
-	/// paths).
+	/// Assembles the in args for the render action (shared by CPU/GL/CUDA).
 	///
 	/// `time` is the effect time (seconds), `scale` is the render scale
 	/// (x/y), and `window` is the render window in pixel coordinates
 	/// (rounded to `Int×4` — the support library type-checks the render
 	/// in-args, and a Double would fail validation); when `gl_enabled` is
-	/// true, `kOfxImageEffectPropOpenGLEnabled=1` is written as well
-	/// (ofxGPURender.h:117).
+	/// `mode` determines `OpenGLEnabled` and `CudaEnabled`. `cuda_stream` is
+	/// written only in CUDA mode when it is non-null; the caller has already
+	/// negotiated stream support with the current instance.
 	///
 	/// Fixed flags such as sequentialRender/interactive/draft and the Natron
 	/// compatibility property (`NatronOfxPropNativeOverlays=0`) are filled in
@@ -655,7 +685,8 @@ impl Instance {
 		time: f64,
 		scale: RenderScale,
 		window: OfxRectD,
-		gl_enabled: bool,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
 	) -> PropertySet {
 		use crate::host::{
 			PROP_FIELD_TO_RENDER, PROP_INTERACTIVE_RENDER, PROP_NO_SPATIAL_AWARENESS,
@@ -694,10 +725,33 @@ impl Instance {
 		// (0 = the host does not support native overlays — the plugin takes its
 		// own fallback path accordingly).
 		in_args.set_one("NatronOfxPropNativeOverlays", Value::Int(0));
-		if gl_enabled {
-			in_args.set_one(crate::host::PROP_GL_ENABLED, Value::Int(1));
-		}
+		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
+	}
+
+	fn set_render_mode_args(
+		in_args: &PropertySet,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) {
+		// Keep the two enable flags explicit and mutually exclusive for the
+		// three image-delivery modes used by this driver. CudaStream has no
+		// meaning outside a CUDA action and an absent stream is different
+		// from a present null pointer in the OFX contract.
+		let (gl_enabled, cuda_enabled) = match mode {
+			RenderMode::Cpu => (0, 0),
+			RenderMode::OpenGl => (1, 0),
+			RenderMode::Cuda => (0, 1),
+		};
+		in_args.set_one(PROP_GL_ENABLED, Value::Int(gl_enabled));
+		in_args.set_one(PROP_CUDA_RENDER_ENABLED, Value::Int(cuda_enabled));
+		if mode == RenderMode::Cuda {
+			if let Some(stream) = cuda_stream {
+				if !stream.is_null() {
+					in_args.set_one(PROP_CUDA_STREAM, Value::Pointer(stream));
+				}
+			}
+		}
 	}
 
 	/// render action (CPU path). `output` is the output image already
@@ -717,15 +771,62 @@ impl Instance {
 		window: OfxRectD,
 		output: std::sync::Arc<crate::image::Image>,
 	) -> crate::error::Result<()> {
+		self.render_with_backing(
+			time,
+			scale,
+			window,
+			crate::image::ImageBacking::Cpu(output),
+			RenderMode::Cpu,
+			None,
+		)
+	}
+
+	/// Render with CUDA device pointers in every image returned by
+	/// `clipGetImage`. No OpenGL attach/detach actions are sent. An active CUDA
+	/// sequence supplies the stream; `cuda_stream` is only a fallback for an
+	/// unbracketed render.
+	pub fn render_cuda(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		output: std::sync::Arc<crate::image::CudaImage>,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
+		let cuda_stream = self.cuda_stream_for_action(cuda_stream);
+		self.render_with_backing(
+			time,
+			scale,
+			window,
+			crate::image::ImageBacking::Cuda(output),
+			RenderMode::Cuda,
+			cuda_stream,
+		)
+	}
+
+	fn render_with_backing(
+		&self,
+		time: f64,
+		scale: RenderScale,
+		window: OfxRectD,
+		output: crate::image::ImageBacking,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let in_args = Self::render_in_args(time, scale, window, false);
+		let in_args = Self::render_in_args(time, scale, window, mode, cuda_stream);
 
 		// facade cancel flag: the render entry short-circuits immediately
 		// (inter-frame cancellation in the multi-frame loop).
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
 		}
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
 
 		// Render context (TLS): read by timeline/progress/clipGetImage.
 		let range = self
@@ -733,39 +834,43 @@ impl Instance {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
-		crate::suites::set_render_ctx(Some(crate::suites::RenderCtx { time, scale, range }));
-		crate::suites::set_current_output(Some(output.clone()));
+		set_render_ctx(Some(RenderCtx {
+			time,
+			scale,
+			range,
+			cuda_enabled: mode == RenderMode::Cuda,
+		}));
+		set_current_output(Some(output));
 
 		// Progress reporter (facade callback first; with no callback but a UI
 		// factory registered by the app, install a silent reporter —
 		// progressStart then builds a UI reporter via the factory on demand).
 		if let Some((cb, userdata)) = *self.progress_cb.lock().unwrap_or_else(|e| e.into_inner()) {
-			crate::suites::progress::set_current(Some(unsafe {
+			progress::set_current(Some(unsafe {
 				crate::progress::ProgressReporter::new(cb, userdata as *mut std::ffi::c_void)
 			}));
 		} else if crate::progress::has_reporter_factory() {
-			crate::suites::progress::set_current(Some(crate::progress::ProgressReporter::silent()));
+			progress::set_current(Some(crate::progress::ProgressReporter::silent()));
 		}
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin
 				.call_action(ACTION_RENDER, inst_handle, Some(&in_args), Some(&out))
 		};
 
+		image_effect::purge_leftovers();
 		// Clean up TLS (the render context must disappear once the action returns).
-		crate::suites::set_current_output(None);
-		crate::suites::set_render_ctx(None);
-		crate::suites::progress::set_current(None);
+		set_current_output(None);
+		set_render_ctx(None);
+		progress::set_current(None);
 
-		if stat != crate::suites::status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"render failed: {stat}"
-			)));
+		if stat != status::OK {
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_RENDER,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -795,7 +900,7 @@ impl Instance {
 	/// ofxGPURender.h "the effect SHOULD access all its images through
 	/// the OpenGL suite"). Before render returns, unreleased input GL
 	/// textures are given a last-chance cleanup
-	/// ([`crate::suites::gl_render::purge_leftovers`]).
+	/// ([`gl_render::purge_leftovers`]).
 	pub fn render_gl(
 		&self,
 		time: f64,
@@ -807,7 +912,7 @@ impl Instance {
 	) -> crate::error::Result<()> {
 		use crate::host::ACTION_RENDER;
 
-		let in_args = Self::render_in_args(time, scale, window, true);
+		let in_args = Self::render_in_args(time, scale, window, RenderMode::OpenGl, None);
 
 		if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
 			return Err(crate::error::Error::Failed("cancelled".into()));
@@ -818,14 +923,18 @@ impl Instance {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.unwrap_or(OfxRangeD { min: 0.0, max: 0.0 });
-		crate::suites::set_render_ctx(Some(crate::suites::RenderCtx { time, scale, range }));
+		set_render_ctx(Some(RenderCtx {
+			time,
+			scale,
+			range,
+			cuda_enabled: false,
+		}));
 		// GL texture bit-depth negotiation (plugin kOfxOpenGLPropPixelDepth →
 		// pipeline F32; the caller already decided on GL via the negotiation
 		// gate in the render driver).
-		let gl_pixel_depth =
-			crate::suites::gl_render::pick_gl_pixel_depth(&self.plugin.descriptor.props)
-				.unwrap_or("OfxBitDepthFloat");
-		crate::suites::set_gl_ctx(Some(crate::suites::GlCtx {
+		let gl_pixel_depth = gl_render::pick_gl_pixel_depth(&self.plugin.descriptor.props)
+			.unwrap_or("OfxBitDepthFloat");
+		set_gl_ctx(Some(GlCtx {
 			renderer,
 			output_texture,
 			gl_pixel_depth,
@@ -834,17 +943,14 @@ impl Instance {
 		// GL mode has no CPU output image (current_output stays None).
 
 		if let Some((cb, userdata)) = *self.progress_cb.lock().unwrap_or_else(|e| e.into_inner()) {
-			crate::suites::progress::set_current(Some(unsafe {
+			progress::set_current(Some(unsafe {
 				crate::progress::ProgressReporter::new(cb, userdata as *mut std::ffi::c_void)
 			}));
 		} else if crate::progress::has_reporter_factory() {
-			crate::suites::progress::set_current(Some(crate::progress::ProgressReporter::silent()));
+			progress::set_current(Some(crate::progress::ProgressReporter::silent()));
 		}
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let empty = PropertySet::new();
 		// attach (continue even on failure — the plugin may ignore it; the spec
 		// allows ReplyDefault).
@@ -856,13 +962,14 @@ impl Instance {
 				Some(&empty),
 			)
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
-			crate::suites::set_gl_ctx(None);
-			crate::suites::set_render_ctx(None);
-			crate::suites::progress::set_current(None);
-			return Err(crate::error::Error::Failed(format!(
-				"OpenGLContextAttached failed: {stat}"
-			)));
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
+			set_gl_ctx(None);
+			set_render_ctx(None);
+			progress::set_current(None);
+			return Err(crate::error::Error::OfxAction {
+				action: crate::host::ACTION_GL_CONTEXT_ATTACHED,
+				status: stat,
+			});
 		}
 
 		let out = PropertySet::new();
@@ -883,15 +990,16 @@ impl Instance {
 
 		// Safety net: input textures the plugin forgot to clipFreeTexture are
 		// released here.
-		crate::suites::gl_render::purge_leftovers();
-		crate::suites::set_gl_ctx(None);
-		crate::suites::set_render_ctx(None);
-		crate::suites::progress::set_current(None);
+		gl_render::purge_leftovers();
+		set_gl_ctx(None);
+		set_render_ctx(None);
+		progress::set_current(None);
 
-		if stat != crate::suites::status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"GL render failed: {stat}"
-			)));
+		if stat != status::OK {
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_RENDER,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -925,10 +1033,7 @@ impl Instance {
 			Value::String(CString::new("").unwrap()),
 		);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let stat = unsafe {
 			self.plugin.call_action(
 				ACTION_GET_OUTPUT_COLOURSPACE,
@@ -937,7 +1042,7 @@ impl Instance {
 				Some(&out),
 			)
 		};
-		if stat == crate::suites::status::OK {
+		if stat == status::OK {
 			let value = out
 				.get(PROP_CLIP_COLOURSPACE, 0)
 				.map(|v| match v {
@@ -951,7 +1056,7 @@ impl Instance {
 				));
 			}
 			Ok(self.resolve_colourspace(value))
-		} else if stat == crate::suites::status::REPLY_DEFAULT {
+		} else if stat == status::REPLY_DEFAULT {
 			// The plugin does not implement it → use the first input clip's
 			// colour space (spec default).
 			let first_input = self
@@ -1027,7 +1132,7 @@ impl Instance {
 	/// GL-mode variant [`Instance::begin_sequence_render_gl`] additionally
 	/// carries kOfxImageEffectPropOpenGLEnabled (ofxGPURender.h:117).
 	pub fn begin_sequence_render(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.begin_sequence_inner(range, false)
+		self.begin_sequence_inner(range, RenderMode::Cpu, None)
 	}
 
 	/// `beginSequenceRender` in GL mode.
@@ -1039,10 +1144,46 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn begin_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.begin_sequence_inner(range, true)
+		self.begin_sequence_inner(range, RenderMode::OpenGl, None)
+	}
+
+	/// `beginSequenceRender` in CUDA mode.
+	///
+	/// Same as [`Instance::begin_sequence_render`], except that the in args
+	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`
+	/// for pairing around the CUDA render path. `range`
+	/// is the `[min, max]` frame range of this sequence render.
+	/// The sequence retains `cuda_stream` until the matching end action or
+	/// instance destruction. A failed begin releases it and clears the range.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
+	/// status other than OK.
+	pub(crate) fn begin_sequence_render_cuda(
+		&self,
+		range: OfxRangeD,
+		cuda_stream: Option<Arc<crate::host::CudaStream>>,
+	) -> crate::error::Result<()> {
+		let raw_stream = cuda_stream.as_ref().map(|stream| stream.raw());
+		*self.cuda_sequence.lock().unwrap_or_else(|e| e.into_inner()) = Some(CudaSequence {
+			stream: cuda_stream,
+		});
+		let result = self.begin_sequence_inner(range, RenderMode::Cuda, raw_stream);
+		if result.is_err() {
+			self.cuda_sequence
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.take();
+			self.sequence_range
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.take();
+		}
+		result
 	}
 
 	/// Common implementation of `beginSequenceRender` (shared by CPU/GL).
@@ -1054,23 +1195,30 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK; `sequence_range` has already been written at
 	/// that point, so the caller should still invoke the matching end to
 	/// clean up.
-	fn begin_sequence_inner(&self, range: OfxRangeD, gl_enabled: bool) -> crate::error::Result<()> {
+	fn begin_sequence_inner(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_BEGIN_SEQUENCE;
 
-		let in_args = Self::sequence_in_args(range, gl_enabled);
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
+		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 		self.sequence_range
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.replace(range);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin.call_action(
@@ -1080,10 +1228,11 @@ impl Instance {
 				Some(&out),
 			)
 		};
-		if stat != crate::suites::status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"beginSequenceRender failed: {stat}"
-			)));
+		if stat != status::OK {
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_BEGIN_SEQUENCE,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -1092,10 +1241,14 @@ impl Instance {
 	///
 	/// `range` is the `[min, max]` frame range of the sequence render
 	/// (written to `kOfxImageEffectPropFrameRange`, Double×2); when
-	/// `gl_enabled` is true, `kOfxImageEffectPropOpenGLEnabled=1` is added.
+	/// `mode` determines the OpenGL/CUDA enable flags and optional stream.
 	/// frameStep is fixed at 1.0, renderScale at 1/1 and sequentialRender at
 	/// 1 (the in args contract of HS: ofxhImageEffect.cpp:473-513).
-	fn sequence_in_args(range: OfxRangeD, gl_enabled: bool) -> PropertySet {
+	fn sequence_in_args(
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> PropertySet {
 		use crate::host::{
 			PROP_FRAME_RANGE, PROP_FRAME_STEP, PROP_RENDER_SCALE, PROP_SEQUENTIAL_RENDER,
 		};
@@ -1112,9 +1265,7 @@ impl Instance {
 			vec![Value::Double(1.0), Value::Double(1.0)],
 		);
 		in_args.set_one(PROP_SEQUENTIAL_RENDER, Value::Int(1));
-		if gl_enabled {
-			in_args.set_one(crate::host::PROP_GL_ENABLED, Value::Int(1));
-		}
+		Self::set_render_mode_args(&in_args, mode, cuda_stream);
 		in_args
 	}
 
@@ -1127,10 +1278,10 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.end_sequence_inner(range, false)
+		self.end_sequence_inner(range, RenderMode::Cpu, None)
 	}
 
 	/// `endSequenceRender` in GL mode.
@@ -1141,10 +1292,33 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
 	pub fn end_sequence_render_gl(&self, range: OfxRangeD) -> crate::error::Result<()> {
-		self.end_sequence_inner(range, true)
+		self.end_sequence_inner(range, RenderMode::OpenGl, None)
+	}
+
+	/// `endSequenceRender` in CUDA mode.
+	///
+	/// Same as [`Instance::end_sequence_render`], except that the in args
+	/// additionally carry `kOfxImageEffectPropCudaEnabled=1`;
+	/// `range` and the retained stream should match the CUDA begin.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
+	/// status other than OK.
+	pub(crate) fn end_sequence_render_cuda(&self, range: OfxRangeD) -> crate::error::Result<()> {
+		let sequence = self
+			.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.take();
+		let cuda_stream = sequence
+			.as_ref()
+			.and_then(|sequence| sequence.stream.as_ref())
+			.map(|stream| stream.raw());
+		self.end_sequence_inner(range, RenderMode::Cuda, cuda_stream)
 	}
 
 	/// Common implementation of `endSequenceRender` (shared by CPU/GL).
@@ -1155,17 +1329,24 @@ impl Instance {
 	///
 	/// # Errors
 	///
-	/// Returns [`crate::error::Error::Failed`] when the plugin returns a
+	/// Returns [`crate::error::Error::OfxAction`] when the plugin returns a
 	/// status other than OK.
-	fn end_sequence_inner(&self, range: OfxRangeD, gl_enabled: bool) -> crate::error::Result<()> {
+	fn end_sequence_inner(
+		&self,
+		range: OfxRangeD,
+		mode: RenderMode,
+		cuda_stream: Option<*mut std::ffi::c_void>,
+	) -> crate::error::Result<()> {
 		use crate::host::ACTION_END_SEQUENCE;
 
-		let in_args = Self::sequence_in_args(range, gl_enabled);
+		let _cuda_action = if mode == RenderMode::Cuda {
+			crate::host::CudaActionContext::optional()?
+		} else {
+			None
+		};
+		let in_args = Self::sequence_in_args(range, mode, cuda_stream);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin
@@ -1175,10 +1356,11 @@ impl Instance {
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.take();
-		if stat != crate::suites::status::OK {
-			return Err(crate::error::Error::Failed(format!(
-				"endSequenceRender failed: {stat}"
-			)));
+		if stat != status::OK {
+			return Err(crate::error::Error::OfxAction {
+				action: ACTION_END_SEQUENCE,
+				status: stat,
+			});
 		}
 		Ok(())
 	}
@@ -1236,10 +1418,7 @@ impl Instance {
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
 		);
 
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let out = PropertySet::new();
 		let stat = unsafe {
 			self.plugin.call_action(
@@ -1249,7 +1428,7 @@ impl Instance {
 				Some(&out),
 			)
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			return Err(crate::error::Error::Failed(format!(
 				"instanceChanged failed: {stat}"
 			)));
@@ -1262,7 +1441,7 @@ impl Instance {
 	/// with the render instance in the worker process — OFX allows multiple
 	/// instances of the same plugin, and the interact is an independent
 	/// object (independent handle), distinguished from the effect instance by
-	/// [`crate::suites::interact::Interact::handle`].
+	/// [`interact::Interact::handle`].
 	///
 	/// Flow: the plugin-declared overlay interact entry (V2 preferred, then
 	/// V1; ofxImageEffect.h:825/812) becomes the interact's entry and the host
@@ -1272,16 +1451,13 @@ impl Instance {
 	/// After creation the caller continues with [`Interact::describe`] →
 	/// [`Interact::create_instance`] to finish instantiation; destruction
 	/// follows the instance automatically ([`Instance::notify_destroy`]).
-	pub fn new_interact(&self) -> Option<std::sync::Arc<crate::suites::interact::Interact>> {
+	pub fn new_interact(&self) -> Option<std::sync::Arc<interact::Interact>> {
 		use crate::host::overlay_interact_entry;
-		use crate::suites::interact::Interact;
+		use interact::Interact;
 
 		let entry = overlay_interact_entry(&self.plugin.descriptor.props)?;
 
-		let effect_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let effect_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let interact = Interact::new(self.plugin.clone(), entry, effect_handle);
 
 		*self.interact.lock().unwrap_or_else(|e| e.into_inner()) = Some(interact.clone());
@@ -1295,7 +1471,7 @@ impl Instance {
 	/// returns `None` when it has not been created yet, creation failed, or
 	/// it has already been taken by [`Instance::notify_destroy`]. The
 	/// returned `Arc` clone can be held safely by the caller.
-	pub fn interact(&self) -> Option<std::sync::Arc<crate::suites::interact::Interact>> {
+	pub fn interact(&self) -> Option<std::sync::Arc<interact::Interact>> {
 		self.interact
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -1308,20 +1484,23 @@ impl Instance {
 	pub fn describe_interact(&self) -> i32 {
 		match self.interact() {
 			Some(i) => i.describe(),
-			None => crate::suites::status::ERR_BAD_HANDLE,
+			None => status::ERR_BAD_HANDLE,
 		}
 	}
 
 	/// Destruction (the destroyInstance action). Teardown is driven by
 	/// `Arc<RefBox<Instance>>` reaching zero; this only announces the
 	/// action, idempotently (the `destroyed` gate in [`Instance::drop`]
-	/// guarantees a single send).
+	/// guarantees a single send). CUDA sequence state is released while
+	/// holding the render lock, before any plugin destroy action is sent.
 	pub(crate) fn notify_destroy(&self) {
 		use crate::host::ACTION_DESTROY_INSTANCE;
-		let inst_handle = crate::suites::tag::make(
-			&self.props as *const PropertySet,
-			crate::suites::tag::INSTANCE,
-		);
+		let _render = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+		self.cuda_sequence
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.take();
+		let inst_handle = tag::make(&self.props as *const PropertySet, tag::INSTANCE);
 		let empty = PropertySet::new();
 		// The interact shares the instance lifecycle: destroy the interact before
 		// the instance (ofxInteract.h requires as \pre for
@@ -1344,7 +1523,7 @@ impl Instance {
 				Some(&empty),
 			)
 		};
-		if stat != crate::suites::status::OK && stat != crate::suites::status::REPLY_DEFAULT {
+		if stat != status::OK && stat != status::REPLY_DEFAULT {
 			eprintln!("destroyInstance notification failed: {stat}");
 		}
 	}

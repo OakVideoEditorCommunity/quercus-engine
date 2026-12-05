@@ -31,7 +31,10 @@
 
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use crate::error::{Error, Result};
+use crate::host::{CudaBuffer, CudaMemory};
 use crate::instance::OfxRectD;
 use crate::property::{PropertySet, Value};
 
@@ -239,7 +242,7 @@ pub struct Image {
 }
 
 impl Image {
-	/// Allocate by format (uninitialized pixels).
+	/// Allocate by format (zero-initialized pixels).
 	///
 	/// Property writes mirror the C++ `Image::allocate`
 	/// (image.cpp:156-172): Data/RowBytes/Bounds/RegionOfDefinition/
@@ -250,6 +253,26 @@ impl Image {
 	/// rectangle yields an empty buffer (mirrors the
 	/// `buffer_size < 0 -> 0` guard in image.cpp:147-149).
 	pub fn allocate(depth: BitDepth, components: Components, bounds: OfxRectD) -> Self {
+		let (row_bytes, height) = Self::layout(depth, components, bounds);
+		let mut data = vec![0u8; row_bytes * height];
+		let props = Self::make_props(
+			depth,
+			components,
+			bounds,
+			row_bytes,
+			data.as_mut_ptr() as *mut c_void,
+		);
+		Self {
+			props,
+			data,
+			depth,
+			components,
+			bounds,
+			row_bytes,
+		}
+	}
+
+	fn layout(depth: BitDepth, components: Components, bounds: OfxRectD) -> (usize, usize) {
 		let (w, h) = {
 			let width = (bounds.x2 - bounds.x1).round();
 			let height = (bounds.y2 - bounds.y1).round();
@@ -259,52 +282,46 @@ impl Image {
 				(0, 0)
 			}
 		};
+		(
+			w * components.channel_count() * depth.bytes_per_component(),
+			h,
+		)
+	}
 
-		let row_bytes = w * components.channel_count() * depth.bytes_per_component();
-
-		let mut img = Self {
-			props: PropertySet::new(),
-			data: vec![0u8; row_bytes * h],
-			depth,
-			components,
-			bounds,
-			row_bytes,
-		};
-
-		// `data` is a heap buffer; moving/borrowing the vec does not move
-		// the buffer, and it is never resized after allocation, so the
-		// pointer stays valid for the whole Image lifetime (ownership
-		// discipline: this is the only place that holds the buffer).
-		img.props.define(
-			K_IMAGE_PROP_DATA,
-			vec![Value::Pointer(img.data.as_mut_ptr() as *mut c_void)],
-		);
-		img.props
-			.define(K_IMAGE_PROP_ROW_BYTES, vec![Value::Int(row_bytes as i32)]);
+	fn make_props(
+		depth: BitDepth,
+		components: Components,
+		bounds: OfxRectD,
+		row_bytes: usize,
+		data: *mut c_void,
+	) -> PropertySet {
+		let props = PropertySet::new();
+		props.define(K_IMAGE_PROP_DATA, vec![Value::Pointer(data)]);
+		props.define(K_IMAGE_PROP_ROW_BYTES, vec![Value::Int(row_bytes as i32)]);
 		let b = |v: f64| Value::Int(v.round() as i32);
-		img.props.define(
+		props.define(
 			K_IMAGE_PROP_BOUNDS,
 			vec![b(bounds.x1), b(bounds.y1), b(bounds.x2), b(bounds.y2)],
 		);
-		img.props.define(
+		props.define(
 			K_IMAGE_PROP_ROD,
 			vec![b(bounds.x1), b(bounds.y1), b(bounds.x2), b(bounds.y2)],
 		);
-		img.props.define(
+		props.define(
 			K_IMAGE_EFFECT_PROP_COMPONENTS,
 			vec![Value::String(CString::new(components.to_ofx()).unwrap())],
 		);
-		img.props.define(
+		props.define(
 			K_IMAGE_EFFECT_PROP_PIXEL_DEPTH,
 			vec![Value::String(CString::new(depth.to_ofx()).unwrap())],
 		);
-		img.props.define(
+		props.define(
 			K_IMAGE_PROP_UNIQUE_ID,
 			vec![Value::String(unique_identifier())],
 		);
 		// OfxPropType="OfxTypeImage": the image instance's type identifier (required by the support
 		// library's validateImageBaseProperties, with a checkable default value).
-		img.props.define(
+		props.define(
 			"OfxPropType",
 			vec![Value::String(
 				std::ffi::CString::new("OfxTypeImage").unwrap(),
@@ -313,9 +330,8 @@ impl Image {
 		// OFX required image properties (strong reads without defaults in the support library's
 		// ImageBase/Image constructors; missing → PropertyUnknownToHost → MissingHostFeature purple frame):
 		// square pixels 1.0; premultiplied declaration (this pipeline treats alpha as premultiplied); no field.
-		img.props
-			.define("OfxImagePropPixelAspectRatio", vec![Value::Double(1.0)]);
-		img.props.define(
+		props.define("OfxImagePropPixelAspectRatio", vec![Value::Double(1.0)]);
+		props.define(
 			"OfxImageEffectPropPreMultiplication",
 			// the real string value of kOfxImagePreMultiplied is
 			// "OfxImageAlphaPremultiplied" (ofxImageEffect.h);
@@ -324,7 +340,7 @@ impl Image {
 				std::ffi::CString::new("OfxImageAlphaPremultiplied").unwrap(),
 			)],
 		);
-		img.props.define(
+		props.define(
 			"OfxImagePropField",
 			vec![Value::String(
 				std::ffi::CString::new("OfxFieldNone").unwrap(),
@@ -332,12 +348,11 @@ impl Image {
 		);
 		// OfxImageEffectPropRenderScale: openfx-misc's
 		// checkBadRenderScaleOrField compares the render params against it (1:1).
-		img.props.define(
+		props.define(
 			"OfxImageEffectPropRenderScale",
 			vec![Value::Double(1.0), Value::Double(1.0)],
 		);
-
-		img
+		props
 	}
 
 	/// Pixel bounds (canonical coordinates; the Image keeps bounds and
@@ -424,6 +439,108 @@ impl Image {
 	}
 }
 
+/// An OFX image whose pixel allocation resides in CUDA device memory.
+///
+/// The property set has the same layout and metadata as a CPU [`Image`], but
+/// `OfxImagePropData` contains the device pointer. The allocation remains
+/// alive through `memory` until every image handle and the render driver have
+/// released their references.
+pub struct CudaImage {
+	/// OFX metadata; `OfxImagePropData` points to CUDA device memory.
+	pub props: PropertySet,
+	memory: Arc<dyn CudaMemory>,
+	depth: BitDepth,
+	components: Components,
+	bounds: OfxRectD,
+}
+
+impl CudaImage {
+	/// Allocates and zeroes a CUDA image directly in device memory.
+	///
+	/// This output path does not create a temporary CPU image or perform a
+	/// host-to-device copy. Metadata is built with the same helper as CPU images.
+	pub fn allocate(depth: BitDepth, components: Components, bounds: OfxRectD) -> Result<Self> {
+		let (row_bytes, height) = Image::layout(depth, components, bounds);
+		let size = row_bytes
+			.checked_mul(height)
+			.ok_or_else(|| Error::Failed("CUDA image dimensions overflow".into()))?;
+		if size == 0 {
+			return Err(Error::Failed("cannot allocate an empty CUDA image".into()));
+		}
+		let memory = CudaBuffer::zeroed(size)?;
+		let props = Image::make_props(
+			depth,
+			components,
+			bounds,
+			row_bytes,
+			memory.device_ptr() as usize as *mut c_void,
+		);
+		Ok(Self {
+			props,
+			memory,
+			depth,
+			components,
+			bounds,
+		})
+	}
+
+	/// Uploads an existing CPU image, preserving its negotiated metadata.
+	pub fn from_image(image: &Image) -> Result<Self> {
+		let memory = CudaBuffer::from_bytes(image.data.as_slice())?;
+		Ok(Self::from_image_with_memory(image, memory))
+	}
+
+	pub(crate) fn from_image_with_memory(image: &Image, memory: Arc<dyn CudaMemory>) -> Self {
+		let props = image.props.clone();
+		props.set_one(
+			K_IMAGE_PROP_DATA,
+			Value::Pointer(memory.device_ptr() as usize as *mut c_void),
+		);
+		Self {
+			props,
+			memory,
+			depth: image.depth,
+			components: image.components,
+			bounds: image.bounds,
+		}
+	}
+
+	/// Downloads the CUDA allocation after synchronizing the supplied stream.
+	/// A missing stream defensively synchronizes the whole primary context.
+	pub fn read_image(&self, stream: Option<*mut c_void>) -> Result<Image> {
+		let bytes = self.memory.download(stream)?;
+		let mut image = Image::allocate(self.depth, self.components, self.bounds);
+		if bytes.len() != image.data.len() {
+			return Err(Error::Failed(format!(
+				"CUDA image size mismatch: expected {}, got {}",
+				image.data.len(),
+				bytes.len()
+			)));
+		}
+		image.data.as_mut_slice().copy_from_slice(&bytes);
+		Ok(image)
+	}
+}
+
+/// Pixel backing returned by `clipGetImage` for the current render mode.
+#[derive(Clone)]
+pub enum ImageBacking {
+	/// Host CPU allocation used when `CudaEnabled=0`.
+	Cpu(Arc<Image>),
+	/// CUDA device allocation used when `CudaEnabled=1`.
+	Cuda(Arc<CudaImage>),
+}
+
+impl ImageBacking {
+	/// Returns the stable metadata source cloned into each OFX image handle.
+	pub(crate) fn props(&self) -> &PropertySet {
+		match self {
+			Self::Cpu(image) => &image.props,
+			Self::Cuda(image) => &image.props,
+		}
+	}
+}
+
 /// Unique identifier string (monotonically increasing per process,
 /// hexadecimal; corresponds to the `uniqueIdentifier` parameter of
 /// HS: ofxhClip.cpp:537).
@@ -436,6 +553,26 @@ pub(crate) fn unique_identifier() -> CString {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	struct FakeCudaMemory {
+		ptr: u64,
+		bytes: std::sync::Mutex<Vec<u8>>,
+		streams: std::sync::Mutex<Vec<Option<usize>>>,
+	}
+
+	impl CudaMemory for FakeCudaMemory {
+		fn device_ptr(&self) -> u64 {
+			self.ptr
+		}
+
+		fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
+			self.streams
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(stream.map(|stream| stream as usize));
+			Ok(self.bytes.lock().unwrap_or_else(|e| e.into_inner()).clone())
+		}
+	}
 
 	fn f32_image(values: &[f32]) -> Image {
 		let mut img = Image::allocate(
@@ -511,5 +648,71 @@ mod tests {
 		assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
 		// Beyond half range → Inf.
 		assert!(f16_to_f32(f32_to_f16(1e10)).is_infinite());
+	}
+
+	#[test]
+	fn cuda_image_uses_device_pointer_and_roundtrips_pixels() {
+		let cpu = f32_image(&[0.0, 0.25, 0.5, 1.0]);
+		let memory = Arc::new(FakeCudaMemory {
+			ptr: 0xabcd_1234,
+			bytes: std::sync::Mutex::new(cpu.data.clone()),
+			streams: std::sync::Mutex::new(Vec::new()),
+		});
+		let cuda = CudaImage::from_image_with_memory(&cpu, memory.clone());
+		assert!(matches!(
+			cuda.props.get(K_IMAGE_PROP_DATA, 0),
+			Some(Value::Pointer(ptr)) if ptr as usize == 0xabcd_1234
+		));
+		assert!(matches!(
+			cuda.props.get(K_IMAGE_PROP_ROW_BYTES, 0),
+			Some(Value::Int(row_bytes)) if row_bytes > 0
+		));
+
+		let stream = 0x5678_usize as *mut c_void;
+		let downloaded = cuda.read_image(Some(stream)).expect("CUDA readback");
+		assert_eq!(downloaded.data.as_slice(), cpu.data.as_slice());
+		assert_eq!(downloaded.depth(), cpu.depth());
+		assert_eq!(downloaded.components(), cpu.components());
+		assert_eq!(downloaded.bounds().x2, cpu.bounds().x2);
+		assert_eq!(
+			memory
+				.streams
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.as_slice(),
+			&[Some(0x5678)]
+		);
+	}
+
+	#[test]
+	fn cuda_image_real_device_roundtrip() {
+		if std::env::var_os("QUERCUS_CUDA_TESTS").is_none() {
+			eprintln!("SKIP: set QUERCUS_CUDA_TESTS=1 to enable CUDA device tests");
+			return;
+		}
+		if !crate::host::Host::global().cuda_capabilities().render {
+			eprintln!("SKIP: no usable CUDA runtime, device, or buffer path");
+			return;
+		}
+		let cpu = f32_image(&[0.0, 0.25, 0.5, 1.0]);
+		let cuda = CudaImage::from_image(&cpu).expect("CUDA upload requires a working device");
+		let stream = crate::host::CudaStream::new().expect("CUDA stream probe");
+		let raw_stream = stream.as_ref().map(|stream| stream.raw());
+		let downloaded = cuda.read_image(raw_stream).expect("CUDA readback");
+		assert_eq!(downloaded.data.as_slice(), cpu.data.as_slice());
+
+		let output = CudaImage::allocate(
+			BitDepth::Float,
+			Components::Rgba,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: 2.0,
+				y2: 2.0,
+			},
+		)
+		.expect("direct CUDA output allocation");
+		let cleared = output.read_image(None).expect("cleared CUDA readback");
+		assert!(cleared.data.as_slice().iter().all(|byte| *byte == 0));
 	}
 }

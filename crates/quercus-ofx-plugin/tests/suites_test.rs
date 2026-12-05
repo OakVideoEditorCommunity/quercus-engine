@@ -123,6 +123,7 @@ fn make_instance() -> (std::sync::Arc<Instance>, *mut c_void) {
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(quercus_ofx_plugin::instance::EditTransaction::new()),
@@ -311,6 +312,7 @@ fn image_effect_clip_image_pairing() {
 		node_identity: std::sync::atomic::AtomicUsize::new(0),
 		destroyed: std::sync::atomic::AtomicBool::new(false),
 		sequence_range: std::sync::Mutex::new(None),
+		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(quercus_ofx_plugin::instance::EditTransaction::new()),
@@ -703,6 +705,7 @@ fn timeline_suite_values() {
 			min: 10.0,
 			max: 200.0,
 		},
+		cuda_enabled: false,
 	}));
 	unsafe {
 		assert_eq!((s.get_time)(handle, &mut t), OK);

@@ -88,6 +88,7 @@ fn make_instance_with(
 		node_identity: AtomicUsize::new(0),
 		destroyed: AtomicBool::new(false),
 		sequence_range: Mutex::new(None),
+		cuda_sequence: Mutex::new(None),
 		progress_cb: Mutex::new(None),
 		cancel: AtomicBool::new(false),
 		edit: Mutex::new(EditTransaction::new()),
@@ -455,6 +456,41 @@ fn fake_renderer() -> crate::render::Renderer {
 	Arc::new(FakeGpu)
 }
 
+struct FakeCudaMemory {
+	bytes: Vec<u8>,
+	drops: Arc<AtomicUsize>,
+}
+
+impl crate::host::CudaMemory for FakeCudaMemory {
+	fn device_ptr(&self) -> u64 {
+		0x1234_5678
+	}
+
+	fn download(&self, _: Option<*mut c_void>) -> crate::error::Result<Vec<u8>> {
+		Ok(self.bytes.clone())
+	}
+}
+
+impl Drop for FakeCudaMemory {
+	fn drop(&mut self) {
+		self.drops
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	}
+}
+
+fn cuda_output_with_counter() -> (Arc<crate::image::CudaImage>, Arc<AtomicUsize>) {
+	let output = out_image();
+	let drops = Arc::new(AtomicUsize::new(0));
+	let cuda = Arc::new(crate::image::CudaImage::from_image_with_memory(
+		&output,
+		Arc::new(FakeCudaMemory {
+			bytes: output.data.clone(),
+			drops: drops.clone(),
+		}),
+	));
+	(cuda, drops)
+}
+
 #[test]
 fn render_paths_and_progress_reporters() {
 	// facade cancel flag → the entry short-circuits immediately.
@@ -482,14 +518,120 @@ fn render_paths_and_progress_reporters() {
 	let inst = make_instance(entry_err, vec![]);
 	assert!(inst.render(0.0, scale(), window(), out_image()).is_err());
 
+	// CUDA uses the same action path without OpenGL attach/detach.
+	let inst = make_instance(entry_ok, vec![]);
+	let (cuda, drops) = cuda_output_with_counter();
+	inst.render_cuda(
+		0.0,
+		scale(),
+		window(),
+		cuda.clone(),
+		Some(0x1234_usize as *mut c_void),
+	)
+	.expect("CUDA render");
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+	let inst = make_instance(entry_err, vec![]);
+	let (cuda, drops) = cuda_output_with_counter();
+	let err = inst
+		.render_cuda(
+			0.0,
+			scale(),
+			window(),
+			cuda.clone(),
+			Some(0x1234_usize as *mut c_void),
+		)
+		.unwrap_err();
+	assert_eq!(err.ofx_status(), Some(status::ERR_FATAL));
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+	let inst = make_instance(entry_ok, vec![]);
+	inst.cancel
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	let (cuda, drops) = cuda_output_with_counter();
+	assert!(inst
+		.render_cuda(0.0, scale(), window(), cuda.clone(), None)
+		.is_err());
+	drop(cuda);
+	assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
 	// in-args: both GL switch states.
-	let gl = Instance::render_in_args(0.0, scale(), window(), true);
+	let gl = Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None);
 	assert!(matches!(
 		gl.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(1))
 	));
-	let cpu = Instance::render_in_args(0.0, scale(), window(), false);
-	assert!(cpu.get(crate::host::PROP_GL_ENABLED, 0).is_none());
+	let cpu = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, None);
+	assert!(matches!(
+		cpu.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(0))
+	));
+}
+
+fn assert_render_mode_args(
+	props: &PropertySet,
+	gl: i32,
+	cuda: i32,
+	expected_stream: Option<*mut c_void>,
+) {
+	assert!(matches!(
+		props.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(value)) if value == gl
+	));
+	assert!(matches!(
+		props.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0),
+		Some(PropValue::Int(value)) if value == cuda
+	));
+	match expected_stream {
+		Some(stream) => assert!(matches!(
+			props.get(crate::host::PROP_CUDA_STREAM, 0),
+			Some(PropValue::Pointer(value)) if value == stream
+		)),
+		None => assert!(props.get(crate::host::PROP_CUDA_STREAM, 0).is_none()),
+	}
+}
+
+#[test]
+fn cuda_render_args_follow_ofx_contract() {
+	let stream = 0x1234_usize as *mut c_void;
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cpu, Some(stream)),
+		Instance::sequence_in_args(
+			OfxRangeD { min: 1.0, max: 2.0 },
+			RenderMode::Cpu,
+			Some(stream),
+		),
+	] {
+		assert_render_mode_args(&args, 0, 0, None);
+	}
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::OpenGl, None),
+		Instance::sequence_in_args(OfxRangeD { min: 1.0, max: 2.0 }, RenderMode::OpenGl, None),
+	] {
+		assert_render_mode_args(&args, 1, 0, None);
+	}
+	for args in [
+		Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, Some(stream)),
+		Instance::sequence_in_args(
+			OfxRangeD { min: 1.0, max: 2.0 },
+			RenderMode::Cuda,
+			Some(stream),
+		),
+	] {
+		assert_render_mode_args(&args, 0, 1, Some(stream));
+	}
+
+	let without_stream = Instance::render_in_args(0.0, scale(), window(), RenderMode::Cuda, None);
+	assert_render_mode_args(&without_stream, 0, 1, None);
+	let null_stream = Instance::sequence_in_args(
+		OfxRangeD { min: 1.0, max: 2.0 },
+		RenderMode::Cuda,
+		Some(std::ptr::null_mut()),
+	);
+	assert_render_mode_args(&null_stream, 0, 1, None);
 }
 
 unsafe extern "C" fn entry_gl_attach_fails(
@@ -774,6 +916,32 @@ fn sequence_render_paths() {
 	inst.begin_sequence_render_gl(range).expect("gl begin");
 	inst.end_sequence_render_gl(range).expect("gl end");
 
+	// CUDA variant owns its sequence state until the end action.
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin");
+	assert!(inst.cuda_sequence_active());
+	let fallback = 0x1234_usize as *mut c_void;
+	assert!(inst.cuda_stream_for_action(Some(fallback)).is_none());
+	inst.end_sequence_render_cuda(range).expect("CUDA end");
+	assert!(!inst.cuda_sequence_active());
+	assert_eq!(inst.cuda_stream_for_action(Some(fallback)), Some(fallback));
+
+	let inst = make_instance(entry_begin_fails, vec![]);
+	assert!(inst.begin_sequence_render_cuda(range, None).is_err());
+	assert!(!inst.cuda_sequence_active());
+	assert!(inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_none());
+
+	let inst = make_instance(entry_ok, vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin before destruction");
+	inst.notify_destroy();
+	assert!(!inst.cuda_sequence_active());
+
 	// Failure status → Err (end still clears the range).
 	let inst = make_instance(entry_begin_fails, vec![]);
 	assert!(inst.begin_sequence_render(range).is_err());
@@ -786,13 +954,16 @@ fn sequence_render_paths() {
 		.is_none());
 
 	// in-args: both GL switch states.
-	let gl = Instance::sequence_in_args(range, true);
+	let gl = Instance::sequence_in_args(range, RenderMode::OpenGl, None);
 	assert!(matches!(
 		gl.get(crate::host::PROP_GL_ENABLED, 0),
 		Some(PropValue::Int(1))
 	));
-	let cpu = Instance::sequence_in_args(range, false);
-	assert!(cpu.get(crate::host::PROP_GL_ENABLED, 0).is_none());
+	let cpu = Instance::sequence_in_args(range, RenderMode::Cpu, None);
+	assert!(matches!(
+		cpu.get(crate::host::PROP_GL_ENABLED, 0),
+		Some(PropValue::Int(0))
+	));
 }
 
 // ---- instanceChanged / interact --------------------------------------

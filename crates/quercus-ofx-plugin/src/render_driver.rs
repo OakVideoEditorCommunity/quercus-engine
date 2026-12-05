@@ -72,6 +72,7 @@ use crate::image::Image;
 use crate::instance::{Instance, OfxRangeD, OfxRectD, RenderScale};
 use crate::property::Value;
 use crate::render::{self, Renderer, Texture};
+use crate::suites::gl_render::pick_gl_pixel_depth;
 
 /// Inputs for one frame's render job (the Rust-side view of a quercusrender PluginJob).
 pub struct RenderJob {
@@ -178,7 +179,9 @@ impl Drop for AnimationSnapshotGuard<'_> {
 /// beginSequenceRender bracket (ofxRendering: "bracketed by a pair of
 /// begin/end sequence render actions"; in ofxGPURender.h's GL mode this
 /// action's in args also carry kOfxImageEffectPropOpenGLEnabled).
-/// `gl` non-empty selects GL mode.
+/// `gl` non-empty selects GL mode. Otherwise CUDA is selected when the host
+/// and current instance both support it; its stream is retained until the
+/// matching [`end_sequence`] call.
 pub fn begin_sequence(
 	inst: &Instance,
 	range: OfxRangeD,
@@ -190,6 +193,20 @@ pub fn begin_sequence(
 		// allocate GL resources here). acquire covers the whole action; on return it clears current.
 		let _guard = crate::gl_bridge::acquire()?;
 		inst.begin_sequence_render_gl(range)
+	} else if crate::host::Host::global().cuda_capabilities().render && instance_supports_cuda(inst)
+	{
+		let provide_stream =
+			should_provide_cuda_stream(crate::host::Host::global().cuda_capabilities(), inst);
+		let stream = if provide_stream {
+			Some(crate::host::CudaStream::new()?.ok_or_else(|| {
+				crate::error::Error::Failed(
+					"CUDA stream support was negotiated but creation failed".into(),
+				)
+			})?)
+		} else {
+			None
+		};
+		inst.begin_sequence_render_cuda(range, stream)
 	} else {
 		inst.begin_sequence_render(range)
 	}
@@ -201,8 +218,9 @@ pub fn begin_sequence(
 /// When `gl` is `Some`, runs in GL mode: first acquire the GL context
 /// (`gl_bridge::acquire`, covering the whole action, since the plugin may
 /// release GL resources during it), then call the plugin's GL
-/// endSequenceRender; otherwise take the CPU path. Call once per successful
-/// `begin_sequence`, with `range` matching that call.
+/// endSequenceRender; an active CUDA sequence takes its retained-stream path;
+/// otherwise take the CPU path. Call once per successful `begin_sequence`,
+/// with `range` matching that call.
 ///
 /// # Arguments
 ///
@@ -222,6 +240,8 @@ pub fn end_sequence(
 	if gl.is_some() {
 		let _guard = crate::gl_bridge::acquire()?;
 		inst.end_sequence_render_gl(range)
+	} else if inst.cuda_sequence_active() {
+		inst.end_sequence_render_cuda(range)
 	} else {
 		inst.end_sequence_render(range)
 	}
@@ -281,9 +301,7 @@ pub fn render_frame(
 			if render::renderer_is_open_gl(r) && std::env::var_os("QUERCUS_OFX_GL").is_some() =>
 		{
 			let plugin_gl = plugin_supports_opengl(inst);
-			let depth_ok =
-				crate::suites::gl_render::pick_gl_pixel_depth(&inst.plugin.descriptor.props)
-					.is_some();
+			let depth_ok = pick_gl_pixel_depth(&inst.plugin.descriptor.props).is_some();
 			let gl_name_ok = crate::gl_bridge::gl_available();
 			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 				let raw = inst
@@ -299,7 +317,25 @@ pub fn render_frame(
 		}
 		_ => false,
 	};
+	// `Host::global()` initializes and probes CUDA only once. These operations
+	// merely read the cached host property set on subsequent frames.
+	let host_cuda = crate::host::Host::global().cuda_capabilities();
 
+	// Read the current instance values on every frame: they may differ from the
+	// descriptor after describeInContext or a later instance-level update.
+	let cuda_requested = host_cuda.render && instance_supports_cuda(inst);
+
+	// CudaStream is present only when both sides support streams. When this is
+	// false, the property must be absent from the action in-args, not null.
+	let provide_cuda_stream = should_provide_cuda_stream(host_cuda, inst);
+
+	// CUDA unavailability does not imply that CPU rendering is permitted.
+	let allow_cpu_render = instance_supports_cpu(inst);
+	if cuda_requested && std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+		eprintln!(
+			"[ofx] CUDA negotiated: stream={provide_cuda_stream} cpu_fallback={allow_cpu_render} opengl={use_opengl}"
+		);
+	}
 	// Destination frame and params (F32 validation; basis for output assembly). dst takes a local copy:
 	// value-type textures: assembly writes back to the copy and returns it (job.dst read-only).
 	let (dst_params, w, h) = read_dst(&job.dst)?;
@@ -417,7 +453,56 @@ pub fn render_frame(
 	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
+	if cuda_requested {
+		match prepare_cuda_output(
+			inst,
+			depth,
+			components,
+			OfxRectD {
+				x1: 0.0,
+				y1: 0.0,
+				x2: w,
+				y2: h,
+			},
+			provide_cuda_stream,
+		) {
+			Ok((output, stream, _action_context)) => {
+				let raw_stream = stream.as_ref().map(|stream| stream.raw());
+				inst.render_cuda(
+					job.time,
+					RenderScale { x: 1.0, y: 1.0 },
+					render_window,
+					output.clone(),
+					raw_stream,
+				)?;
+				let output = output.read_image(raw_stream)?;
+				let f32_output;
+				let output_f32 = if depth == crate::image::BitDepth::Float {
+					&output
+				} else {
+					f32_output = output.convert_depth(crate::image::BitDepth::Float);
+					&f32_output
+				};
+				write_output_frame(&mut dst, output_f32)?;
+				return Ok((dst, zip_rois(inst, &rois)));
+			}
+			Err(cuda_err) if allow_cpu_render || use_opengl => {
+				eprintln!("[ofx] CUDA preparation failed, falling back: {cuda_err}");
+			}
+			Err(cuda_err) => {
+				return Err(Error::Failed(format!(
+					"CUDA preparation failed and no fallback is permitted: {cuda_err}"
+				)));
+			}
+		}
+	}
 	if !use_opengl {
+		if !allow_cpu_render {
+			return Err(Error::Failed(
+				"no permitted render path: OpenGL is unavailable and the instance disables CPU rendering"
+					.into(),
+			));
+		}
 		let output = std::sync::Arc::new(Image::allocate(
 			depth,
 			components,
@@ -496,6 +581,11 @@ pub fn render_frame(
 		) {
 			Ok(image) => write_output_frame(&mut dst, &image)?,
 			Err(gl_err) => {
+				if !allow_cpu_render {
+					return Err(Error::Failed(format!(
+						"OpenGL render failed and the instance disables CPU rendering: {gl_err}"
+					)));
+				}
 				eprintln!("[PLUGIN] GL render failed, falling back to CPU: {gl_err}");
 				let output = std::sync::Arc::new(Image::allocate(
 					depth,
@@ -527,6 +617,35 @@ pub fn render_frame(
 	}
 
 	Ok((dst, zip_rois(inst, &rois)))
+}
+
+fn prepare_cuda_output(
+	inst: &Instance,
+	depth: crate::image::BitDepth,
+	components: crate::image::Components,
+	bounds: OfxRectD,
+	provide_stream: bool,
+) -> crate::error::Result<(
+	std::sync::Arc<crate::image::CudaImage>,
+	Option<std::sync::Arc<crate::host::CudaStream>>,
+	crate::host::CudaActionContext,
+)> {
+	let action_context = crate::host::CudaActionContext::new()?;
+	let output = std::sync::Arc::new(crate::image::CudaImage::allocate(
+		depth, components, bounds,
+	)?);
+	let stream = if inst.cuda_sequence_active() {
+		None
+	} else if provide_stream {
+		Some(crate::host::CudaStream::new()?.ok_or_else(|| {
+			crate::error::Error::Failed(
+				"CUDA stream support was negotiated but creation failed".into(),
+			)
+		})?)
+	} else {
+		None
+	};
+	Ok((output, stream, action_context))
 }
 
 /// Render one frame on the GL path (the body of render_frame's GL branch;
@@ -822,7 +941,47 @@ pub(crate) fn plugin_supports_opengl(inst: &Instance) -> bool {
 		})
 		.unwrap_or(false)
 }
+/// Reads a string-valued OFX enum from the current effect instance.
+///
+/// CUDA capabilities are instance properties inherited from the descriptor.
+/// The instance may have changed them after `describeInContext`, so this must
+/// not fall back to `inst.plugin.descriptor.props`.
+fn instance_enum_is(inst: &Instance, name: &str, expected: &str) -> bool {
+	matches!(
+		inst.props.get(name, 0),
+		Some(Value::String(value)) if value.to_bytes() == expected.as_bytes()
+	)
+}
 
+/// Whether the current instance accepts CUDA rendering.
+fn instance_supports_cuda(inst: &Instance) -> bool {
+	instance_enum_is(inst, crate::host::PROP_CUDA_RENDER_SUPPORTED, "true")
+}
+
+/// Whether the current instance accepts a host-provided CUDA stream.
+fn instance_supports_cuda_stream(inst: &Instance) -> bool {
+	instance_enum_is(inst, crate::host::PROP_CUDA_STREAM_SUPPORTED, "true")
+}
+
+fn should_provide_cuda_stream(host: crate::host::CudaCapabilities, inst: &Instance) -> bool {
+	host.render
+		&& host.stream
+		&& instance_supports_cuda(inst)
+		&& instance_supports_cuda_stream(inst)
+}
+
+/// Whether the current instance can render with CPU buffers.
+///
+/// Absence means true for compatibility with plug-ins created before
+/// `kOfxImageEffectPropCPURenderSupported` was introduced in OFX 1.5.1.
+/// An explicitly false or malformed property is not overridden by the host.
+fn instance_supports_cpu(inst: &Instance) -> bool {
+	match inst.props.get(crate::host::PROP_CPU_RENDER_SUPPORTED, 0) {
+		None => true,
+		Some(Value::String(value)) => value.to_bytes() == b"true",
+		Some(_) => false,
+	}
+}
 /// Whether an input texture is usable (not a placeholder; is_usable_input
 /// from pluginrenderer.cpp:1504-1513 — Phase 2 only checks that it is not a
 /// dummy; frame/Renderer are guaranteed by quercusrender).

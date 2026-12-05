@@ -71,7 +71,6 @@ unsafe extern "C" fn test_entry(
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
-
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
 		if let Some(Value::String(comps)) = inst_props.get("test.components", 0) {
 			out_args.set_one(
@@ -96,6 +95,14 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		let render_calls = match inst_props.get("test.render_calls", 0) {
+			Some(Value::Int(value)) => value + 1,
+			_ => 1,
+		};
+		inst_props.set_one("test.render_calls", Value::Int(render_calls));
+		if let Some(Value::Int(enabled)) = in_args.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0) {
+			inst_props.set_one("test.cuda_enabled", Value::Int(enabled));
+		}
 		// GL failure injection: only for GL-mode render (in args carry OpenGLEnabled=1).
 		let gl_enabled = matches!(
 			in_args.get(crate::host::PROP_GL_ENABLED, 0),
@@ -153,6 +160,7 @@ fn make_instance(
 		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
 		destroyed: std::sync::atomic::AtomicBool::new(true),
 		sequence_range: std::sync::Mutex::new(None),
+		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
@@ -270,6 +278,140 @@ fn plugin_supports_opengl_matrix() {
 		.props
 		.set_one(crate::host::PROP_GL_RENDER_SUPPORTED, Value::Int(1));
 	assert!(!plugin_supports_opengl(&inst), "non-string value -> false");
+}
+
+#[test]
+fn cuda_capabilities_read_current_instance_props() {
+	let inst = make_instance(
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("false")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("false")),
+			),
+		],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&[],
+		vec![],
+	);
+	assert!(instance_supports_cuda(&inst));
+	assert!(instance_supports_cuda_stream(&inst));
+
+	inst.props.set_one(
+		crate::host::PROP_CUDA_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	inst.props.set_one(
+		crate::host::PROP_CUDA_STREAM_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cuda(&inst));
+	assert!(!instance_supports_cuda_stream(&inst));
+}
+
+#[test]
+fn cuda_stream_requires_host_and_instance_support() {
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&[],
+		vec![],
+	);
+	for (host, expected) in [
+		(crate::host::CudaCapabilities::default(), false),
+		(
+			crate::host::CudaCapabilities {
+				render: true,
+				stream: false,
+			},
+			false,
+		),
+		(
+			crate::host::CudaCapabilities {
+				render: false,
+				stream: true,
+			},
+			false,
+		),
+		(
+			crate::host::CudaCapabilities {
+				render: true,
+				stream: true,
+			},
+			true,
+		),
+	] {
+		assert_eq!(should_provide_cuda_stream(host, &inst), expected);
+	}
+	inst.props.set_one(
+		crate::host::PROP_CUDA_STREAM_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!should_provide_cuda_stream(
+		crate::host::CudaCapabilities {
+			render: true,
+			stream: true,
+		},
+		&inst,
+	));
+}
+
+#[test]
+fn cpu_capability_defaults_to_true_and_rejects_explicit_false() {
+	let inst = make_instance(vec![], vec![], &["Output"], vec![]);
+	assert!(instance_supports_cpu(&inst));
+	inst.props.set_one(
+		crate::host::PROP_CPU_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cpu(&inst));
+
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = None;
+	assert!(render_frame(&inst, &render_job).is_err());
+	assert!(inst.props.get("test.render_calls", 0).is_none());
+}
+
+#[test]
+fn cuda_selection_preserves_cpu_fallback_and_golden_output() {
+	let inst = make_instance(
+		vec![],
+		vec![(
+			crate::host::PROP_CUDA_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		&["Source", "Output"],
+		vec![],
+	);
+	let render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let (output, _) = render_frame(&inst, &render_job).expect("render should succeed");
+	assert_eq!(first_pixel(&output), [0.0, 0.0, 0.0, 0.0]);
+	let expected = i32::from(crate::host::Host::global().cuda_capabilities().render);
+	assert!(matches!(
+		inst.props.get("test.cuda_enabled", 0),
+		Some(Value::Int(value)) if value == expected
+	));
 }
 
 /// pick_input: effect_input_id hit uses src; hit but src missing continues;
@@ -468,17 +610,21 @@ fn render_frame_depth_negotiation() {
 /// render_frame: a failing render action is propagated as-is.
 #[test]
 fn render_frame_propagates_render_failure() {
-	let inst = make_instance(
-		vec![],
-		vec![(
-			"test.render_status",
-			Value::Int(crate::suites::status::FAILED),
-		)],
-		&["Source", "Output"],
-		vec![],
-	);
-	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
-	assert!(matches!(render_frame(&inst, &j), Err(Error::Failed(_))));
+	for status in [
+		crate::suites::status::FAILED,
+		crate::suites::status::GPU_OUT_OF_MEMORY,
+		crate::suites::status::GPU_RENDER_FAILED,
+	] {
+		let inst = make_instance(
+			vec![],
+			vec![("test.render_status", Value::Int(status))],
+			&["Source", "Output"],
+			vec![],
+		);
+		let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+		let err = render_frame(&inst, &j).unwrap_err();
+		assert_eq!(err.ofx_status(), Some(status));
+	}
 }
 
 /// render_frame: isIdentity hit → passthrough the referenced input clip's

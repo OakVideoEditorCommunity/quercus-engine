@@ -61,6 +61,15 @@ pub enum Error {
 	/// Allocation failed.
 	#[error("plugin: out of memory")]
 	NoMem,
+	/// An OFX action returned a non-success status, preserved without
+	/// converting GPU-specific statuses into a generic failure string.
+	#[error("plugin: {action} failed with OFX status {status}")]
+	OfxAction {
+		/// Canonical OFX action name.
+		action: &'static str,
+		/// Original `OfxStatus` returned by the plug-in.
+		status: i32,
+	},
 }
 
 impl Error {
@@ -72,6 +81,15 @@ impl Error {
 			Error::Failed(_) => QUERCUSPLUGIN_E_FAILED,
 			Error::NotFound => QUERCUSPLUGIN_E_NOT_FOUND,
 			Error::NoMem => QUERCUSPLUGIN_E_NOMEM,
+			Error::OfxAction { .. } => QUERCUSPLUGIN_E_FAILED,
+		}
+	}
+
+	/// Returns the original OFX status when this error came from an action.
+	pub fn ofx_status(&self) -> Option<i32> {
+		match self {
+			Error::OfxAction { status, .. } => Some(*status),
+			_ => None,
 		}
 	}
 }
@@ -89,6 +107,10 @@ mod tests {
 			Error::Failed("boom".to_string()),
 			Error::NotFound,
 			Error::NoMem,
+			Error::OfxAction {
+				action: "OfxImageEffectActionRender",
+				status: 1002,
+			},
 		]
 	}
 
@@ -124,5 +146,12 @@ mod tests {
 		);
 		assert_eq!(Error::NotFound.code(), QUERCUSPLUGIN_E_NOT_FOUND);
 		assert_eq!(Error::NoMem.code(), QUERCUSPLUGIN_E_NOMEM);
+		let err = Error::OfxAction {
+			action: "OfxImageEffectActionRender",
+			status: 1002,
+		};
+		assert_eq!(err.code(), QUERCUSPLUGIN_E_FAILED);
+		assert_eq!(err.ofx_status(), Some(1002));
+		assert_eq!(Error::NoMem.ofx_status(), None);
 	}
 }
