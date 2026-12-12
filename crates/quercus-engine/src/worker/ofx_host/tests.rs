@@ -515,7 +515,7 @@ fn handle_job_reports_factory_and_executor_failures() {
 	assert_eq!(resp["slot"], -1);
 
 	// Factory resolves nothing: unknown plugin.
-	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str| None)));
+	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str, _instance_key: u64| None)));
 	let resp = handle_job(job.clone(), &pools);
 	assert_eq!(
 		resp["error"],
@@ -523,7 +523,7 @@ fn handle_job_reports_factory_and_executor_failures() {
 	);
 
 	// Instance resolved but no executor wired in.
-	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str| Some(7))));
+	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str, _instance_key: u64| Some(7))));
 	eval::set_plugin_executor(None);
 	let resp = handle_job(job.clone(), &pools);
 	assert_eq!(
@@ -571,7 +571,8 @@ fn handle_job_renders_through_the_executor_and_reports_errors() {
 				.expect("generate");
 		Ok(Texture::wrap_frame(frame))
 	});
-	let factory: Arc<eval::PluginInstanceFactory> = Arc::new(|_type_id: &str| Some(7));
+	let factory: Arc<eval::PluginInstanceFactory> =
+		Arc::new(|_type_id: &str, _instance_key: u64| Some(7));
 	eval::set_plugin_instance_factory(Some(factory));
 	eval::set_plugin_executor(Some(exec));
 
@@ -658,7 +659,8 @@ fn handle_job_falls_back_to_first_input_then_dummy_source() {
 				.expect("generate");
 		Ok(Texture::wrap_frame(frame))
 	});
-	let factory: Arc<eval::PluginInstanceFactory> = Arc::new(|_type_id: &str| Some(1));
+	let factory: Arc<eval::PluginInstanceFactory> =
+		Arc::new(|_type_id: &str, _instance_key: u64| Some(1));
 	eval::set_plugin_instance_factory(Some(factory));
 	eval::set_plugin_executor(Some(exec));
 
@@ -758,7 +760,7 @@ fn handle_job_reports_output_pool_full() {
 				.expect("generate");
 		Ok(Texture::wrap_frame(frame))
 	});
-	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str| Some(1))));
+	eval::set_plugin_instance_factory(Some(Arc::new(|_type_id: &str, _instance_key: u64| Some(1))));
 	eval::set_plugin_executor(Some(exec));
 	let resp = handle_job(json!({ "job": 41, "type_id": "org.quercus.test" }), &pools);
 	eval::set_plugin_instance_factory(None);

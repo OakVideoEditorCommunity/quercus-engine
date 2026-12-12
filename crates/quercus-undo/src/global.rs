@@ -61,6 +61,7 @@ fn with_stack<R>(f: impl FnOnce(&mut UndoStack) -> Result<R>) -> Result<R> {
 pub type CommandObserver = fn();
 
 static OBSERVERS: OnceLock<Mutex<Vec<CommandObserver>>> = OnceLock::new();
+static JUMP_OBSERVERS: OnceLock<Mutex<Vec<CommandObserver>>> = OnceLock::new();
 
 fn observers() -> &'static Mutex<Vec<CommandObserver>> {
 	OBSERVERS.get_or_init(|| Mutex::new(Vec::new()))
@@ -77,10 +78,30 @@ pub fn add_observer(f: CommandObserver) {
 		.push(f);
 }
 
+/// Register an observer that runs only after an undo/redo history jump.
+pub fn add_jump_observer(f: CommandObserver) {
+	JUMP_OBSERVERS
+		.get_or_init(|| Mutex::new(Vec::new()))
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push(f);
+}
+
 /// Invoke every registered observer (called on the stack-path push, the
 /// group end and the jump success).
 fn notify_observers() {
 	let callbacks: Vec<CommandObserver> = observers()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clone();
+	for cb in callbacks {
+		cb();
+	}
+}
+
+fn notify_jump_observers() {
+	let callbacks: Vec<CommandObserver> = JUMP_OBSERVERS
+		.get_or_init(|| Mutex::new(Vec::new()))
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.clone();
@@ -251,6 +272,7 @@ pub fn jump(index: i64) -> Result<()> {
 		s.jump(index);
 		Ok(())
 	})?;
+	notify_jump_observers();
 	notify_observers();
 	Ok(())
 }
@@ -291,6 +313,11 @@ mod tests {
 	static COUNT2: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 	fn counter2() {
 		COUNT2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	static JUMP_COUNT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+	fn jump_counter() {
+		JUMP_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 	}
 
 	/// The stack/group/observer state is process-wide: every test here runs
@@ -383,6 +410,23 @@ mod tests {
 		assert!(!redoable());
 
 		assert!(clear().is_ok());
+	}
+
+	#[test]
+	fn jump_observers_do_not_run_for_new_commands() {
+		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		JUMP_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+		add_jump_observer(jump_counter);
+		clear().unwrap();
+		push(noop_command(), "alpha").unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 0);
+		undo().unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 1);
+		redo().unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2);
+		push(noop_command(), "beta").unwrap();
+		assert_eq!(JUMP_COUNT.load(std::sync::atomic::Ordering::SeqCst), 2);
+		clear().unwrap();
 	}
 
 	/// The row getters answer like the C-ABI twins: labels survive an undo

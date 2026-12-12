@@ -72,7 +72,7 @@ pub mod undo;
 pub mod vecs;
 
 #[cfg(not(feature = "docs-only"))]
-mod worker;
+pub mod worker;
 
 /// Keeps the rlib linked when a consumer only references the C ABI.
 #[cfg(not(feature = "docs-only"))]

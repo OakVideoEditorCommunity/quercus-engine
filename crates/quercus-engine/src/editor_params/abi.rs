@@ -219,16 +219,22 @@ pub unsafe extern "C" fn quercus_editor_params_snapshot(
 }
 
 /// Returns the undo revision captured by this parameter snapshot, or zero for null.
+///
+/// # Safety
+/// `params` must be null or a live parameter snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_params_revision(params: *const EditorParamHandle) -> i64 {
+pub unsafe extern "C" fn quercus_editor_params_revision(params: *const EditorParamHandle) -> i64 {
 	unsafe { params.as_ref() }
 		.map(|p| p.snapshot.revision)
 		.unwrap_or(0)
 }
 
 /// Returns the number of visible declared parameters, or zero for a null handle.
+///
+/// # Safety
+/// `params` must be null or a live parameter snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_params_count(params: *const EditorParamHandle) -> i32 {
+pub unsafe extern "C" fn quercus_editor_params_count(params: *const EditorParamHandle) -> i32 {
 	unsafe { params.as_ref() }
 		.map(|p| p.snapshot.params.len() as i32)
 		.unwrap_or(0)
@@ -303,8 +309,11 @@ pub unsafe extern "C" fn quercus_editor_params_label_at(
 
 /// Returns the element at `index` in a parameter's static-value list, or
 /// `i32::MIN` for null/invalid arguments. This avoids imposing an array-size limit.
+///
+/// # Safety
+/// `params` must be null or a live parameter snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_params_value_element_at(
+pub unsafe extern "C" fn quercus_editor_params_value_element_at(
 	params: *const EditorParamHandle,
 	param: i32,
 	index: i32,
@@ -323,8 +332,11 @@ pub extern "C" fn quercus_editor_params_value_element_at(
 
 /// Returns the element at `index` in a parameter's keyframe-track list, or
 /// `i32::MIN` for null/invalid arguments.
+///
+/// # Safety
+/// `params` must be null or a live parameter snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_params_track_element_at(
+pub unsafe extern "C" fn quercus_editor_params_track_element_at(
 	params: *const EditorParamHandle,
 	param: i32,
 	index: i32,

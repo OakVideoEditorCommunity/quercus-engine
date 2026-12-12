@@ -50,9 +50,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use quercus_node::factory::{DynNodeConstructor, DynamicNodeMeta};
+use quercus_node::id::NodeId;
 use quercus_node::input::{flags as input_flags, Input};
 use quercus_node::node::{Category, NodeBehavior, NodeCore};
 use quercus_node::nodes::plugin::{PluginInstanceHandle, PluginNode, SOURCE_CLIP, TEXTURE_INPUT};
+use quercus_node::project::Project;
 use quercus_node::value::{NodeValue, ValueType};
 
 use crate::handle::RefBox;
@@ -124,15 +126,62 @@ pub fn unregister_instance(id: u64) {
 		.remove(&id);
 }
 
+/// Synchronize one bound instance from its node after a history or project edit.
+///
+/// This only refreshes the local parameter mirror; it never creates an undo
+/// command or calls back into the plugin.
+pub(crate) fn sync_ofx_node_instance(project: Arc<Mutex<Project>>, node_id: NodeId) -> bool {
+	sync_ofx_node_instance_changes(project, node_id).is_some()
+}
+
+pub(crate) fn sync_ofx_node_instance_changes(
+	project: Arc<Mutex<Project>>,
+	node_id: NodeId,
+) -> Option<Vec<String>> {
+	let handle = {
+		let guard = project.lock().ok()?;
+		guard
+			.graph
+			.get(node_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<PluginNode>())
+			.map(|plugin| plugin.instance_handle())
+	};
+	let instance = instance_from_id(handle?.0)?;
+	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+	let entry = guard.graph.get(node_id)?;
+	let mut changed = Vec::new();
+	for param in &instance.value.params.params {
+		let node_value = entry.core.standard_value(&param.def.name, -1);
+		if let Some(value) = param.value_from_node_value(&node_value) {
+			if param.get() != value {
+				param.set_ofx(value);
+				changed.push(param.def.name.clone());
+			}
+		} else if param.def.ofx_type == ofx::TYPE_PARAMETRIC {
+			if let NodeValue::Text(ref text) = node_value {
+				let previous = param.get();
+				set_text_param(&instance.value, &param.def.name, &text);
+				if param.get() != previous {
+					changed.push(param.def.name.clone());
+				}
+			}
+		}
+		let track = entry.core.keyframe_track(&param.def.name, -1).cloned();
+		if param.animation_track() != track && !changed.contains(&param.def.name) {
+			changed.push(param.def.name.clone());
+		}
+		param.set_animation_track(track);
+	}
+	Some(changed)
+}
+
 /// Current registration count (tests/diagnostics).
 pub fn registered_instance_count() -> usize {
 	instances().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Triggers a push-button parameter (the Rust counterpart of the C++
-/// `quercusengine_plugin_node_push_button_clicked`; called by the
-/// inspector's button widget).
-///
+/// Triggers a push-button parameter; called by the inspector's button widget.
 /// OFX push buttons carry no value: the host's press signal is a single
 /// set on the parameter, then the press is routed to the plugin as
 /// `kOfxActionInstanceChanged` (UserEdited) so the plugin reacts in its
@@ -401,6 +450,72 @@ fn default_value_for_param(def: &ParamDef) -> Option<NodeValue> {
 		// return QVariant()).
 		_ => None,
 	}
+}
+
+pub(crate) fn numeric_input_property(
+	props: &PropertySet,
+	name: &str,
+	value_type: ValueType,
+) -> Option<NodeValue> {
+	let double = |index| prop_double(props, name, index);
+	match value_type {
+		ValueType::Int => Some(NodeValue::Int(prop_int(props, name, 0) as i64)),
+		ValueType::Float => Some(NodeValue::Float(double(0))),
+		ValueType::Vec2 => Some(NodeValue::Vec2([double(0), double(1)])),
+		ValueType::Vec3 => Some(NodeValue::Vec3([double(0), double(1), double(2)])),
+		ValueType::Color => Some(NodeValue::Color([
+			double(0),
+			double(1),
+			double(2),
+			double(3),
+		])),
+		_ => None,
+	}
+}
+
+pub(crate) fn choice_input_properties(
+	props: &PropertySet,
+	value_type: ValueType,
+) -> Vec<(String, NodeValue)> {
+	let mut option_labels = Vec::new();
+	let mut option_values = Vec::new();
+	for index in 0..props.dimension(ofx::P_CHOICE_OPTION) {
+		option_labels.push(prop_str(props, ofx::P_CHOICE_OPTION, index));
+	}
+	for index in 0..props.dimension(ofx::P_CHOICE_ENUM) {
+		option_values.push(prop_str(props, ofx::P_CHOICE_ENUM, index));
+	}
+	if option_labels.is_empty() && !option_values.is_empty() {
+		option_labels = option_values.clone();
+	}
+	if option_values.is_empty() && !option_labels.is_empty() {
+		option_values = option_labels.clone();
+	}
+
+	let order_count = props.dimension(ofx::P_CHOICE_ORDER);
+	if order_count == option_labels.len() && option_labels.len() == option_values.len() {
+		let mut indices: Vec<usize> = (0..option_labels.len()).collect();
+		indices.sort_by_key(|index| prop_int(props, ofx::P_CHOICE_ORDER, *index));
+		option_labels = indices
+			.iter()
+			.map(|index| option_labels[*index].clone())
+			.collect();
+		option_values = indices
+			.iter()
+			.map(|index| option_values[*index].clone())
+			.collect();
+	}
+
+	let mut properties = Vec::new();
+	for label in option_labels {
+		properties.push(("combo_option".to_string(), NodeValue::Text(label)));
+	}
+	if value_type == ValueType::StrCombo {
+		for value in option_values {
+			properties.push(("combo_value".to_string(), NodeValue::Text(value)));
+		}
+	}
+	properties
 }
 
 /// Per-plugin default-value cache (C++ g_plugin_param_defaults, plugin.cpp:37).
@@ -790,49 +905,9 @@ fn build_core(inst: &Instance) -> NodeCore {
 		}
 
 		if matches!(value_type, ValueType::Combo | ValueType::StrCombo) {
-			let mut option_labels = Vec::new();
-			let mut option_values = Vec::new();
-			let label_count = def.props.dimension(ofx::P_CHOICE_OPTION);
-			let value_count = def.props.dimension(ofx::P_CHOICE_ENUM);
-			for i in 0..label_count {
-				option_labels.push(prop_str(&def.props, ofx::P_CHOICE_OPTION, i));
-			}
-			for i in 0..value_count {
-				option_values.push(prop_str(&def.props, ofx::P_CHOICE_ENUM, i));
-			}
-			if option_labels.is_empty() && !option_values.is_empty() {
-				option_labels = option_values.clone();
-			}
-			if option_values.is_empty() && !option_labels.is_empty() {
-				option_values = option_labels.clone();
-			}
-
-			// Stable sort by ChoiceOrder (plugin.cpp:449-472).
-			let order_count = def.props.dimension(ofx::P_CHOICE_ORDER);
-			if order_count == option_labels.len() && option_labels.len() == option_values.len() {
-				let mut indices: Vec<usize> = (0..option_labels.len()).collect();
-				indices.sort_by_key(|&i| prop_int(&def.props, ofx::P_CHOICE_ORDER, i));
-				option_labels = indices.iter().map(|&i| option_labels[i].clone()).collect();
-				option_values = indices.iter().map(|&i| option_values[i].clone()).collect();
-			}
-
-			// combo options are carried via repeated-key properties (NodeValue
-			// has no string-table variant; consumers collect all
-			// ("combo_option", _), and str_combo's value table is
-			// ("combo_value", _)—the equivalent of C++ set_combo_box_strings /
-			// "combo_value_str").
-			for label in &option_labels {
-				input
-					.properties
-					.push(("combo_option".to_string(), NodeValue::Text(label.clone())));
-			}
-			if matches!(value_type, ValueType::StrCombo) {
-				for value in &option_values {
-					input
-						.properties
-						.push(("combo_value".to_string(), NodeValue::Text(value.clone())));
-				}
-			}
+			input
+				.properties
+				.extend(choice_input_properties(&def.props, value_type));
 		}
 
 		core.add_input(input);
@@ -1240,13 +1315,16 @@ static EXECUTOR_INSTALLED: OnceLock<()> = OnceLock::new();
 /// render pipeline on its own.
 pub fn install_render_executor() {
 	EXECUTOR_INSTALLED.get_or_init(|| {
+		crate::node::install_graph_lifecycle_observer();
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
-		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
+		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(
+			|identifier, instance_key| shared_plugin_instance(identifier, instance_key),
+		)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {
 				return false;
 			}
-			let Some(id) = shared_plugin_instance(identifier) else {
+			let Some(id) = shared_plugin_instance(identifier, 0) else {
 				return false;
 			};
 			instance_from_id(id)
@@ -1262,20 +1340,18 @@ pub fn install_render_executor() {
 // creates per plugin identifier + process-level cache)
 // ---------------------------------------------------------------------------
 
-/// A montage effect stack carries a plugin identifier rather than an instance
-/// id (the montage is resolved from the timeline in the main process, while
-/// instances live in the render process). The render process creates instances
-/// on demand through this factory and caches them: parameters are injected by
-/// the montage before every render (the values overrides of
-/// [`execute_plugin_job`]), and the worker renders sequentially on a single
-/// thread, so shared instances have no cross-frame state conflicts.
-fn shared_plugin_instance(identifier: &str) -> Option<u64> {
+/// A montage effect stack carries a plugin identifier and a stable instance key
+/// (zero when the caller has no node-specific key). The render process creates
+/// instances on demand and caches them by `(type_id, instance_key)`, so two OFX
+/// nodes using the same plugin never share private state.
+fn shared_plugin_instance(identifier: &str, instance_key: u64) -> Option<u64> {
 	static SHARED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 	let cache = SHARED.get_or_init(|| Mutex::new(HashMap::new()));
+	let cache_key = format!("{identifier}#{instance_key}");
 	if let Some(&id) = cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.get(identifier)
+		.get(&cache_key)
 	{
 		return Some(id);
 	}
@@ -1289,7 +1365,7 @@ fn shared_plugin_instance(identifier: &str) -> Option<u64> {
 	cache
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
-		.insert(identifier.to_string(), id);
+		.insert(cache_key, id);
 	Some(id)
 }
 

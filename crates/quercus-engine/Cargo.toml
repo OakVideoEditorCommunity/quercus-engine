@@ -11,7 +11,15 @@ links = "quercus_engine_native"
 readme = "README.md"
 keywords = ["video", "editor", "media", "ffmpeg", "c-abi"]
 categories = ["multimedia::video", "api-bindings"]
-include = ["src/**/*.rs", "include/**/*.h", "README.md", "LICENSE", "Cargo.toml", "build.rs"]
+include = [
+  "src/*.rs",
+  "src/**/*.rs",
+  "include/**/*.h",
+  "README.md",
+  "LICENSE",
+  "Cargo.toml",
+  "build.rs",
+]
 
 [package.metadata.docs.rs]
 no-default-features = true
@@ -23,7 +31,22 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
 default = ["native"]
-native = ["dep:serde", "dep:serde_json", "dep:libc", "dep:quercus-audio", "dep:quercus-codec", "dep:quercus-core", "dep:quercus-node", "dep:quercus-ofx-plugin", "dep:quercus-otio", "dep:quercus-render", "dep:quercus-storage", "dep:quercus-task", "dep:quercus-timeline", "dep:quercus-undo"]
+native = [
+  "dep:serde",
+  "dep:serde_json",
+  "dep:libc",
+  "dep:quercus-audio",
+  "dep:quercus-codec",
+  "dep:quercus-core",
+  "dep:quercus-node",
+  "dep:quercus-ofx-plugin",
+  "dep:quercus-otio",
+  "dep:quercus-render",
+  "dep:quercus-storage",
+  "dep:quercus-task",
+  "dep:quercus-timeline",
+  "dep:quercus-undo",
+]
 ffmpeg-static = ["quercus-codec/ffmpeg-static"]
 # docs.rs builds an empty, dependency-free crate page: the real interface is
 # the C ABI in include/quercus_engine.h and the SDK documentation.

@@ -96,7 +96,7 @@ pub const SETTING_OUTPUT_TRANSFER: &str = "outputtransfer";
 impl Project {
 	/// New empty project (no root folder until [`Project::initialize`]).
 	pub fn new() -> Arc<Mutex<Project>> {
-		Arc::new(Mutex::new(Project {
+		let project = Arc::new(Mutex::new(Project {
 			graph: Graph::new(),
 			root: NodeId::INVALID,
 			settings: std::collections::HashMap::new(),
@@ -105,7 +105,13 @@ impl Project {
 			uuid: generate_uuid(),
 			cache_location_setting: 0,
 			custom_cache_path: String::new(),
-		}))
+		}));
+		project
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.graph
+			.set_owner(Arc::downgrade(&project));
+		project
 	}
 
 	/// Create the root folder and default state (C++ `initialize()`).
@@ -137,7 +143,7 @@ impl Project {
 				entry.core.links.clear();
 			}
 		}
-		self.graph = Graph::new();
+		self.graph.reset();
 		self.root = NodeId::INVALID;
 		Ok(())
 	}

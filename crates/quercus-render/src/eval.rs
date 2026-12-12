@@ -256,7 +256,7 @@ pub fn plugin_executor() -> Option<Arc<PluginExecutor>> {
 /// plugin identifiers, not instance ids (the montage is resolved from
 /// the timeline in the main process; the instance lives in whichever
 /// process renders the frame).
-pub type PluginInstanceFactory = dyn Fn(&str) -> Option<u64> + Send + Sync;
+pub type PluginInstanceFactory = dyn Fn(&str, u64) -> Option<u64> + Send + Sync;
 
 static PLUGIN_INSTANCE_FACTORY: std::sync::OnceLock<
 	std::sync::Mutex<Option<Arc<PluginInstanceFactory>>>,
@@ -3103,7 +3103,7 @@ fn apply_montage_effect(
 			);
 			return src;
 		};
-		let Some(instance) = factory(&effect.type_id) else {
+		let Some(instance) = factory(&effect.type_id, 0) else {
 			warn_unsupported_once(
 				&effect.type_id,
 				"no evaluator: unknown built-in effect or OFX plugin unavailable in this process",

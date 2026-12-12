@@ -40,13 +40,15 @@ extern int ofx_param_kind_of(void *param);
 extern int ofx_param_invalid_kind_impl(void *param);
 extern int ofx_param_get_impl(void *param, int kind, void *out);
 extern int ofx_param_get_at_time_impl(void *param, double time, int kind, void *out);
+extern int ofx_param_get_derivative_impl(void *param, double time, int kind, void *out);
+extern int ofx_param_get_integral_impl(void *param, double time1, double time2, int kind,
+                                       void *out);
 extern int ofx_param_set_impl(void *param, int kind, const void *in);
 extern int ofx_param_set_at_time_impl(void *param, double time, int kind, const void *in);
 extern int ofx_param_get_string_impl(void *param, char **out);
 extern int ofx_param_get_string_at_time_impl(void *param, double time, char **out);
 extern int ofx_param_set_string_impl(void *param, const char *in);
 extern int ofx_param_set_string_at_time_impl(void *param, double time, const char *in);
-extern int ofx_param_missing_feature_impl(void *param);
 
 enum {
     KIND_INT = 1,
@@ -321,17 +323,63 @@ int ofx_param_set_value_at_time_shim(void *param, double time, ...)
     return r;
 }
 
-/* derivative/integral: deferred to follow-up work when interpolation derivatives/integrals
- * are implemented; consumes no va_args and returns kOfxStatErrMissingHostFeature. */
+static int math_dispatch(void *param, double time1, double time2, int integral, int kind,
+                         va_list ap)
+{
+    if (kind == 0) {
+        return ofx_param_invalid_kind_impl(param);
+    }
+
+    double *outputs[4] = { 0 };
+    int dimensions = 0;
+    switch (kind) {
+    case KIND_DOUBLE:
+        dimensions = 1;
+        break;
+    case KIND_RGB:
+        dimensions = 3;
+        break;
+    case KIND_RGBA:
+        dimensions = 4;
+        break;
+    default:
+        return ofx_param_invalid_kind_impl(param);
+    }
+    for (int index = 0; index < dimensions; ++index) {
+        outputs[index] = va_arg(ap, double *);
+        if (!outputs[index]) {
+            return 11; /* kOfxStatErrValue */
+        }
+    }
+
+    double values[4] = { 0.0, 0.0, 0.0, 0.0 };
+    int result = integral
+        ? ofx_param_get_integral_impl(param, time1, time2, kind, values)
+        : ofx_param_get_derivative_impl(param, time1, kind, values);
+    if (result == 0) {
+        for (int index = 0; index < dimensions; ++index) {
+            *outputs[index] = values[index];
+        }
+    }
+    return result;
+}
+
 int ofx_param_get_derivative_shim(void *param, double time, ...)
 {
-    (void)time;
-    return ofx_param_missing_feature_impl(param);
+    va_list ap;
+    va_start(ap, time);
+    int kind = ofx_param_kind_of(param);
+    int result = math_dispatch(param, time, time, 0, kind, ap);
+    va_end(ap);
+    return result;
 }
 
 int ofx_param_get_integral_shim(void *param, double time1, double time2, ...)
 {
-    (void)time1;
-    (void)time2;
-    return ofx_param_missing_feature_impl(param);
+    va_list ap;
+    va_start(ap, time2);
+    int kind = ofx_param_kind_of(param);
+    int result = math_dispatch(param, time1, time2, 1, kind, ap);
+    va_end(ap);
+    return result;
 }

@@ -72,7 +72,7 @@ use std::slice;
 use std::thread;
 mod framecache;
 mod ipc;
-pub(crate) mod ofx_host;
+pub mod ofx_host;
 #[cfg(test)]
 mod process_tests;
 #[cfg(test)]

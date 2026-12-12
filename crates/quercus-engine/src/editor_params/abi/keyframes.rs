@@ -6,8 +6,11 @@ use crate::handle::NativeMirror;
 
 /// Returns the number of keys on one parameter element track. Returns zero for
 /// invalid arguments and for an absent or empty track.
+///
+/// # Safety
+/// `params` must be null or a live parameter snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_params_keyframe_count(
+pub unsafe extern "C" fn quercus_editor_params_keyframe_count(
 	params: *const EditorParamHandle,
 	param: i32,
 	element: i32,

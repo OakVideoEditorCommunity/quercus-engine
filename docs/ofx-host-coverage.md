@@ -55,7 +55,7 @@ Legend:
 | `kOfxActionDescribeInContext` | Full | |
 | `kOfxActionCreateInstance` | Full | |
 | `kOfxActionDestroyInstance` | Full | |
-| `kOfxActionInstanceChanged` | Full | User/plugin/time reasons |
+| `kOfxActionInstanceChanged` | Full | Begin/End brackets, null `outArgs`, user/plugin/time reasons; Undo/Redo/Load notify changed parameters |
 | `kOfxActionBeginInstanceChanged` | Missing | Plug-ins cannot bracket a batch of changes |
 | `kOfxActionEndInstanceChanged` | Missing | |
 | `kOfxActionBeginInstanceEdit` | Missing | No edit brackets for undo grouping |
@@ -125,14 +125,23 @@ Host capability flags declare string, choice, boolean and custom animation as un
 | --- | --- | --- |
 | `paramGetValue` / `paramSetValue` / `...AtTime` | Full | Variadic C shim per parameter kind |
 | Keyframe queries (`paramGetNumKeys`, `paramGetKeyTime`, `paramGetKeyIndex`, `paramDeleteKey`, `paramDeleteAllKeys`) | Full | |
-| `paramGetDerivative` | Missing | Returns `kOfxStatErrMissingHostFeature` (`src/suites/param.rs:826`) |
-| `paramGetIntegral` | Missing | Same |
-| `paramCopy` | Full | |
+| `paramGetDerivative` | Full | Double/RGB/RGBA, component-wise Hold/Linear/Bezier; other types return `kOfxStatErrUnsupported` |
+| `paramGetIntegral` | Full | Double/RGB/RGBA, analytic Bezier integration, reverse intervals and constant pre/post-key regions |
+| `paramCopy` | Partial | Core value/track replacement is implemented; uncommon filtered and self-copy edge cases remain hardening work |
 | `paramEditBegin` / `paramEditEnd` | Full | Maps to the undo transaction brackets |
 | `OfxParametricParameterSuite` | Full | Control-point get/set/add/delete (`src/suites/parametric.rs`) |
 
 ### 4.3 Parameter UI
 
+- Dynamic Secret, Enabled, Label, Hint, Min/Max, DisplayMin/DisplayMax and Choice options
+  synchronize incrementally into `NodeCore::Input` without rebuilding the node; edits are
+  undoable and preserve values, tracks, connections and identity.
+- Loop, ping-pong, relative and independent pre/post-key extrapolation are serializable and
+  deterministic across value, derivative, integral, XML and worker snapshots; ease remains a
+  Bezier preset rather than a new interpolation type.
+- Worker instances are isolated by `(type_id, instance_key)`; main-process and worker renders
+  agree for animated values across random seek and crash/retry, and `quercus-worker` provides
+  the executable used by process-level regression tests.
 - **Overlay interacts** are implemented (`Instance::new_interact`, `src/instance.rs:1244-1290`).
 - **Custom parameter interacts** (`kOfxParamPropInteractV1`) are **not** implemented: the property is only pre-set to null (`src/param.rs:536`), and nothing reads the plug-in's value to construct an interact. This contradicts the advertised `kOfxParamHostPropSupportsCustomInteract = 1`.
 - Parametric parameters are exposed as a JSON text value; there is no host curve editor bound to the parametric suite.
@@ -266,11 +275,10 @@ The host renders a single view. Interacts are drawn once with one viewport/pixel
 **P2 — feature breadth**
 
 11. Byte/Short/Half pixel-depth support.
-12. `paramGetDerivative` / `paramGetIntegral`.
-13. `KeyRepeat`.
-14. `drawText`.
-15. Dialog and OpenCL program suites; Metal/CUDA/OpenCL rendering.
-16. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
+12. `KeyRepeat`.
+13. `drawText`.
+14. Dialog and OpenCL program suites; Metal/CUDA/OpenCL rendering.
+15. `propReset`, functional `gotoTime`, `SingleInstance`/`Obsolete` handling.
 
 ## 11. Issue tracking
 
@@ -292,7 +300,7 @@ The functional gaps above are tracked in the upstream repository:
 | `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
-| Animation, derivative/integral, `paramCopy` | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
+| Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |
 | Tracker and paint contexts | [#10](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/10) |
 | Optional mask lifecycle and tests | [#5](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/5), [#14](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/14), [#15](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/15) |
 | Third-party compatibility validation | [#11](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/11) |

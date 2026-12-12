@@ -258,8 +258,14 @@ fn get_value_inner<'a>(
 /// Defined but with a mismatched type → kOfxStatErrUnknown; negative index,
 /// `index > dimension`, or writing `index > 0` into an empty array →
 /// kOfxStatErrBadIndex.
-fn set_value(set: &PropertySet, name: &str, index: c_int, value: Value) -> Result<(), c_int> {
-	set.with_locked(|props| {
+fn set_value(
+	handle: *mut c_void,
+	set: &PropertySet,
+	name: &str,
+	index: c_int,
+	value: Value,
+) -> Result<(), c_int> {
+	let result = set.with_locked(|props| {
 		let idx = idx(index)?;
 		let Some(p) = props.iter_mut().find(|p| p.name == name) else {
 			// Implicit creation: dimension index+1, leading slots filled with the same value
@@ -304,7 +310,11 @@ fn set_value(set: &PropertySet, name: &str, index: c_int, value: Value) -> Resul
 		let slot = p.values.get_mut(idx).ok_or(status::ERR_BAD_INDEX)?;
 		*slot = value;
 		Ok(())
-	})
+	});
+	if result.is_ok() {
+		crate::suites::param::dynamic_property_changed(handle, name)?;
+	}
+	result
 }
 
 /// propSetPointer: write the raw pointer `value` into slot `index` of the `name`
@@ -331,7 +341,7 @@ unsafe extern "C" fn prop_set_pointer(
 	unsafe {
 		caught(handle, |set| {
 			let name = c_name(name)?;
-			set_value(set, name, index, Value::Pointer(value))
+			set_value(handle, set, name, index, Value::Pointer(value))
 		})
 	}
 }
@@ -365,7 +375,7 @@ unsafe extern "C" fn prop_set_string(
 			// C semantics: truncate at the first NUL; CString::new cannot fail
 			// (from_ptr already guarantees NUL termination).
 			let s = CString::new(CStr::from_ptr(value).to_bytes()).unwrap();
-			set_value(set, name, index, Value::String(s))
+			set_value(handle, set, name, index, Value::String(s))
 		})
 	}
 }
@@ -392,7 +402,7 @@ unsafe extern "C" fn prop_set_double(
 	unsafe {
 		caught(handle, |set| {
 			let name = c_name(name)?;
-			set_value(set, name, index, Value::Double(value))
+			set_value(handle, set, name, index, Value::Double(value))
 		})
 	}
 }
@@ -420,7 +430,7 @@ unsafe extern "C" fn prop_set_int(
 	unsafe {
 		caught(handle, |set| {
 			let name = c_name(name)?;
-			set_value(set, name, index, Value::Int(value))
+			set_value(handle, set, name, index, Value::Int(value))
 		})
 	}
 }
@@ -431,12 +441,13 @@ unsafe extern "C" fn prop_set_int(
 /// != the current dimension it replaces the whole property (HS `setValueN`'s
 /// resize semantics, ofxhPropertySuite.cpp:299-311).
 fn set_values(
+	handle: *mut c_void,
 	set: &PropertySet,
 	name: &str,
 	count: c_int,
 	values: Vec<Value>,
 ) -> Result<(), c_int> {
-	set.with_locked(|props| {
+	let result = set.with_locked(|props| {
 		let Some(p) = props.iter_mut().find(|p| p.name == name) else {
 			// Same as single-element set_value: undefined properties are implicitly created per OFX semantics.
 			props.push(crate::property::Property {
@@ -463,7 +474,11 @@ fn set_values(
 			}
 		}
 		Ok(())
-	})
+	});
+	if result.is_ok() {
+		crate::suites::param::dynamic_property_changed(handle, name)?;
+	}
+	result
 }
 
 /// propSetPointerN: write the `count` raw pointers in `values[0..count]`
@@ -497,7 +512,7 @@ unsafe extern "C" fn prop_set_pointer_n(
 			let vals = (0..idx(count)?)
 				.map(|i| Value::Pointer(*values.add(i)))
 				.collect();
-			set_values(set, name, count, vals)
+			set_values(handle, set, name, count, vals)
 		})
 	}
 }
@@ -540,7 +555,7 @@ unsafe extern "C" fn prop_set_string_n(
 					CString::new(CStr::from_ptr(v).to_bytes()).unwrap(),
 				));
 			}
-			set_values(set, name, count, vals)
+			set_values(handle, set, name, count, vals)
 		})
 	}
 }
@@ -577,7 +592,7 @@ unsafe extern "C" fn prop_set_double_n(
 			let vals = (0..idx(count)?)
 				.map(|i| Value::Double(*values.add(i)))
 				.collect();
-			set_values(set, name, count, vals)
+			set_values(handle, set, name, count, vals)
 		})
 	}
 }
@@ -613,7 +628,7 @@ unsafe extern "C" fn prop_set_int_n(
 			let vals = (0..idx(count)?)
 				.map(|i| Value::Int(*values.add(i)))
 				.collect();
-			set_values(set, name, count, vals)
+			set_values(handle, set, name, count, vals)
 		})
 	}
 }

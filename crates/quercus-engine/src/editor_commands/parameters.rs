@@ -95,7 +95,9 @@ pub fn upsert_keyframe(
 		bezier_in,
 		bezier_out,
 	});
-	restore_track_command(p, node, input, element, old, new, "Set Keyframe")
+	restore_track_command(p, node, input, element, old, new, "Set Keyframe")?;
+	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	Ok(())
 }
 
 /// Removes the keyframe at an exact rational time. Missing tracks or keys are
@@ -122,7 +124,9 @@ pub fn remove_keyframe(
 	if !new.remove_key(time) {
 		return Err("keyframe: no key at that time".into());
 	}
-	restore_track_command(p, node, input, element, Some(old), new, "Remove Keyframe")
+	restore_track_command(p, node, input, element, Some(old), new, "Remove Keyframe")?;
+	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	Ok(())
 }
 
 /// Sets a value at `time` using quercus-node's standard/keyframed mutation rules.
@@ -152,7 +156,9 @@ pub fn set_value_at_time(
 		)
 		.map_err(|e| e.to_string())?
 	};
-	push(command, "Set Parameter at Time")
+	push(command, "Set Parameter at Time")?;
+	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, time.to_f64())?;
+	Ok(())
 }
 
 /// Triggers a push-button parameter on an OFX plugin node.
@@ -224,5 +230,7 @@ pub fn set_text_value(
 			},
 		),
 		"Set Parameter",
-	)
+	)?;
+	quercus_ofx_plugin::node::notify_ofx_user_edit(p.clone(), node, input, 0.0)?;
+	Ok(())
 }

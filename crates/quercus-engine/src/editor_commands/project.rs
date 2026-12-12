@@ -141,6 +141,7 @@ pub fn load_ove(path: &Path) -> Result<ProjectRef, String> {
 	guard.filename = (&abs.to_string_lossy()).to_string();
 	guard.modified = false;
 	drop(guard);
+	quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone());
 	Ok(project)
 }
 

@@ -153,7 +153,7 @@ fn instance_registry_roundtrip() {
 fn shared_instance_unknown_identifier_yields_none() {
 	// Identifier absent from the cache → None (the montage path uses this to warn
 	// "no evaluator" and pass through).
-	assert!(shared_plugin_instance("com.example.definitely-missing").is_none());
+	assert!(shared_plugin_instance("com.example.definitely-missing", 0).is_none());
 }
 
 /// The simplest real plugin (AddOFX: adds a constant to every pixel) renders
@@ -182,7 +182,7 @@ fn render_real_plugin_smoke(identifier: &str) {
 		return;
 	}
 	install_render_executor();
-	let instance = shared_plugin_instance(identifier)
+	let instance = shared_plugin_instance(identifier, 0)
 		.expect("the shared instance factory resolves the plugin");
 	if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
 		let inst = instance_from_id(instance).expect("registered");
@@ -1490,12 +1490,15 @@ fn shared_plugin_instance_caches_and_misses() {
 		eprintln!("SKIP: test plugin not built");
 		return;
 	}
-	let first =
-		shared_plugin_instance("org.quercus.test-plugin").expect("first access creates instance");
+	let first = shared_plugin_instance("org.quercus.test-plugin", 1)
+		.expect("first access creates instance");
 	let second =
-		shared_plugin_instance("org.quercus.test-plugin").expect("second access hits cache");
+		shared_plugin_instance("org.quercus.test-plugin", 1).expect("second access hits cache");
 	assert_eq!(first, second);
-	assert!(shared_plugin_instance("com.example.no-such-plugin").is_none());
+	let third = shared_plugin_instance("org.quercus.test-plugin", 2)
+		.expect("a distinct instance key creates a distinct instance");
+	assert_ne!(first, third);
+	assert!(shared_plugin_instance("com.example.no-such-plugin", 0).is_none());
 }
 
 /// Runs the full render_real_plugin_smoke path with the test plugin produced by

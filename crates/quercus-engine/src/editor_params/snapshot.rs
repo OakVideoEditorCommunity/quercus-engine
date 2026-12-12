@@ -116,6 +116,34 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 					},
 				));
 			}
+			if let Some((_, _, track)) = core.keyframes.iter().find(|(id, _, _)| id == &input.id) {
+				if track.behavior.pre != keyframe::ExtrapolationMode::Hold {
+					properties.push(ParamProperty {
+						key: "pre_extrapolation".into(),
+						value: ParamValue {
+							pod: QuercusNodeValue::from_node_value(
+								ValueType::Int,
+								&NodeValue::Int(track.behavior.pre.to_u8() as i64),
+							)
+							.ok(),
+							text: None,
+						},
+					});
+				}
+				if track.behavior.post != keyframe::ExtrapolationMode::Hold {
+					properties.push(ParamProperty {
+						key: "post_extrapolation".into(),
+						value: ParamValue {
+							pod: QuercusNodeValue::from_node_value(
+								ValueType::Int,
+								&NodeValue::Int(track.behavior.post.to_u8() as i64),
+							)
+							.ok(),
+							text: None,
+						},
+					});
+				}
+			}
 			let mut values: Vec<(i32, ParamValue)> = core
 				.standard_values
 				.iter()

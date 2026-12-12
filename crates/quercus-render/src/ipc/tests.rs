@@ -75,6 +75,7 @@ fn ofx_job_wire_roundtrip() {
 	let job = OfxJobMsg {
 		job: 7,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 42,
 		time: 0.5,
 		effect_input_id: "Source".into(),
 		inputs: vec![
@@ -1145,7 +1146,9 @@ fn region_keys_are_isolation_safe() {
 #[test]
 fn ofx_job_msg_animation_snapshot_roundtrip() {
 	use quercus_core::Rational;
-	use quercus_node::keyframe::{Interpolation, Keyframe, KeyframeTrack};
+	use quercus_node::keyframe::{
+		ExtrapolationMode, Interpolation, Keyframe, KeyframeTrack, TrackBehavior,
+	};
 	use quercus_node::value::NodeValue;
 
 	let mut track = KeyframeTrack::default();
@@ -1163,10 +1166,15 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 		bezier_in: (0.0, 0.0),
 		bezier_out: (0.0, 0.0),
 	});
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::PingPong,
+	};
 
 	let msg = OfxJobMsg {
 		job: 9,
 		type_id: "org.quercus.test-plugin".into(),
+		instance_key: 7,
 		time: 0.75,
 		effect_input_id: "Source".into(),
 		inputs: Vec::new(),
@@ -1185,4 +1193,7 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 	assert_eq!(restored.keys()[0].bezier_out, (0.3, 0.5));
 	assert_eq!(restored.keys()[1].time, Rational::new(3, 2));
 	assert_eq!(restored.keys()[1].value, NodeValue::Float(1.0));
+	assert_eq!(restored.behavior.pre, ExtrapolationMode::Relative);
+	assert_eq!(restored.behavior.post, ExtrapolationMode::PingPong);
+	assert_eq!(round.instance_key, 7);
 }

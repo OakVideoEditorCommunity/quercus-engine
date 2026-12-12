@@ -206,16 +206,22 @@ pub unsafe extern "C" fn quercus_editor_graph_snapshot(
 }
 
 /// Returns the undo revision captured by the snapshot, or zero for a null graph.
+///
+/// # Safety
+/// `graph` must be null or a live graph snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_graph_revision(graph: *const EditorGraphHandle) -> i64 {
+pub unsafe extern "C" fn quercus_editor_graph_revision(graph: *const EditorGraphHandle) -> i64 {
 	unsafe { graph.as_ref() }
 		.map(|g| g.snapshot.revision)
 		.unwrap_or(0)
 }
 
 /// Returns the number of nodes in the immutable snapshot, or zero for null.
+///
+/// # Safety
+/// `graph` must be null or a live graph snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_graph_node_count(graph: *const EditorGraphHandle) -> i32 {
+pub unsafe extern "C" fn quercus_editor_graph_node_count(graph: *const EditorGraphHandle) -> i32 {
 	unsafe { graph.as_ref() }
 		.map(|g| g.snapshot.nodes.len() as i32)
 		.unwrap_or(0)
@@ -376,8 +382,11 @@ pub unsafe extern "C" fn quercus_editor_graph_port_label_at(
 }
 
 /// Returns the number of real and synthetic edges, or zero for a null graph.
+///
+/// # Safety
+/// `graph` must be null or a live graph snapshot handle created by this ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_editor_graph_edge_count(graph: *const EditorGraphHandle) -> i32 {
+pub unsafe extern "C" fn quercus_editor_graph_edge_count(graph: *const EditorGraphHandle) -> i32 {
 	unsafe { graph.as_ref() }
 		.map(|g| g.snapshot.edges.len() as i32)
 		.unwrap_or(0)

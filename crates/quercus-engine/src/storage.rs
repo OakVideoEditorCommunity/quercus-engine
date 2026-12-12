@@ -638,6 +638,7 @@ pub(crate) fn duplicate_library_project(
 		let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
 		guard.deep_copy().map_err(|_| Error::State)?
 	};
+	quercus_ofx_plugin::node::rebind_ofx_nodes(copy.clone());
 	let new_uuid = fresh_project_uuid();
 	{
 		let mut guard = copy.lock().unwrap_or_else(|e| e.into_inner());

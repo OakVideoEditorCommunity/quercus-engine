@@ -500,8 +500,14 @@ pub extern "C" fn quercus_core_videoparams_default() -> QuercusVideoParams {
 /// not the null rational, the pixel format is a real format (not
 /// `Invalid`/`Count`) and `channel_count > 0`. The resolution divider is not
 /// part of the check. Returns `false` for a null `params`.
+///
+/// # Safety
+/// `params` must be null or point to a live, properly aligned
+/// [`QuercusVideoParams`] for the duration of the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_core_videoparams_is_valid(params: *const QuercusVideoParams) -> bool {
+pub unsafe extern "C" fn quercus_core_videoparams_is_valid(
+	params: *const QuercusVideoParams,
+) -> bool {
 	if params.is_null() {
 		return false;
 	}
@@ -519,8 +525,12 @@ pub extern "C" fn quercus_core_videoparams_is_valid(params: *const QuercusVideoP
 /// Panics (and therefore aborts at the C ABI boundary) when the stored
 /// divider is `0`, because the underlying division is unchecked; validate the
 /// parameter set before calling.
+///
+/// # Safety
+/// `params` must be null or point to a live, properly aligned
+/// [`QuercusVideoParams`] for the duration of the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_core_videoparams_effective_width(
+pub unsafe extern "C" fn quercus_core_videoparams_effective_width(
 	params: *const QuercusVideoParams,
 ) -> i32 {
 	if params.is_null() {
@@ -540,8 +550,12 @@ pub extern "C" fn quercus_core_videoparams_effective_width(
 /// Panics (and therefore aborts at the C ABI boundary) when the stored
 /// divider is `0`, because the underlying division is unchecked; validate the
 /// parameter set before calling.
+///
+/// # Safety
+/// `params` must be null or point to a live, properly aligned
+/// [`QuercusVideoParams`] for the duration of the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_core_videoparams_effective_height(
+pub unsafe extern "C" fn quercus_core_videoparams_effective_height(
 	params: *const QuercusVideoParams,
 ) -> i32 {
 	if params.is_null() {
@@ -551,8 +565,12 @@ pub extern "C" fn quercus_core_videoparams_effective_height(
 }
 
 /// Bytes per pixel for this parameter set; -1 when params is null.
+///
+/// # Safety
+/// `params` must be null or point to a live, properly aligned
+/// [`QuercusVideoParams`] for the duration of the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_core_videoparams_bytes_per_pixel(
+pub unsafe extern "C" fn quercus_core_videoparams_bytes_per_pixel(
 	params: *const QuercusVideoParams,
 ) -> i32 {
 	if params.is_null() {
@@ -568,8 +586,14 @@ pub extern "C" fn quercus_core_videoparams_bytes_per_pixel(
 /// divider-applied effective sizes — and adding no row alignment or padding;
 /// an unknown pixel format contributes 0 bytes. Returns `-1` when `params` is
 /// null; the pointer is read but not retained.
+///
+/// # Safety
+/// `params` must be null or point to a live, properly aligned
+/// [`QuercusVideoParams`] for the duration of the call.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_core_videoparams_buffer_size(params: *const QuercusVideoParams) -> i32 {
+pub unsafe extern "C" fn quercus_core_videoparams_buffer_size(
+	params: *const QuercusVideoParams,
+) -> i32 {
 	if params.is_null() {
 		return -1;
 	}
@@ -696,7 +720,7 @@ mod tests {
 		let mut p = quercus_core_videoparams_default();
 		assert_eq!((p.width, p.height, p.divider), (0, 0, 1));
 		assert_eq!(p.format, -1, "invalid pixel format by default");
-		assert!(!quercus_core_videoparams_is_valid(&p));
+		assert!(!unsafe { quercus_core_videoparams_is_valid(&p) });
 
 		// Round-trip through native: every field survives.
 		p.width = 1920;
@@ -715,19 +739,22 @@ mod tests {
 		);
 		assert_eq!((back.time_base_num, back.time_base_den), (1, 25));
 		assert_eq!(&back.colorspace[..6], b"acescg");
-		assert!(quercus_core_videoparams_is_valid(&back));
+		assert!(unsafe { quercus_core_videoparams_is_valid(&back) });
 
 		// Computed helpers follow native semantics.
 		p.divider = 2;
-		assert_eq!(quercus_core_videoparams_effective_width(&p), 960);
-		assert_eq!(quercus_core_videoparams_effective_height(&p), 540);
-		assert!(quercus_core_videoparams_bytes_per_pixel(&p) > 0);
-		assert!(quercus_core_videoparams_buffer_size(&p) > 0);
+		assert_eq!(unsafe { quercus_core_videoparams_effective_width(&p) }, 960);
+		assert_eq!(
+			unsafe { quercus_core_videoparams_effective_height(&p) },
+			540
+		);
+		assert!(unsafe { quercus_core_videoparams_bytes_per_pixel(&p) } > 0);
+		assert!(unsafe { quercus_core_videoparams_buffer_size(&p) } > 0);
 
 		// Null reads are safe.
-		assert!(!quercus_core_videoparams_is_valid(std::ptr::null()));
+		assert!(!unsafe { quercus_core_videoparams_is_valid(std::ptr::null()) });
 		assert_eq!(
-			quercus_core_videoparams_bytes_per_pixel(std::ptr::null()),
+			unsafe { quercus_core_videoparams_bytes_per_pixel(std::ptr::null()) },
 			-1
 		);
 	}

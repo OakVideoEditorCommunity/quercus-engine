@@ -413,7 +413,7 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	let Some(factory) = eval::plugin_instance_factory() else {
 		return fail("no plugin instance factory installed in the OFX host".to_string());
 	};
-	let Some(instance) = factory(&job.type_id) else {
+	let Some(instance) = factory(&job.type_id, job.instance_key) else {
 		return fail(format!(
 			"unknown or unavailable OFX plugin: {}",
 			job.type_id

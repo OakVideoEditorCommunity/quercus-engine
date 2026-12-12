@@ -335,10 +335,11 @@ fn add_node_command(
 					return;
 				};
 				let mut g = lock(&p1);
-				st.1 = Some(match st.1 {
+				let node_id = match st.1 {
 					Some(id) => g.graph.add_entry(entry, id),
 					None => g.graph.add_node(entry.core, entry.behavior),
-				});
+				};
+				st.1 = Some(node_id);
 			},
 			move || {
 				let mut st = s2.lock().unwrap_or_else(|e| e.into_inner());
@@ -855,8 +856,12 @@ pub unsafe extern "C" fn quercus_effect_chain_insert(
 
 /// Undoable removal ("Remove Effect") of `effect` from `host`'s chain;
 /// false on failure.
+///
+/// # Safety
+/// `project` must be null or a valid pointer to a live [`ProjectHandle`]
+/// created by this engine.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_effect_chain_remove(
+pub unsafe extern "C" fn quercus_effect_chain_remove(
 	project: *const ProjectHandle,
 	host: u64,
 	effect: u64,
@@ -874,8 +879,12 @@ pub extern "C" fn quercus_effect_chain_remove(
 
 /// Undoable reorder ("Reorder Effect") of `effect` to chain position
 /// `new_index` (an insertion index after removal); false on failure.
+///
+/// # Safety
+/// `project` must be null or a valid pointer to a live [`ProjectHandle`]
+/// created by this engine.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_effect_chain_move(
+pub unsafe extern "C" fn quercus_effect_chain_move(
 	project: *const ProjectHandle,
 	host: u64,
 	effect: u64,
@@ -895,8 +904,12 @@ pub extern "C" fn quercus_effect_chain_move(
 
 /// Undoable enable toggle ("Toggle Effect") of an effect node; false on
 /// failure.
+///
+/// # Safety
+/// `project` must be null or a valid pointer to a live [`ProjectHandle`]
+/// created by this engine.
 #[unsafe(no_mangle)]
-pub extern "C" fn quercus_effect_set_enabled(
+pub unsafe extern "C" fn quercus_effect_set_enabled(
 	project: *const ProjectHandle,
 	effect: u64,
 	enabled: bool,

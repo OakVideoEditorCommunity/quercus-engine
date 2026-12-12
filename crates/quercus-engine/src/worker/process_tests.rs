@@ -130,6 +130,93 @@ fn plugin_spec(src: &Texture) -> JobSpec {
 	}
 }
 
+fn animation_track() -> quercus_node::keyframe::KeyframeTrack {
+	use quercus_node::keyframe::{ExtrapolationMode, Interpolation, Keyframe, TrackBehavior};
+	let mut track = quercus_node::keyframe::KeyframeTrack::default();
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::PingPong,
+	};
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: quercus_node::value::NodeValue::Float(0.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: quercus_node::value::NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track
+}
+
+fn animated_spec(
+	src: &Texture,
+	instance: u64,
+	time: f64,
+	track: &quercus_node::keyframe::KeyframeTrack,
+) -> JobSpec {
+	let value = track
+		.value_at(Rational::from_double(time))
+		.expect("animated value");
+	JobSpec::Plugin {
+		instance,
+		type_id: "org.quercus.test-plugin".to_string(),
+		time,
+		effect_input_id: Some("Source".to_string()),
+		inputs: vec![("Source".to_string(), src.clone())],
+		values: vec![("animatedGain".to_string(), value)],
+		animations: vec![("animatedGain".to_string(), track.clone())],
+	}
+}
+
+fn main_process_render(
+	dir: &Path,
+	src: &Texture,
+	time: f64,
+	track: &quercus_node::keyframe::KeyframeTrack,
+) -> [f32; 4] {
+	let host = quercus_ofx_plugin::host::Host::global();
+	host.cache.scan_path(dir).expect("scan test plugin");
+	let instance = host
+		.create_instance("org.quercus.test-plugin", None)
+		.expect("main-process plugin instance");
+	let instance_id = quercus_ofx_plugin::node_factory::register_instance(instance.clone());
+	let (width, height) = src.size();
+	let dst = generate_frame(
+		Rational::from_double(time),
+		(width, height),
+		PixelFormat::F32,
+	)
+	.expect("destination frame");
+	let value = track
+		.value_at(Rational::from_double(time))
+		.expect("animated value")
+		.to_double();
+	let job = quercus_ofx_plugin::render_driver::RenderJob {
+		time,
+		dst: Texture::wrap_frame(dst),
+		src: Some(src.clone()),
+		effect_input_id: Some("Source".into()),
+		inputs: Vec::new(),
+		values: vec![(
+			"animatedGain".to_string(),
+			quercus_ofx_plugin::node::Value::float(value),
+		)],
+		animations: vec![("animatedGain".to_string(), track.clone())],
+		..Default::default()
+	};
+	let (out, _) = quercus_ofx_plugin::render_driver::render_frame(&instance.value, &job)
+		.expect("main-process render");
+	quercus_ofx_plugin::node_factory::unregister_instance(instance_id);
+	let frame = out.to_frame().expect("main-process frame");
+	first_pixel(&frame)
+}
+
 fn first_pixel(frame: &quercus_core::texture::Frame) -> [f32; 4] {
 	let mut out = [0f32; 4];
 	for (i, value) in out.iter_mut().enumerate() {
@@ -216,6 +303,68 @@ fn host_respawns_and_reposts_after_a_crash() {
 		"a successful re-post clears the crash count"
 	);
 	assert_eq!(first_pixel(&out)[0], 0.5, "the re-posted job still renders");
+
+	client.shutdown();
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_animation_matches_main_process_random_seek_and_retry() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("animation-random")
+		.expect("the bundled test plugin must exist (build.rs compiles it)");
+	let client = host(bin.clone(), &dir, Vec::new(), 3);
+	let track = animation_track();
+	let src = source_texture(4, 4);
+	for time in [-1.25, -0.5, 0.0, 0.25, 0.75, 1.25, 2.5] {
+		let worker = client
+			.submit(&animated_spec(&src, 11, time, &track), &src)
+			.expect("worker animated render");
+		let expected = main_process_render(&dir, &src, time, &track);
+		let actual = first_pixel(&worker);
+		for (actual, expected) in actual.into_iter().zip(expected) {
+			assert!(
+				(actual - expected).abs() < 1e-5,
+				"time={time}: main={expected}, worker={actual}"
+			);
+		}
+	}
+	client.shutdown();
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_animation_retry_is_deterministic() {
+	let Some(bin) = worker_binary() else {
+		eprintln!("SKIP: build quercus-worker to run the OFX host process tests");
+		return;
+	};
+	let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let dir = bundle_parent("animation-retry")
+		.expect("the bundled test plugin must exist (build.rs compiles it)");
+	let marker = dir.join("crash-once.marker");
+	let client = host(
+		bin.clone(),
+		&dir,
+		vec![
+			"--ofx-crash-once".to_string(),
+			marker.to_string_lossy().into_owned(),
+		],
+		3,
+	);
+	let track = animation_track();
+	let src = source_texture(4, 4);
+	let out = client
+		.submit(&animated_spec(&src, 77, 1.25, &track), &src)
+		.expect("the animated in-flight job is re-posted");
+	assert!(client.restarts() >= 1);
+	assert_eq!(client.failures(), 0);
+	let expected = main_process_render(&dir, &src, 1.25, &track);
+	assert_eq!(first_pixel(&out), expected);
 
 	client.shutdown();
 	let _ = fs::remove_dir_all(&dir);

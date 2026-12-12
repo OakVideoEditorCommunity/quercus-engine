@@ -328,6 +328,26 @@ pub fn render_frame(
 	// Install render-time keyframe snapshots before any plugin actions
 	// (getClipPreferences, getRoI, isIdentity, render) and restore on drop.
 	let _anim_guard = AnimationSnapshotGuard::install(inst, &job.animations, &job.values);
+	apply_param_overrides(inst, &job.values);
+	let mut time_params: Vec<&str> = Vec::new();
+	for name in job
+		.values
+		.iter()
+		.map(|(name, _)| name.as_str())
+		.chain(job.animations.iter().map(|(name, _)| name.as_str()))
+	{
+		if !time_params.contains(&name) {
+			time_params.push(name);
+		}
+	}
+	if time_params.is_empty() {
+		if let Some(param) = inst.params.params.first() {
+			time_params.push(&param.def.name);
+		}
+	}
+	for param_name in time_params {
+		inst.time_changed(param_name, job.time, RenderScale { x: 1.0, y: 1.0 })?;
+	}
 
 	// 4. getClipPreferences (pluginrenderer.cpp:1554-1594).
 	let prefs = inst.get_clip_preferences()?;
@@ -412,9 +432,6 @@ pub fn render_frame(
 		passthrough(inst, &clip_name, t, &mut dst)?;
 		return Ok((dst, zip_rois(inst, &rois)));
 	}
-
-	// 10. Parameter overrides (pluginrenderer.cpp:1729-1731 + 132-290).
-	apply_param_overrides(inst, &job.values);
 
 	// 11. render action.
 	if !use_opengl {

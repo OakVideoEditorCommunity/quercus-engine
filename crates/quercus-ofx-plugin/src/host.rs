@@ -368,6 +368,8 @@ pub(crate) const ACTION_GET_OUTPUT_COLOURSPACE: &str = "OfxImageEffectActionGetO
 /// notification. After a push button is pressed, the host must call it with the
 /// kOfxChangeUserEdited reason (the inArgs contract in ofxCore.h:405-435).
 pub(crate) const ACTION_INSTANCE_CHANGED: &str = "OfxActionInstanceChanged";
+pub(crate) const ACTION_BEGIN_INSTANCE_CHANGED: &str = "OfxActionBeginInstanceChanged";
+pub(crate) const ACTION_END_INSTANCE_CHANGED: &str = "OfxActionEndInstanceChanged";
 // ---- Interact (OFX custom interaction; ofxInteract.h / ofxDrawSuite.h / ofxKeySyms.h) ----
 
 /// kOfxInteractActionIdle: the host's idle pump (task contract; not included in the

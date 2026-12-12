@@ -1260,7 +1260,7 @@ pub unsafe extern "C" fn quercus_generator_create(
 	let Some(type_id) = (unsafe { str_arg(type_id, type_id_len) }) else {
 		return QUERCUS_NODE_ID_INVALID;
 	};
-	with_project_mut(project, |g| {
+	let identity = with_project_mut(project, |g| {
 		let Some((core, behavior)) = quercus_node::factory::Factory::global().create_any(type_id)
 		else {
 			return QUERCUS_NODE_ID_INVALID;
@@ -1273,7 +1273,8 @@ pub unsafe extern "C" fn quercus_generator_create(
 		}
 		g.graph.add_node(core, behavior).identity()
 	})
-	.unwrap_or(QUERCUS_NODE_ID_INVALID)
+	.unwrap_or(QUERCUS_NODE_ID_INVALID);
+	identity
 }
 
 /// Removes a project setting key from the settings map.
@@ -2864,7 +2865,9 @@ pub(crate) fn set_standard_value_impl(
 		),
 		"Set Parameter",
 	)
-	.map_err(|e| e.to_string())
+	.map_err(|e| e.to_string())?;
+	quercus_ofx_plugin::node::notify_ofx_user_edit(project_ref.clone(), id, &input, 0.0)?;
+	Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3292,6 +3295,7 @@ pub unsafe extern "C" fn quercus_project_load_from_bytes(
 	if probe == quercus_node::serializer::VersionProbe::Old {
 		*version_info = QUERCUSSTORAGE_TOO_OLD;
 	}
+	quercus_ofx_plugin::node::rebind_ofx_nodes(project.clone());
 	crate::handle::into_ffi(ProjectHandle { inner: project }) as *mut ProjectHandle
 }
 
@@ -3538,7 +3542,10 @@ pub unsafe extern "C" fn quercus_project_deep_copy(
 		guard.deep_copy()
 	};
 	match copy {
-		Ok(inner) => crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle,
+		Ok(inner) => {
+			quercus_ofx_plugin::node::rebind_ofx_nodes(inner.clone());
+			crate::handle::into_ffi(ProjectHandle { inner }) as *mut ProjectHandle
+		}
 		Err(_) => std::ptr::null_mut(),
 	}
 }

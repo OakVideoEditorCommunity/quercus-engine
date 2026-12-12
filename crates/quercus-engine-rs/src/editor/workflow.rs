@@ -59,6 +59,8 @@ mod tests {
 			.expect("color correct")
 			.primary
 			.expect("effect");
+		assert!(crate::node::undo(), "undo OFX effect insertion");
+		assert!(crate::node::redo(), "redo OFX effect insertion");
 		for (time, saturation) in [(0, 0.0), (1, 1.0)] {
 			session
 				.execute(EditCommand::UpsertNodeKeyframe {

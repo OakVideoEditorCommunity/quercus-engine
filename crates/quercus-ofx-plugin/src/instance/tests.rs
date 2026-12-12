@@ -5,7 +5,7 @@ use crate::param::{ChangeReason, ParamDef, ParamInstance};
 use crate::property::Value as PropValue;
 use crate::suites::status;
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn cs(s: &str) -> CString {
@@ -843,6 +843,168 @@ fn instance_changed_reasons_and_failure() {
 	assert!(inst
 		.instance_changed("gain", ChangeReason::UserEdited, 0.0, scale())
 		.is_err());
+}
+
+static CHANGE_ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CHANGE_OUT_ARGS_NULL: AtomicBool = AtomicBool::new(true);
+
+unsafe extern "C" fn entry_record_change_protocol(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	out_args: *mut c_void,
+) -> c_int {
+	CHANGE_OUT_ARGS_NULL.store(
+		CHANGE_OUT_ARGS_NULL.load(Ordering::SeqCst) && out_args.is_null(),
+		Ordering::SeqCst,
+	);
+	CHANGE_ACTIONS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.push(
+			unsafe { std::ffi::CStr::from_ptr(action) }
+				.to_string_lossy()
+				.into_owned(),
+		);
+	status::OK
+}
+
+#[test]
+fn instance_changed_uses_begin_end_brackets_and_null_out_args() {
+	CHANGE_ACTIONS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	CHANGE_OUT_ARGS_NULL.store(true, Ordering::SeqCst);
+	let inst = make_instance(entry_record_change_protocol, vec![]);
+	inst.instance_changed("gain", ChangeReason::UserEdited, 0.0, scale())
+		.unwrap();
+	assert_eq!(
+		*CHANGE_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()),
+		vec![
+			crate::host::ACTION_BEGIN_INSTANCE_CHANGED,
+			crate::host::ACTION_INSTANCE_CHANGED,
+			crate::host::ACTION_END_INSTANCE_CHANGED,
+		]
+	);
+	assert!(CHANGE_OUT_ARGS_NULL.load(Ordering::SeqCst));
+}
+
+static REENTRANT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_reentrant_edit(
+	action: *const c_char,
+	handle: *const c_void,
+	_in_args: *mut c_void,
+	_out_args: *mut c_void,
+) -> c_int {
+	if !action_is(action, crate::host::ACTION_INSTANCE_CHANGED) {
+		return status::OK;
+	}
+	let call = REENTRANT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+	if call != 1 {
+		return status::OK;
+	}
+	let suite = crate::suites::param::suite_v1();
+	let name = CString::new("gain").unwrap();
+	let mut param = std::ptr::null_mut();
+	let status = unsafe {
+		(suite.param_get_handle)(
+			handle as *mut c_void,
+			name.as_ptr(),
+			&mut param,
+			std::ptr::null_mut(),
+		)
+	};
+	if status != 0 {
+		return status;
+	}
+	unsafe { (suite.param_set_value)(param, 1.0_f64) }
+}
+
+#[test]
+fn instance_changed_reentrant_edit_is_queued() {
+	REENTRANT_CALLS.store(0, Ordering::SeqCst);
+	let inst = make_instance_with(
+		entry_reentrant_edit,
+		param_set(vec![ParamDef::new("gain", crate::param::TYPE_DOUBLE)]),
+		vec![],
+	);
+	let param = inst.params.find("gain").unwrap();
+	crate::suites::param::register_param_owner(
+		&param.props as *const _ as usize,
+		&inst.props as *const _ as usize,
+	);
+	inst.instance_changed("gain", ChangeReason::PluginEdited, 0.0, scale())
+		.unwrap();
+	assert_eq!(REENTRANT_CALLS.load(Ordering::SeqCst), 2);
+	assert_eq!(
+		inst.params.find("gain").unwrap().get(),
+		crate::param::ParamValue::Double([1.0, 0.0, 0.0], 1)
+	);
+	crate::suites::param::unregister_params_of(&inst.props as *const _ as usize);
+}
+
+#[test]
+fn time_changed_is_deduplicated_per_instance() {
+	CHANGED_REASONS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.clear();
+	let inst = make_instance(entry_record_reason, vec![]);
+	inst.time_changed("gain", 0.5, scale()).unwrap();
+	inst.time_changed("gain", 0.5, scale()).unwrap();
+	inst.time_changed("color", 0.5, scale()).unwrap();
+	inst.time_changed("gain", 0.5, scale()).unwrap();
+	inst.time_changed("gain", 1.0, scale()).unwrap();
+	assert_eq!(
+		CHANGED_REASONS
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.iter()
+			.filter(|reason| reason.as_str() == "OfxChangeTime")
+			.count(),
+		3
+	);
+}
+
+static CONCURRENT_CHANGED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn entry_count_concurrent_changes(
+	action: *const c_char,
+	_: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, crate::host::ACTION_INSTANCE_CHANGED) {
+		CONCURRENT_CHANGED_CALLS.fetch_add(1, Ordering::SeqCst);
+	}
+	status::OK
+}
+
+#[test]
+fn concurrent_instance_changed_does_not_drop_queued_events() {
+	CONCURRENT_CHANGED_CALLS.store(0, Ordering::SeqCst);
+	let inst = make_instance(entry_count_concurrent_changes, vec![]);
+	let mut workers = Vec::new();
+	for worker in 0..4 {
+		let inst = inst.clone();
+		workers.push(std::thread::spawn(move || {
+			for event in 0..8 {
+				inst.instance_changed(
+					&format!("param-{worker}-{event}"),
+					ChangeReason::PluginEdited,
+					0.0,
+					scale(),
+				)
+				.unwrap();
+			}
+		}));
+	}
+	for worker in workers {
+		worker.join().unwrap();
+	}
+	assert_eq!(CONCURRENT_CHANGED_CALLS.load(Ordering::SeqCst), 4 * 8);
 }
 
 unsafe extern "C" fn overlay_default(

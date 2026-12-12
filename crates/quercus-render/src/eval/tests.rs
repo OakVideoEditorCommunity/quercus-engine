@@ -744,7 +744,7 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 #[test]
 fn montage_plugin_effect_dispatches_with_params() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
-	set_plugin_instance_factory(Some(Arc::new(|identifier: &str| {
+	set_plugin_instance_factory(Some(Arc::new(|identifier: &str, _instance_key: u64| {
 		(identifier == "com.example.darken").then_some(7)
 	})));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
@@ -2870,7 +2870,7 @@ fn adjustment_span_opacity_scales_and_unknown_effects_stage() {
 	// path and passes the frame through (with the warn-once log).
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| None)));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| None)));
 	let mut dst = f32_frame_bytes((2, 1), [0.8, 0.4, 0.2, 1.0]);
 	let span = adjustment_span(
 		0,
@@ -3058,7 +3058,7 @@ fn montage_effect_without_a_resolvable_evaluator_passes_through() {
 	let clip = clip_with_effects(vec![unknown_effect("com.example.no-evaluator")]);
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| None)));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| None)));
 	let out = apply_clip_effects(
 		solid_texture(0.8, 0.4, 0.2, 1.0),
 		&clip,
@@ -3916,7 +3916,7 @@ fn montage_reads_back_gpu_textures_from_clip_effects() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		let frame = filled_frame(req.src.size(), [0.5, 0.5, 0.5, 1.0]).to_frame()?;
 		Ok(Texture::gpu(
@@ -3948,7 +3948,7 @@ fn montage_rejects_planar_textures_from_clip_effects() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		Ok(planar_texture(req.src.size()))
 	})));
@@ -4668,7 +4668,7 @@ fn montage_reports_a_failed_gpu_readback() {
 	));
 	quercus_codec::testmedia::write_test_clip(&path, 16, 16, 10, 10).expect("test clip");
 	crate::ofxhost::install_client(None);
-	set_plugin_instance_factory(Some(Arc::new(|_id: &str| Some(7))));
+	set_plugin_instance_factory(Some(Arc::new(|_id: &str, _instance_key: u64| Some(7))));
 	set_plugin_executor(Some(Arc::new(|req: &PluginJobRequest<'_>| {
 		Ok(Texture::gpu(
 			Arc::new(UnusedCtx),

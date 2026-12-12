@@ -1644,3 +1644,69 @@ fn track_without_solo_element_defaults_solo_to_false() {
 		.expect("loaded track");
 	assert!(!loaded_track.solo);
 }
+
+#[cfg(feature = "test-stubs")]
+#[test]
+fn extrapolation_behavior_roundtrip() {
+	use quercus_core::Rational;
+	use quercus_node::input::Input;
+	use quercus_node::keyframe::{ExtrapolationMode, Interpolation, Keyframe, TrackBehavior};
+	use quercus_node::value::{NodeValue, ValueType};
+
+	let project = quercus_node::project::Project::new();
+	project.lock().unwrap().initialize().unwrap();
+	let (mut core, behavior) = quercus_node::nodes::opacity::create();
+	core.add_input(Input::new(
+		"opacity_in",
+		ValueType::Float,
+		NodeValue::Float(0.0),
+	));
+	let track = core.keyframe_track_mut("opacity_in", -1);
+	track.behavior = TrackBehavior {
+		pre: ExtrapolationMode::Relative,
+		post: ExtrapolationMode::PingPong,
+	};
+	track.set_key(Keyframe {
+		time: Rational::new(0, 1),
+		value: NodeValue::Float(0.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	track.set_key(Keyframe {
+		time: Rational::new(1, 1),
+		value: NodeValue::Float(1.0),
+		interpolation: Interpolation::Linear,
+		bezier_in: (0.0, 0.0),
+		bezier_out: (0.0, 0.0),
+	});
+	project.lock().unwrap().graph.add_node(core, behavior);
+	let xml = {
+		let guard = project.lock().unwrap();
+		quercus_node::serializer::save(&guard).unwrap()
+	};
+	assert!(xml.contains("pre_extrapolation=\"3\""));
+	assert!(xml.contains("post_extrapolation=\"2\""));
+	let loaded = quercus_node::serializer::load(&xml).unwrap();
+	let guard = loaded.lock().unwrap();
+	let core = guard
+		.graph
+		.node_ids()
+		.into_iter()
+		.find_map(|id| {
+			let entry = guard.graph.get(id)?;
+			entry.core.has_input("opacity_in").then_some(&entry.core)
+		})
+		.expect("loaded gain input");
+	let track = core.keyframe_track("opacity_in", -1).unwrap();
+	assert_eq!(track.behavior.pre, ExtrapolationMode::Relative);
+	assert_eq!(track.behavior.post, ExtrapolationMode::PingPong);
+	assert_eq!(
+		track.value_at(Rational::new(5, 4)),
+		Some(NodeValue::Float(0.75))
+	);
+	assert_eq!(
+		track.value_at(Rational::new(-1, 4)),
+		Some(NodeValue::Float(-0.25))
+	);
+}

@@ -31,7 +31,9 @@
 
 use std::ffi::CString;
 
+use crate::node;
 use crate::property::{PropertySet, Value};
+use crate::suites::status;
 
 // ---- OFX parameter type strings (ofxParam.h) ----
 
@@ -599,6 +601,8 @@ pub struct ParamInstance {
 	animation: std::sync::Mutex<Option<quercus_node::keyframe::KeyframeTrack>>,
 	/// Per-render scoped animation override (`Some(track_opt)` takes precedence over bound node/local track during `render_frame`).
 	render_animation: std::sync::Mutex<Option<Option<quercus_node::keyframe::KeyframeTrack>>>,
+	/// Strings returned to plugins remain alive for the instance lifetime.
+	string_history: std::sync::Mutex<Vec<CString>>,
 }
 
 impl ParamInstance {
@@ -614,6 +618,7 @@ impl ParamInstance {
 			value: std::sync::Mutex::new(value),
 			animation: std::sync::Mutex::new(None),
 			render_animation: std::sync::Mutex::new(None),
+			string_history: std::sync::Mutex::new(Vec::new()),
 		}
 	}
 
@@ -645,7 +650,11 @@ impl ParamInstance {
 	/// Replaces the cached/local keyframe track and updates `kOfxParamPropIsAnimating`.
 	pub(crate) fn set_animation_track(&self, track: Option<quercus_node::keyframe::KeyframeTrack>) {
 		let animating = track.as_ref().is_some_and(|t| !t.keys().is_empty());
-		*self.animation.lock().unwrap_or_else(|e| e.into_inner()) = track;
+		let mut current = self.animation.lock().unwrap_or_else(|e| e.into_inner());
+		if *current != track {
+			*current = track;
+		}
+		drop(current);
 		self.set_is_animating(animating);
 	}
 
@@ -699,20 +708,29 @@ impl ParamInstance {
 	/// so this method returns no error and never fails because of lock poisoning.
 	///
 	/// Pairs with [`ParamInstance::get`] (read back verbatim); syncing the value back to the node is
-	/// [`notify_instance_changed`] / the host-side `set_from_node`'s job,
+	/// [`write_plugin_value_to_node`] / the host-side `set_from_node`'s job,
 	/// so a plugin calling this method does not automatically change the node input.
 	pub fn set_ofx(&self, value: ParamValue) {
-		*self.value.lock().unwrap_or_else(|e| e.into_inner()) = value;
+		let mut current = self.value.lock().unwrap_or_else(|e| e.into_inner());
+		if *current != value {
+			*current = value;
+		}
 	}
 
-	/// The resident pointer of a string value (used by the param suite's get_string; points at the instance
-	/// storage and is valid until the next set — a cloned CString pointer would dangle and must not be returned).
+	/// The resident pointer of a string value. Its allocation is retained for the
+	/// instance lifetime so later history or node synchronization cannot invalidate it.
 	pub(crate) fn string_ptr(&self) -> Option<*const std::ffi::c_char> {
 		let v = self.value.lock().unwrap_or_else(|e| e.into_inner());
-		match &*v {
-			ParamValue::String(s) | ParamValue::StrChoice(s) => Some(s.as_ptr()),
-			_ => None,
-		}
+		let text = match &*v {
+			ParamValue::String(s) | ParamValue::StrChoice(s) => s.clone(),
+			_ => return None,
+		};
+		let mut history = self
+			.string_history
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		history.push(text);
+		history.last().map(|text| text.as_ptr())
 	}
 
 	/// Write from a quercusnode input value (node → plugin direction). The type mapping table mirrors
@@ -728,7 +746,9 @@ impl ParamInstance {
 	/// A type mismatch → ignored (current value kept; C++ does not write back when `node_get` fails).
 	pub fn set_from_node(&self, node_value: &crate::node::Value) {
 		if let Some(pv) = param_value_from_node(node_value, &self.def.ofx_type) {
-			self.set_ofx(pv);
+			if self.get() != pv {
+				self.set_ofx(pv);
+			}
 		}
 	}
 }
@@ -878,62 +898,89 @@ impl ParamSetInstance {
 /// - Value-less types (PushButton/Group/Page) and Bytes have no node counterpart → no-op;
 /// - Inside an edit transaction ([`crate::instance::Instance::in_edit`]) the change joins the multi
 ///   command; otherwise a single command takes effect with an immediate redo (C++ `submit_undo_command`).
-pub(crate) fn notify_instance_changed(
+pub(crate) fn write_plugin_value_to_node(
 	instance: &crate::instance::Instance,
 	param_name: &str,
 	reason: ChangeReason,
-) {
+) -> Result<(), i32> {
 	use crate::node;
 	use std::sync::atomic::Ordering;
 
 	if !matches!(reason, ChangeReason::PluginEdited) {
-		return;
+		return Ok(());
 	}
 	// Unbound node → no-op (C++: with !node_.ctx, set only writes the local value).
 	let node_id = instance.node_identity.load(Ordering::Relaxed);
-	if node_id == 0 {
-		return;
-	}
-	// Identity not found (unregistered / project released) → no-op.
-	let Some(node_ref) = node::node_from_identity(node_id) else {
-		return;
+	let node_ref = if node_id == 0 {
+		None
+	} else {
+		// A nonzero identity that no longer resolves is stale, not an unbound instance.
+		Some(node::node_from_identity(node_id).ok_or(status::ERR_BAD_HANDLE)?)
 	};
 	let Some(param) = instance.params.find(param_name) else {
-		return;
+		return Err(status::ERR_UNKNOWN);
 	};
 	let value = param.get();
 	let label = format!("Change {param_name}");
-	match to_node_value(&value) {
-		Some(nv) => {
-			if let Ok(cmd) = node::set_input_undoable(&node_ref, param_name, &nv) {
+	if let Some(node_ref) = node_ref {
+		match to_node_value(&value) {
+			Some(nv) => {
+				let cmd = node::set_input_undoable(&node_ref, param_name, &nv)
+					.map_err(node_bridge_status)?;
 				instance.submit_undo_command(cmd, &label);
 			}
+			None => match &value {
+				ParamValue::String(s) | ParamValue::StrChoice(s) => {
+					let text = s.to_str().map_err(|_| status::ERR_VALUE)?;
+					let cmd = node::set_input_string_undoable(&node_ref, param_name, text)
+						.map_err(node_bridge_status)?;
+					instance.submit_undo_command(cmd, &label);
+				}
+				// parametric: serialize the curves as JSON text and write back to the
+				// input (the node input is a Text value of declared type Parametric;
+				// stored via the string setter).
+				ParamValue::Parametric(curves) => {
+					let json = crate::param_curve::curves_to_json(curves);
+					let cmd = node::set_input_string_undoable(&node_ref, param_name, &json)
+						.map_err(node_bridge_status)?;
+					instance.submit_undo_command(cmd, &label);
+				}
+				_ => {} // Value-less / Bytes: no node counterpart
+			},
 		}
-		None => match &value {
-			ParamValue::String(s) | ParamValue::StrChoice(s) => {
-				let Ok(s) = s.to_str() else {
-					return;
-				};
-				if let Ok(cmd) = node::set_input_string_undoable(&node_ref, param_name, s) {
-					instance.submit_undo_command(cmd, &label);
-				}
-			}
-			// parametric: serialize the curves as JSON text and write back to the
-			// input (the node input is a Text value of declared type Parametric;
-			// stored via the string setter).
-			ParamValue::Parametric(curves) => {
-				let json = crate::param_curve::curves_to_json(curves);
-				if let Ok(cmd) = node::set_input_string_undoable(&node_ref, param_name, &json) {
-					instance.submit_undo_command(cmd, &label);
-				}
-			}
-			_ => {} // Value-less / Bytes: no node counterpart
-		},
+	}
+	Ok(())
+}
+
+fn node_bridge_status(error: node::NodeBridgeError) -> i32 {
+	match error {
+		node::NodeBridgeError::StaleNode => status::ERR_BAD_HANDLE,
+		node::NodeBridgeError::UnknownInput(_) => status::ERR_UNKNOWN,
+		node::NodeBridgeError::InvalidValue(_) | node::NodeBridgeError::InvalidTime(_) => {
+			status::ERR_VALUE
+		}
+		node::NodeBridgeError::NotStringInput(_) => status::ERR_UNSUPPORTED,
 	}
 }
 
+/// Hold the render lock for the duration of a node mutation.
+pub(crate) struct NodeWriteGuard<'a> {
+	_guard: std::sync::MutexGuard<'a, ()>,
+}
+
+/// Acquire write permission before changing any parameter or node state.
+pub(crate) fn node_write_guard(
+	instance: &crate::instance::Instance,
+) -> Result<NodeWriteGuard<'_>, i32> {
+	let guard = instance
+		.render_lock
+		.try_lock()
+		.map_err(|_| status::ERR_UNSUPPORTED)?;
+	Ok(NodeWriteGuard { _guard: guard })
+}
+
 /// The instanceChanged reason (OFX kOfxChange*).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeReason {
 	/// User edit.
 	UserEdited,
@@ -1063,6 +1110,23 @@ mod tests {
 		if let ParamValue::Parametric(curves) = &d.default {
 			assert_eq!(curves[0].evaluate(0.5), 0.5);
 		}
+	}
+
+	#[test]
+	fn returned_string_pointers_survive_later_value_updates() {
+		let p = param(TYPE_STRING);
+		p.set_ofx(ParamValue::String(CString::new("first").unwrap()));
+		let first = p.string_ptr().unwrap();
+		p.set_ofx(ParamValue::String(CString::new("second").unwrap()));
+		let second = p.string_ptr().unwrap();
+		assert_eq!(
+			unsafe { std::ffi::CStr::from_ptr(first) }.to_str(),
+			Ok("first")
+		);
+		assert_eq!(
+			unsafe { std::ffi::CStr::from_ptr(second) }.to_str(),
+			Ok("second")
+		);
 	}
 
 	/// set_from_node's dimension truncation/zero-padding and the silent string path.
