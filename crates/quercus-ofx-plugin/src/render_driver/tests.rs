@@ -9,6 +9,70 @@ fn cs(s: &str) -> std::ffi::CString {
 	std::ffi::CString::new(s).unwrap()
 }
 
+struct FakeCudaMemory {
+	bytes: Vec<u8>,
+}
+
+impl crate::host::CudaMemory for FakeCudaMemory {
+	fn device_ptr(&self) -> u64 {
+		0x1234_5678
+	}
+
+	fn synchronize(&self, _: Option<*mut std::ffi::c_void>) -> crate::error::Result<()> {
+		Ok(())
+	}
+
+	fn download(&self, _: Option<*mut std::ffi::c_void>) -> crate::error::Result<Vec<u8>> {
+		Ok(self.bytes.clone())
+	}
+}
+
+fn fake_from_bytes(bytes: &[u8]) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+	std::sync::Arc::new(FakeCudaMemory {
+		bytes: bytes.to_vec(),
+	})
+}
+
+fn fake_zeroed(
+	size: usize,
+	stream: Option<*mut std::ffi::c_void>,
+) -> std::sync::Arc<dyn crate::host::CudaMemory> {
+	LAST_ZERO_STREAM.with(|last| last.set(stream.map_or(0, |stream| stream as usize)));
+	std::sync::Arc::new(FakeCudaMemory {
+		bytes: vec![0; size],
+	})
+}
+
+thread_local! {
+	static LAST_ZERO_STREAM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn fake_cuda_synchronize(_stream: Option<*mut std::ffi::c_void>) -> crate::error::Result<()> {
+	Ok(())
+}
+
+fn no_fake_cuda_stream() -> crate::error::Result<Option<*mut std::ffi::c_void>> {
+	Ok(None)
+}
+
+fn fail_fake_cuda_stream() -> crate::error::Result<Option<*mut std::ffi::c_void>> {
+	Err(Error::Failed("injected stream creation failure".into()))
+}
+
+fn install_cuda_test_environment() -> crate::host::CudaTestFactoryGuard {
+	crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
+		capabilities: crate::host::CudaCapabilities {
+			render: true,
+			stream: false,
+		},
+		activate: || Ok(()),
+		from_bytes: fake_from_bytes,
+		zeroed: fake_zeroed,
+		synchronize: fake_cuda_synchronize,
+		stream_create: no_fake_cuda_stream,
+	})
+}
+
 fn f32_frame(w: i32, h: i32, fill: f32) -> crate::render::Frame {
 	let params = render::VideoParams {
 		width: w,
@@ -71,7 +135,49 @@ unsafe extern "C" fn test_entry(
 		.into_owned();
 	let inst_props = unsafe { &*(crate::suites::tag::strip(handle as *mut std::ffi::c_void)) };
 	let out_args = unsafe { &*(out_args as *const PropertySet) };
-
+	if matches!(
+		inst_props.get("test.record_actions", 0),
+		Some(Value::Int(1))
+	) {
+		let label = if action_name == crate::host::ACTION_BEGIN_SEQUENCE {
+			Some("begin")
+		} else if action_name == crate::host::ACTION_END_SEQUENCE {
+			Some("end")
+		} else if action_name == crate::host::ACTION_RENDER {
+			Some("render")
+		} else {
+			None
+		};
+		if let Some(label) = label {
+			let mode = if in_args.is_null() {
+				"unknown"
+			} else {
+				let args = unsafe { &*(in_args as *const PropertySet) };
+				if matches!(
+					args.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0),
+					Some(Value::Int(1))
+				) {
+					"cuda"
+				} else if matches!(
+					args.get(crate::host::PROP_GL_ENABLED, 0),
+					Some(Value::Int(1))
+				) {
+					"gl"
+				} else {
+					"cpu"
+				}
+			};
+			let entry = format!("{label}.{mode};");
+			let previous = match inst_props.get("test.action_log", 0) {
+				Some(Value::String(value)) => value.to_string_lossy().into_owned(),
+				_ => String::new(),
+			};
+			inst_props.set_one(
+				"test.action_log",
+				Value::String(cs(&format!("{previous}{entry}"))),
+			);
+		}
+	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
 		if let Some(Value::String(comps)) = inst_props.get("test.components", 0) {
 			out_args.set_one(
@@ -96,6 +202,19 @@ unsafe extern "C" fn test_entry(
 		}
 	} else if action_name == crate::host::ACTION_RENDER {
 		let in_args = unsafe { &*(in_args as *const PropertySet) };
+		let render_calls = match inst_props.get("test.render_calls", 0) {
+			Some(Value::Int(value)) => value + 1,
+			_ => 1,
+		};
+		inst_props.set_one("test.render_calls", Value::Int(render_calls));
+		if let Some(Value::Int(enabled)) = in_args.get(crate::host::PROP_CUDA_RENDER_ENABLED, 0) {
+			inst_props.set_one("test.cuda_enabled", Value::Int(enabled));
+			if enabled == 1 {
+				if let Some(Value::Int(status)) = inst_props.get("test.cuda_fail_status", 0) {
+					return status;
+				}
+			}
+		}
 		// GL failure injection: only for GL-mode render (in args carry OpenGLEnabled=1).
 		let gl_enabled = matches!(
 			in_args.get(crate::host::PROP_GL_ENABLED, 0),
@@ -107,9 +226,48 @@ unsafe extern "C" fn test_entry(
 		if let Some(Value::Int(st)) = inst_props.get("test.render_status", 0) {
 			return st;
 		}
+		if matches!(inst_props.get("test.serialize", 0), Some(Value::Int(1))) {
+			let (lock, ready) = &*SERIALIZATION_STATE;
+			let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+			state.active += 1;
+			if state.active > 1 {
+				state.overlapped = true;
+				ready.notify_all();
+			} else {
+				let wait = std::time::Duration::from_millis(100);
+				let (new_state, _) = ready
+					.wait_timeout_while(state, wait, |state| state.active < 2)
+					.unwrap_or_else(|e| e.into_inner());
+				state = new_state;
+			}
+			drop(state);
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+			state.active -= 1;
+			if let Some(Value::Double(time)) = in_args.get(crate::host::PROP_TIME, 0) {
+				state.observed.push(time);
+			}
+		}
 	}
 	crate::suites::status::OK
 }
+
+#[derive(Default)]
+struct SerializationState {
+	active: usize,
+	overlapped: bool,
+	observed: Vec<f64>,
+}
+
+static SERIALIZATION_STATE: std::sync::LazyLock<(
+	std::sync::Mutex<SerializationState>,
+	std::sync::Condvar,
+)> = std::sync::LazyLock::new(|| {
+	(
+		std::sync::Mutex::new(SerializationState::default()),
+		std::sync::Condvar::new(),
+	)
+});
 
 #[allow(clippy::vec_box)] // ParamSetInstance's field type is exactly Vec<Box<ParamInstance>>.
 fn make_instance(
@@ -153,6 +311,7 @@ fn make_instance(
 		// Set the destroy gate: test instances do not send destroyInstance to the fake plugin on drop.
 		destroyed: std::sync::atomic::AtomicBool::new(true),
 		sequence_range: std::sync::Mutex::new(None),
+		cuda_sequence: std::sync::Mutex::new(None),
 		progress_cb: std::sync::Mutex::new(None),
 		cancel: std::sync::atomic::AtomicBool::new(false),
 		edit: std::sync::Mutex::new(crate::instance::EditTransaction::new()),
@@ -272,6 +431,140 @@ fn plugin_supports_opengl_matrix() {
 	assert!(!plugin_supports_opengl(&inst), "non-string value -> false");
 }
 
+#[test]
+fn cuda_capabilities_read_current_instance_props() {
+	let inst = make_instance(
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("false")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("false")),
+			),
+		],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&[],
+		vec![],
+	);
+	assert!(instance_supports_cuda(&inst));
+	assert!(instance_supports_cuda_stream(&inst));
+
+	inst.props.set_one(
+		crate::host::PROP_CUDA_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	inst.props.set_one(
+		crate::host::PROP_CUDA_STREAM_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cuda(&inst));
+	assert!(!instance_supports_cuda_stream(&inst));
+}
+
+#[test]
+fn cuda_stream_requires_host_and_instance_support() {
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&[],
+		vec![],
+	);
+	for (host, expected) in [
+		(crate::host::CudaCapabilities::default(), false),
+		(
+			crate::host::CudaCapabilities {
+				render: true,
+				stream: false,
+			},
+			false,
+		),
+		(
+			crate::host::CudaCapabilities {
+				render: false,
+				stream: true,
+			},
+			false,
+		),
+		(
+			crate::host::CudaCapabilities {
+				render: true,
+				stream: true,
+			},
+			true,
+		),
+	] {
+		assert_eq!(should_provide_cuda_stream(host, &inst), expected);
+	}
+	inst.props.set_one(
+		crate::host::PROP_CUDA_STREAM_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!should_provide_cuda_stream(
+		crate::host::CudaCapabilities {
+			render: true,
+			stream: true,
+		},
+		&inst,
+	));
+}
+
+#[test]
+fn cpu_capability_defaults_to_true_and_rejects_explicit_false() {
+	let inst = make_instance(vec![], vec![], &["Output"], vec![]);
+	assert!(instance_supports_cpu(&inst));
+	inst.props.set_one(
+		crate::host::PROP_CPU_RENDER_SUPPORTED,
+		Value::String(cs("false")),
+	);
+	assert!(!instance_supports_cpu(&inst));
+
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = None;
+	assert!(render_frame(&inst, &render_job).is_err());
+	assert!(inst.props.get("test.render_calls", 0).is_none());
+}
+
+#[test]
+fn cuda_selection_preserves_cpu_fallback_and_golden_output() {
+	let inst = make_instance(
+		vec![],
+		vec![(
+			crate::host::PROP_CUDA_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		&["Source", "Output"],
+		vec![],
+	);
+	let render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let (output, _) = render_frame(&inst, &render_job).expect("render should succeed");
+	assert_eq!(first_pixel(&output), [0.0, 0.0, 0.0, 0.0]);
+	let expected = i32::from(crate::host::Host::global().cuda_capabilities().render);
+	assert!(matches!(
+		inst.props.get("test.cuda_enabled", 0),
+		Some(Value::Int(value)) if value == expected
+	));
+}
+
 /// pick_input: effect_input_id hit uses src; hit but src missing continues;
 /// inputs table hit; Source fallback; unknown clip → None.
 #[test]
@@ -326,6 +619,304 @@ fn begin_end_sequence_cpu_and_gl() {
 		// only verifies the CPU path and GL availability, it is not an error assertion.
 		println!("SKIP: GL sequence bracket begin failed (GL or instance state unavailable)");
 	}
+}
+
+#[test]
+fn cuda_fallback_closes_old_sequence_and_opens_cpu_sequence() {
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	let inst = make_instance(vec![], vec![], &[], vec![]);
+	inst.begin_sequence_render_cuda(range, None)
+		.expect("CUDA begin");
+	transition_cuda_fallback(&inst, false).expect("CPU transition");
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert!(is_recoverable_cuda_error(&crate::error::Error::OfxAction {
+		action: crate::host::ACTION_RENDER,
+		status: crate::suites::status::ERR_MEMORY,
+	}));
+	assert!(is_recoverable_cuda_error(&crate::error::Error::OfxAction {
+		action: crate::host::ACTION_RENDER,
+		status: crate::suites::status::GPU_OUT_OF_MEMORY,
+	}));
+	assert!(!is_recoverable_cuda_error(
+		&crate::error::Error::OfxAction {
+			action: crate::host::ACTION_RENDER,
+			status: crate::suites::status::GPU_RENDER_FAILED,
+		}
+	));
+}
+
+#[test]
+fn cuda_sequence_setup_failure_uses_cpu_fallback() {
+	let _environment = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
+		capabilities: crate::host::CudaCapabilities {
+			render: true,
+			stream: true,
+		},
+		activate: || Ok(()),
+		from_bytes: fake_from_bytes,
+		zeroed: fake_zeroed,
+		synchronize: fake_cuda_synchronize,
+		stream_create: fail_fake_cuda_stream,
+	});
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				crate::host::PROP_CUDA_STREAM_SUPPORTED,
+				Value::String(cs("true")),
+			),
+		],
+		&["Output"],
+		vec![],
+	);
+	begin_sequence(&inst, OfxRangeD { min: 0.0, max: 1.0 }, None)
+		.expect("CPU fallback after stream setup failure");
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+}
+
+#[test]
+fn cuda_test_environment_is_thread_local_and_zero_uses_the_render_stream() {
+	let outside_before = std::thread::spawn(|| crate::host::Host::global().cuda_capabilities())
+		.join()
+		.unwrap();
+	let _environment = install_cuda_test_environment();
+	assert_eq!(
+		crate::host::Host::global().cuda_capabilities(),
+		crate::host::CudaCapabilities {
+			render: true,
+			stream: false,
+		}
+	);
+	let outside = std::thread::spawn(|| crate::host::Host::global().cuda_capabilities())
+		.join()
+		.unwrap();
+	assert_eq!(outside, outside_before);
+	let stream = 0x1234_usize as *mut std::ffi::c_void;
+	let _allocation = crate::host::CudaBuffer::zeroed(64, Some(stream)).expect("fake allocation");
+	LAST_ZERO_STREAM.with(|last| assert_eq!(last.get(), stream as usize));
+}
+
+#[test]
+fn render_frame_recoverable_cuda_error_falls_back_to_cpu() {
+	let _environment = install_cuda_test_environment();
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				"test.cuda_fail_status",
+				Value::Int(crate::suites::status::ERR_MEMORY),
+			),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	begin_sequence(&inst, range, None).expect("CUDA begin");
+	let render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let (output, _) = render_frame(&inst, &render_job).expect("CPU fallback");
+	assert_eq!(first_pixel(&output), [0.0, 0.0, 0.0, 0.0]);
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert!(matches!(
+		inst.props.get("test.cuda_enabled", 0),
+		Some(Value::Int(0))
+	));
+}
+
+#[test]
+fn render_frame_preserves_cuda_error_when_fallback_also_fails() {
+	let _environment = install_cuda_test_environment();
+	let inst = make_instance(
+		vec![],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				"test.cuda_fail_status",
+				Value::Int(crate::suites::status::ERR_MEMORY),
+			),
+			(
+				"test.render_status",
+				Value::Int(crate::suites::status::FAILED),
+			),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	begin_sequence(&inst, range, None).expect("CUDA begin");
+	let render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let err = render_frame(&inst, &render_job).unwrap_err();
+	assert_eq!(err.ofx_status(), Some(crate::suites::status::ERR_MEMORY));
+}
+
+#[test]
+fn render_frame_gl_error_transitions_active_sequence_to_cpu() {
+	let _gl = GlAcquireTestGuard::new(false);
+	let inst = make_instance(
+		vec![],
+		vec![
+			("test.gl_fail", Value::Int(1)),
+			("test.record_actions", Value::Int(1)),
+			("test.depth", Value::String(cs("OfxBitDepthByte"))),
+			(
+				"test.components",
+				Value::String(cs("OfxImageComponentAlpha")),
+			),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	inst.begin_sequence_inner_locked(range, crate::instance::RenderMode::OpenGl, None)
+		.expect("GL begin");
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = Some(std::sync::Arc::new(crate::render::GlKindMarker));
+	render_frame(&inst, &render_job).expect("GL to CPU fallback");
+	assert_eq!(inst.sequence_mode(), Some(crate::instance::RenderMode::Cpu));
+	assert!(matches!(
+		inst.props.get("test.action_log", 0),
+		Some(Value::String(log)) if log.to_string_lossy() == "begin.gl;end.gl;begin.cpu;render.cpu;"
+	));
+	assert!(matches!(
+		inst.clips[0].props.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0),
+		Some(Value::String(depth)) if depth.to_bytes() == b"OfxBitDepthByte"
+	));
+	assert!(matches!(
+		inst.clips[0].props.get(crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS, 0),
+		Some(Value::String(components)) if components.to_bytes() == b"OfxImageComponentRGBA"
+	));
+	assert!(matches!(
+		inst.clips[1].props.get(crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS, 0),
+		Some(Value::String(components)) if components.to_bytes() == b"OfxImageComponentAlpha"
+	));
+}
+
+#[test]
+fn gl_end_acquisition_failure_preserves_sequence_for_retry() {
+	let inst = make_instance(vec![], vec![], &["Output"], vec![]);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	inst.begin_sequence_render_gl(range).expect("GL begin");
+	{
+		let _gl = GlAcquireTestGuard::new(true);
+		assert!(end_sequence(&inst, range, None).is_err());
+		assert_eq!(
+			inst.sequence_mode(),
+			Some(crate::instance::RenderMode::OpenGl)
+		);
+		assert!(inst
+			.sequence_range
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.is_some());
+	}
+	let _gl = GlAcquireTestGuard::new(false);
+	end_sequence(&inst, range, None).expect("GL end retry");
+	assert_eq!(inst.sequence_mode(), None);
+	assert!(inst
+		.sequence_range
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_none());
+}
+
+#[test]
+fn cuda_to_gl_retry_preserves_input_components() {
+	let _environment = install_cuda_test_environment();
+	let _gl = GlAcquireTestGuard::new(false);
+	let inst = make_instance(
+		vec![(
+			crate::host::PROP_GL_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		vec![
+			(
+				crate::host::PROP_CUDA_RENDER_SUPPORTED,
+				Value::String(cs("true")),
+			),
+			(
+				"test.cuda_fail_status",
+				Value::Int(crate::suites::status::ERR_MEMORY),
+			),
+			("test.gl_succeed", Value::Int(1)),
+			(
+				"test.components",
+				Value::String(cs("OfxImageComponentAlpha")),
+			),
+		],
+		&["Source", "Output"],
+		vec![],
+	);
+	let range = OfxRangeD { min: 0.0, max: 1.0 };
+	begin_sequence(&inst, range, None).expect("CUDA begin");
+	let mut render_job = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_job.renderer = Some(std::sync::Arc::new(crate::render::GlKindMarker));
+	render_frame(&inst, &render_job).expect("GL fallback");
+	assert_eq!(
+		inst.sequence_mode(),
+		Some(crate::instance::RenderMode::OpenGl)
+	);
+	assert!(matches!(
+		inst.clips[0].props.get(crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0),
+		Some(Value::String(depth)) if depth.to_bytes() == b"OfxBitDepthFloat"
+	));
+	assert!(matches!(
+		inst.clips[0].props.get(crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS, 0),
+		Some(Value::String(components)) if components.to_bytes() == b"OfxImageComponentRGBA"
+	));
+	assert!(matches!(
+		inst.clips[1].props.get(crate::image::K_IMAGE_EFFECT_PROP_COMPONENTS, 0),
+		Some(Value::String(components)) if components.to_bytes() == b"OfxImageComponentAlpha"
+	));
+}
+
+#[test]
+fn render_frame_serializes_work_on_the_same_instance() {
+	*SERIALIZATION_STATE
+		.0
+		.lock()
+		.unwrap_or_else(|e| e.into_inner()) = SerializationState::default();
+	let inst = std::sync::Arc::new(make_instance(
+		vec![],
+		vec![("test.serialize", Value::Int(1))],
+		&["Source", "Output"],
+		vec![],
+	));
+	std::thread::scope(|scope| {
+		let mut workers = Vec::new();
+		for time in [1.0_f64, 2.0_f64] {
+			let inst = inst.clone();
+			workers.push(scope.spawn(move || {
+				let mut render_job =
+					job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, time as f32)));
+				render_job.time = time;
+				render_frame(&inst, &render_job).expect("concurrent render_frame");
+			}));
+		}
+		for worker in workers {
+			worker.join().unwrap();
+		}
+	});
+	let state = SERIALIZATION_STATE
+		.0
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	assert!(
+		!state.overlapped,
+		"Render actions overlapped on one instance"
+	);
+	let mut observed = state.observed.clone();
+	observed.sort_by(f64::total_cmp);
+	assert_eq!(observed, [1.0, 2.0]);
 }
 
 /// render_frame CPU full chain: input collection, negotiation, RoD/RoI,
@@ -468,17 +1059,21 @@ fn render_frame_depth_negotiation() {
 /// render_frame: a failing render action is propagated as-is.
 #[test]
 fn render_frame_propagates_render_failure() {
-	let inst = make_instance(
-		vec![],
-		vec![(
-			"test.render_status",
-			Value::Int(crate::suites::status::FAILED),
-		)],
-		&["Source", "Output"],
-		vec![],
-	);
-	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
-	assert!(matches!(render_frame(&inst, &j), Err(Error::Failed(_))));
+	for status in [
+		crate::suites::status::FAILED,
+		crate::suites::status::GPU_OUT_OF_MEMORY,
+		crate::suites::status::GPU_RENDER_FAILED,
+	] {
+		let inst = make_instance(
+			vec![],
+			vec![("test.render_status", Value::Int(status))],
+			&["Source", "Output"],
+			vec![],
+		);
+		let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+		let err = render_frame(&inst, &j).unwrap_err();
+		assert_eq!(err.ofx_status(), Some(status));
+	}
 }
 
 /// render_frame: isIdentity hit → passthrough the referenced input clip's

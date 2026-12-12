@@ -262,12 +262,14 @@ mod tests {
 
 		// With context: forward.
 		set_render_ctx(Some(RenderCtx {
+			id: 0,
 			time: 42.5,
 			scale: RenderScale { x: 1.0, y: 1.0 },
 			range: OfxRangeD {
 				min: 10.0,
 				max: 200.0,
 			},
+			cuda_enabled: false,
 		}));
 		unsafe {
 			assert_eq!((s.get_time)(handle, &mut t), status::OK);

@@ -37,8 +37,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 #endif
@@ -59,6 +63,18 @@ static const char *marker_env(const char *name)
 #else
     return getenv(name);
 #endif
+}
+
+static void sequence_record(const char *name)
+{
+    const char *marker = marker_env("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+    if (!marker)
+        return;
+    FILE *f = fopen(marker, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
 }
 
 #include "ofxCore.h"
@@ -92,6 +108,7 @@ static const OfxImageEffectSuiteV1 *g_imageEffectSuite = NULL;
 static const OfxParameterSuiteV1 *g_paramSuite = NULL;
 static const OfxMessageSuiteV1 *g_messageSuite = NULL;
 static const OfxProgressSuiteV1 *g_progressSuite = NULL;
+static const OfxMultiThreadSuiteV1 *g_multiThreadSuite = NULL;
 static const OfxImageEffectOpenGLRenderSuiteV1 *g_glSuite = NULL;
 static const OfxDrawSuiteV1 *g_drawSuite = NULL;
 static const OfxInteractSuiteV1 *g_interactSuite = NULL;
@@ -190,6 +207,8 @@ static void setHost(OfxHost *host)
     g_paramSuite = (const OfxParameterSuiteV1 *)host->fetchSuite(host->host, kOfxParameterSuite, 1);
     g_messageSuite = (const OfxMessageSuiteV1 *)host->fetchSuite(host->host, kOfxMessageSuite, 1);
     g_progressSuite = (const OfxProgressSuiteV1 *)host->fetchSuite(host->host, kOfxProgressSuite, 1);
+    g_multiThreadSuite =
+        (const OfxMultiThreadSuiteV1 *)host->fetchSuite(host->host, kOfxMultiThreadSuite, 1);
     g_glSuite = (const OfxImageEffectOpenGLRenderSuiteV1 *)host->fetchSuite(
         host->host, kOfxOpenGLRenderSuite, 1);
     g_drawSuite = (const OfxDrawSuiteV1 *)host->fetchSuite(host->host, kOfxDrawSuite, 1);
@@ -370,6 +389,9 @@ static OfxStatus actionGetRoI(OfxImageEffectHandle inst, OfxPropertySetHandle in
 
 static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs)
 {
+    const char *render_status = marker_env("QUERCUS_TEST_PLUGIN_RENDER_STATUS");
+    if (render_status)
+        return (OfxStatus)atoi(render_status);
     double time = 0.0;
     propGetDouble(inArgs, kOfxPropTime, 0, &time);
 
@@ -432,6 +454,244 @@ static OfxStatus actionRender(OfxImageEffectHandle inst, OfxPropertySetHandle in
         g_progressSuite->progressEnd((OfxImageEffectHandle)inst);
     }
     return kOfxStatOK;
+}
+
+/* ---------- CUDA variant: deterministic device-buffer rendering ---------- */
+
+static OfxStatus actionGetOutputColourspace(OfxPropertySetHandle inArgs,
+                                            OfxPropertySetHandle outArgs);
+static void cuda_worker(unsigned int index, unsigned int count, void *arg);
+
+typedef unsigned long long QuercusCudaDevicePtr;
+typedef void *QuercusCudaStream;
+typedef int QuercusCudaResult;
+typedef void *QuercusCudaContext;
+
+typedef QuercusCudaResult (*QuercusCudaCtxGetCurrent)(QuercusCudaContext *out);
+typedef QuercusCudaResult (*QuercusCudaMemsetD32)(QuercusCudaDevicePtr ptr, unsigned int value,
+                                                  size_t count);
+typedef QuercusCudaResult (*QuercusCudaMemsetD32Async)(QuercusCudaDevicePtr ptr, unsigned int value,
+                                                       size_t count, QuercusCudaStream stream);
+typedef QuercusCudaResult (*QuercusCudaMemcpyDtoHAsync)(void *dst, QuercusCudaDevicePtr src,
+                                                        size_t size, QuercusCudaStream stream);
+
+static QuercusCudaCtxGetCurrent g_cuCtxGetCurrent = NULL;
+static QuercusCudaMemsetD32 g_cuMemsetD32 = NULL;
+static QuercusCudaMemsetD32Async g_cuMemsetD32Async = NULL;
+static QuercusCudaMemcpyDtoHAsync g_cuMemcpyDtoHAsync = NULL;
+static float g_cudaWorkerObserved[2][4];
+
+static int load_cuda_driver(void)
+{
+    if (g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async && g_cuMemcpyDtoHAsync)
+        return 1;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("nvcuda.dll");
+    if (!lib)
+        return 0;
+    g_cuCtxGetCurrent = (QuercusCudaCtxGetCurrent)GetProcAddress(lib, "cuCtxGetCurrent");
+    g_cuMemsetD32 = (QuercusCudaMemsetD32)GetProcAddress(lib, "cuMemsetD32");
+    g_cuMemsetD32Async = (QuercusCudaMemsetD32Async)GetProcAddress(lib, "cuMemsetD32Async");
+    g_cuMemcpyDtoHAsync = (QuercusCudaMemcpyDtoHAsync)GetProcAddress(lib, "cuMemcpyDtoHAsync");
+#elif defined(__linux__)
+    void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        lib = dlopen("libcuda.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        return 0;
+    *(void **)(&g_cuCtxGetCurrent) = dlsym(lib, "cuCtxGetCurrent");
+    *(void **)(&g_cuMemsetD32) = dlsym(lib, "cuMemsetD32");
+    *(void **)(&g_cuMemsetD32Async) = dlsym(lib, "cuMemsetD32Async");
+    *(void **)(&g_cuMemcpyDtoHAsync) = dlsym(lib, "cuMemcpyDtoHAsync");
+#else
+    return 0;
+#endif
+    return g_cuCtxGetCurrent && g_cuMemsetD32 && g_cuMemsetD32Async && g_cuMemcpyDtoHAsync;
+}
+
+static OfxStatus actionDescribeCuda(const void *handle)
+{
+    char *supported = NULL;
+    OfxStatus st = g_propSuite->propGetString(g_host->host, kOfxImageEffectPropCudaRenderSupported,
+                                               0, &supported);
+    if (st != kOfxStatOK || !supported || strcmp(supported, "true") != 0)
+        return kOfxStatErrMissingHostFeature;
+    st = actionDescribe(handle, 0);
+    if (st != kOfxStatOK)
+        return st;
+    propSetString(handle, kOfxImageEffectPropCudaRenderSupported, 0, "true");
+    propSetString(handle, kOfxImageEffectPropCudaStreamSupported, 0, "true");
+    propSetString(handle, "OfxImageEffectPropCPURenderSupported", 0, "false");
+    return kOfxStatOK;
+}
+
+typedef struct {
+    OfxImageEffectHandle inst;
+    void *stream;
+    int status[2];
+} QuercusCudaWorkerData;
+
+static OfxStatus actionRenderCuda(OfxImageEffectHandle inst, OfxPropertySetHandle inArgs)
+{
+    int cuda_enabled = 0;
+    g_propSuite->propGetInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, &cuda_enabled);
+    if (cuda_enabled != 1 || !load_cuda_driver())
+        return kOfxStatGPURenderFailed;
+
+    QuercusCudaContext context = NULL;
+    if (g_cuCtxGetCurrent(&context) != 0 || !context)
+        return kOfxStatGPURenderFailed;
+
+    if (g_multiThreadSuite) {
+        QuercusCudaWorkerData worker_data = { inst, NULL, { 0, 0 } };
+        g_propSuite->propGetPointer(inArgs, kOfxImageEffectPropCudaStream, 0, &worker_data.stream);
+        OfxStatus mt = g_multiThreadSuite->multiThread(cuda_worker, 2, &worker_data);
+        if (mt != kOfxStatOK || worker_data.status[0] != 0 || worker_data.status[1] != 0)
+            return kOfxStatGPURenderFailed;
+    }
+
+    double time = 0.0;
+    propGetDouble(inArgs, kOfxPropTime, 0, &time);
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle clip_props = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetHandle(inst, "Output", &clip, &clip_props);
+    if (st != kOfxStatOK)
+        return st;
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(clip, time, NULL, &image);
+    if (st != kOfxStatOK)
+        return st;
+
+    void *data = NULL;
+    void *stream = NULL;
+    int row_bytes = 0;
+    int bounds[4] = { 0, 0, 0, 0 };
+    propGetPointer(image, kOfxImagePropData, 0, &data);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &row_bytes);
+    propGetIntN(image, kOfxImagePropBounds, 4, bounds);
+    g_propSuite->propGetPointer(inArgs, kOfxImageEffectPropCudaStream, 0, &stream);
+
+    const int width = bounds[2] - bounds[0];
+    const int height = bounds[3] - bounds[1];
+    QuercusCudaResult result = 0;
+    if (!data || width <= 0 || height <= 0 || row_bytes <= 0) {
+        result = 1;
+    } else {
+        for (int y = 0; y < height && result == 0; y++) {
+            QuercusCudaDevicePtr row = (QuercusCudaDevicePtr)(uintptr_t)((char *)data +
+                (size_t)y * (size_t)row_bytes);
+            /* 0.375f has bit pattern 0x3ec00000. Every RGBA component is
+             * deliberately identical to make the device result deterministic. */
+            if (stream) {
+                result = g_cuMemsetD32Async(row, 0x3ec00000u, (size_t)width * 4, stream);
+            } else {
+                result = g_cuMemsetD32(row, 0x3ec00000u, (size_t)width * 4);
+            }
+        }
+    }
+    g_imageEffectSuite->clipReleaseImage(image);
+    return result == 0 ? kOfxStatOK : kOfxStatGPURenderFailed;
+}
+
+static void cuda_worker_fetch_clip(QuercusCudaWorkerData *data, int index, const char *name)
+{
+    QuercusCudaContext context = NULL;
+    if (g_cuCtxGetCurrent(&context) != 0 || !context) {
+        data->status[index] = kOfxStatGPURenderFailed;
+        return;
+    }
+    OfxImageClipHandle clip = NULL;
+    OfxPropertySetHandle clip_props = NULL;
+    OfxStatus st = g_imageEffectSuite->clipGetHandle(data->inst, name, &clip, &clip_props);
+    if (st != kOfxStatOK) {
+        data->status[index] = st;
+        return;
+    }
+    OfxPropertySetHandle image = NULL;
+    st = g_imageEffectSuite->clipGetImage(clip, 0.0, NULL, &image);
+    if (st != kOfxStatOK) {
+        data->status[index] = st;
+        return;
+    }
+    void *pixels = NULL;
+    int row_bytes = 0;
+    propGetPointer(image, kOfxImagePropData, 0, &pixels);
+    propGetInt(image, kOfxImagePropRowBytes, 0, &row_bytes);
+    if (!pixels || row_bytes <= 0)
+        data->status[index] = kOfxStatFailed;
+    st = g_imageEffectSuite->clipReleaseImage(image);
+    if (st != kOfxStatOK) {
+        data->status[index] = st;
+        return;
+    }
+    /* The handle is gone, but the host must keep its CUDA backing alive until
+     * the render stream has completed this queued read. */
+    if (pixels && row_bytes >= (int)(4 * sizeof(float)) && data->stream) {
+        QuercusCudaResult result = g_cuMemcpyDtoHAsync(
+            g_cudaWorkerObserved[index], (QuercusCudaDevicePtr)(uintptr_t)pixels,
+            4 * sizeof(float), data->stream);
+        if (result != 0)
+            data->status[index] = kOfxStatGPURenderFailed;
+    }
+}
+
+static void cuda_worker(unsigned int index, unsigned int count, void *arg)
+{
+    (void)count;
+    QuercusCudaWorkerData *data = (QuercusCudaWorkerData *)arg;
+    cuda_worker_fetch_clip(data, (int)index, index == 0 ? "Source" : "Output");
+}
+
+static OfxStatus mainEntryCuda(const char *action, const void *handle,
+                               OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs)
+{
+    if (strcmp(action, kOfxActionDescribe) == 0) {
+        return actionDescribeCuda(handle);
+    }
+    if (strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
+        return actionDescribe(handle, 0);
+    }
+    if (strcmp(action, kOfxActionLoad) == 0) {
+        return checkAbiDuringLoad();
+    }
+    if (strcmp(action, kOfxActionCreateInstance) == 0) {
+        return checkAbiCreateInstance(handle);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0) {
+        return actionGetClipPreferences(outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+        return actionGetRoD(outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) {
+        return actionGetRoI((OfxImageEffectHandle)handle, inArgs, outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionGetOutputColourspace) == 0) {
+        return actionGetOutputColourspace(inArgs, outArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionRender) == 0) {
+        return actionRenderCuda((OfxImageEffectHandle)handle, inArgs);
+    }
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        sequence_record("begin");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-begin", "");
+        }
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0) {
+        sequence_record("end");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-end", "");
+        }
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
+        strcmp(action, kOfxActionUnload) == 0 ||
+        strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
+        return kOfxStatOK;
+    }
+    return kOfxStatReplyDefault;
 }
 
 /* ---------- slow variant (M3): cancellation e2e test ---------- */
@@ -674,10 +934,22 @@ static OfxStatus mainEntry(const char *action, const void *handle, OfxPropertySe
         }
         return kOfxStatOK;
     }
+    if (strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) {
+        sequence_record("begin");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-begin", "");
+        }
+        return kOfxStatOK;
+    }
+    if (strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0) {
+        sequence_record("end");
+        if (g_messageSuite) {
+            g_messageSuite->message(handle, kOfxMessageMessage, "sequence-end", "");
+        }
+        return kOfxStatOK;
+    }
     if (strcmp(action, kOfxActionDestroyInstance) == 0 ||
         strcmp(action, kOfxActionUnload) == 0 ||
-        strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0 ||
-        strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0 ||
         strcmp(action, kOfxImageEffectActionIsIdentity) == 0) {
         return kOfxStatOK;
     }
@@ -1153,11 +1425,21 @@ static const OfxPlugin test_plugin_mask = {
     /* mainEntry */ mainEntryMask,
 };
 
+static const OfxPlugin test_plugin_cuda = {
+    /* pluginApi */ kOfxImageEffectPluginApi,
+    /* apiVersion */ kOfxImageEffectPluginApiVersion,
+    /* pluginIdentifier */ "org.quercus.test-plugin.cuda",
+    /* pluginVersionMajor */ 1,
+    /* pluginVersionMinor */ 0,
+    /* setHost */ setHost,
+    /* mainEntry */ mainEntryCuda,
+};
+
 OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 6 : 0;
+    return g_binary_host_seen ? 7 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -1174,5 +1456,7 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
         return (OfxPlugin *)&test_plugin_slow;
     if (nth == 5)
         return (OfxPlugin *)&test_plugin_mask;
+    if (nth == 6)
+        return (OfxPlugin *)&test_plugin_cuda;
     return NULL;
 }

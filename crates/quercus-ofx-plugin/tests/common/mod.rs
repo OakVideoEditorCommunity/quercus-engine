@@ -49,6 +49,8 @@ pub fn test_plugin_dir() -> Option<PathBuf> {
 			let out = PathBuf::from(env!("OUT_DIR"));
 			let lib = if cfg!(target_os = "macos") {
 				out.join("quercus_test_plugin.dylib")
+			} else if cfg!(target_os = "windows") {
+				out.join("quercus_test_plugin.dll")
 			} else {
 				out.join("quercus_test_plugin.so")
 			};

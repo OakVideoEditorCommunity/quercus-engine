@@ -44,7 +44,6 @@ use quercus_node::node::{NodeBehavior, NodeCore};
 use quercus_node::traverser::{EvalRequest, Traverser};
 use quercus_node::value::{NodeValue, ValueType};
 use quercus_ofx_plugin::host::Host;
-
 const PLUGIN_ID: &str = "org.quercus.test-plugin";
 const IDENTITY_ID: &str = "org.quercus.test-plugin.identity";
 
@@ -262,6 +261,13 @@ fn plugin_renders_constant_frame_end_to_end() {
 
 		let mut traverser = Traverser::new();
 		let mut hooks = eval::RenderEvalHooks::new();
+		let marker = std::env::temp_dir().join(format!(
+			"quercus-sequence-{}-{}.log",
+			std::process::id(),
+			std::thread::current().name().unwrap_or("timeline")
+		));
+		let _ = std::fs::remove_file(&marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER", &marker);
 		let table = traverser
 			.evaluate(
 				&graph,
@@ -274,7 +280,56 @@ fn plugin_renders_constant_frame_end_to_end() {
 		assert_eq!(texture.size(), (4, 4));
 		// The test plugin's render ignores its inputs and fills the constant 0.5 (alpha=1).
 		assert_eq!(first_pixel(&texture), [0.5, 0.5, 0.5, 1.0]);
+		let sequence_log = std::fs::read_to_string(&marker).expect("sequence marker log");
+		assert!(sequence_log.lines().any(|line| line == "begin"));
+		assert!(sequence_log.lines().any(|line| line == "end"));
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+		let _ = std::fs::remove_file(&marker);
 
+		Host::global().shutdown();
+	});
+}
+
+#[test]
+fn timeline_end_sequence_runs_after_render_failure() {
+	common::with_host(|| {
+		if !scan_and_register() {
+			return;
+		}
+		let (core, behavior) = Factory::global().create_any(PLUGIN_ID).expect("create_any");
+		let mut graph = Graph::new();
+		let src_id = graph.add_node(
+			NodeCore::new(),
+			Box::new(ConstSource {
+				rgba: [0.2, 0.4, 0.6, 1.0],
+				size: (4, 4),
+			}),
+		);
+		let plug_id = graph.add_node(core, behavior);
+		graph
+			.connect(src_id, plug_id, "Source", -1)
+			.expect("Source connection");
+		let marker = std::env::temp_dir().join(format!(
+			"quercus-sequence-failure-{}.log",
+			std::process::id()
+		));
+		let _ = std::fs::remove_file(&marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER", &marker);
+		std::env::set_var("QUERCUS_TEST_PLUGIN_RENDER_STATUS", "1");
+		let mut traverser = Traverser::new();
+		let mut hooks = eval::RenderEvalHooks::new();
+		let result = traverser.evaluate(
+			&graph,
+			&EvalRequest::new(plug_id, Rational::new(0, 1)),
+			&mut hooks,
+		);
+		let _fallback_frame = result.expect("timeline should return its fallback frame");
+		let sequence_log = std::fs::read_to_string(&marker).expect("sequence failure log");
+		assert!(sequence_log.lines().any(|line| line == "begin"));
+		assert!(sequence_log.lines().any(|line| line == "end"));
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_RENDER_STATUS");
+		std::env::remove_var("QUERCUS_TEST_PLUGIN_SEQUENCE_MARKER");
+		let _ = std::fs::remove_file(&marker);
 		Host::global().shutdown();
 	});
 }

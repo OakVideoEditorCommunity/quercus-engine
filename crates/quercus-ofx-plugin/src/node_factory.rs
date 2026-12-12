@@ -1122,7 +1122,7 @@ fn execute_plugin_job(
 	let mut pod_values = Vec::new();
 	for (key, nv) in values {
 		match nv {
-			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
+			NodeValue::Text(_) | NodeValue::StrCombo(_) => {}
 			NodeValue::PushButton | NodeValue::None => {}
 			other => {
 				if let Some(v) = crate::node::Value::from_node_value(other) {
@@ -1203,8 +1203,54 @@ fn execute_plugin_job(
 		clear_destination: false,
 		interactive: false,
 	};
-	let (out, _rois) = crate::render_driver::render_frame(&inst.value, &job)
-		.map_err(|e| Error::Failed(format!("plugin render failed: {e:?}")))?;
+	let range = crate::instance::OfxRangeD {
+		min: *time,
+		max: *time,
+	};
+	let _sequence_lock = inst
+		.value
+		.render_lock
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	// String and curve storage is read through raw OFX pointers during the
+	// action. Replace it only after excluding every other render on this
+	// instance, and keep the lock through begin/render/end.
+	for (key, nv) in values {
+		match nv {
+			NodeValue::Text(s) | NodeValue::StrCombo(s) => set_text_param(&inst.value, key, s),
+			_ => {}
+		}
+	}
+	let sequence_started =
+		match crate::render_driver::begin_sequence_locked(&inst.value, range, job.renderer.clone())
+		{
+			Ok(()) => true,
+			Err(err)
+				if err.ofx_status() == Some(crate::suites::status::ERR_MISSING_HOST_FEATURE) =>
+			{
+				false
+			}
+			Err(err) => {
+				return Err(Error::Failed(format!(
+					"beginSequenceRender failed: {err:?}"
+				)))
+			}
+		};
+	let render_result = crate::render_driver::render_frame_locked(&inst.value, &job);
+	let end_result = if sequence_started {
+		crate::render_driver::end_sequence_locked(&inst.value, range)
+	} else {
+		Ok(())
+	};
+	let (out, _rois) = match (render_result, end_result) {
+		(Err(err), _) => {
+			return Err(Error::Failed(format!("plugin render failed: {err:?}")));
+		}
+		(Ok(_), Err(err)) => {
+			return Err(Error::Failed(format!("endSequenceRender failed: {err:?}")));
+		}
+		(Ok(result), Ok(())) => result,
+	};
 	Ok(out)
 }
 

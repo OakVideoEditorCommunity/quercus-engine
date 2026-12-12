@@ -34,7 +34,6 @@ use crate::instance;
 use crate::render;
 use std::cell;
 use std::ffi;
-use std::sync;
 pub mod draw;
 pub mod gl_render;
 pub mod image_effect;
@@ -82,6 +81,10 @@ pub mod status {
 	pub const REPLY_NO: i32 = 13;
 	/// kOfxStatReplyDefault.
 	pub const REPLY_DEFAULT: i32 = 14;
+	/// kOfxStatGPUOutOfMemory
+	pub const GPU_OUT_OF_MEMORY: i32 = 1001;
+	/// kOfxStatGPURenderFailed
+	pub const GPU_RENDER_FAILED: i32 = 1002;
 }
 
 /// Handle convention: every OFX handle handed to a plugin = the address of the
@@ -166,12 +169,21 @@ pub mod tag {
 /// ofxhImageEffect.cpp's Render in_args).
 #[derive(Clone, Copy)]
 pub struct RenderCtx {
+	/// Unique owner of image handles created during this action.
+	pub id: u64,
 	/// The current render time (seconds).
 	pub time: f64,
 	/// The render scale.
 	pub scale: instance::RenderScale,
 	/// The project time domain (timeline getTimeBounds).
 	pub range: instance::OfxRangeD,
+	/// Whether image data pointers use CUDA device memory for this action.
+	pub cuda_enabled: bool,
+}
+
+pub(crate) fn next_render_id() -> u64 {
+	static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+	NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
@@ -194,18 +206,18 @@ pub(crate) fn render_ctx() -> Option<RenderCtx> {
 thread_local! {
 	/// The current render's output image (set by the render driver; the image effect
 	/// suite's clipGetImage returns it for the Output clip).
-	static CURRENT_OUTPUT: cell::RefCell<Option<sync::Arc<image::Image>>> =
+	static CURRENT_OUTPUT: cell::RefCell<Option<image::ImageBacking>> =
 		const { cell::RefCell::new(None) };
 }
 
 /// Set/clear the current output image (called by the render driver; it must be
 /// cleared before the action returns).
-pub(crate) fn set_current_output(image: Option<sync::Arc<image::Image>>) {
+pub(crate) fn set_current_output(image: Option<image::ImageBacking>) {
 	CURRENT_OUTPUT.with(|c| *c.borrow_mut() = image);
 }
 
 /// Read the current output image.
-pub(crate) fn current_output() -> Option<sync::Arc<image::Image>> {
+pub(crate) fn current_output() -> Option<image::ImageBacking> {
 	CURRENT_OUTPUT.with(|c| c.borrow().clone())
 }
 
@@ -373,12 +385,14 @@ mod tests {
 	fn render_ctx_tls() {
 		assert!(render_ctx().is_none());
 		let ctx = RenderCtx {
+			id: 0,
 			time: 1.5,
 			scale: crate::instance::RenderScale { x: 2.0, y: 2.0 },
 			range: crate::instance::OfxRangeD {
 				min: 0.0,
 				max: 100.0,
 			},
+			cuda_enabled: false,
 		};
 		set_render_ctx(Some(ctx));
 		let got = render_ctx().unwrap();

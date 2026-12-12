@@ -96,6 +96,52 @@ fn ofx_1_5_property_contract() {
 		.is_none());
 }
 
+#[test]
+fn cuda_capability_property_matrix_uses_ofx_string_enums() {
+	for capabilities in [
+		CudaCapabilities::default(),
+		CudaCapabilities {
+			render: true,
+			stream: false,
+		},
+		CudaCapabilities {
+			render: true,
+			stream: true,
+		},
+	] {
+		let host = local_host(vec![]);
+		write_cuda_capability_props(&host.props, capabilities);
+		assert_eq!(host.cuda_capabilities(), capabilities);
+		assert!(matches!(
+			host.props.get(PROP_CUDA_RENDER_SUPPORTED, 0),
+			Some(Value::String(ref value))
+				if value.to_bytes()
+					== (if capabilities.render { "true" } else { "false" }).as_bytes()
+		));
+		assert!(matches!(
+			host.props.get(PROP_CUDA_STREAM_SUPPORTED, 0),
+			Some(Value::String(ref value))
+				if value.to_bytes()
+					== (if capabilities.stream { "true" } else { "false" }).as_bytes()
+		));
+	}
+
+	let descriptor = PropertySet::new();
+	init_descriptor_props(&descriptor, Path::new("test.ofx.bundle"));
+	assert!(matches!(
+		descriptor.get(PROP_CPU_RENDER_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"true"
+	));
+	assert!(matches!(
+		descriptor.get(PROP_CUDA_RENDER_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"false"
+	));
+	assert!(matches!(
+		descriptor.get(PROP_CUDA_STREAM_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"false"
+	));
+}
+
 /// The dedupe record rejects an already-seen path and keeps first-seen
 /// order.
 #[test]
@@ -220,6 +266,21 @@ unsafe extern "C" fn entry_reply_default(
 	status::REPLY_DEFAULT
 }
 
+unsafe extern "C" fn entry_cuda_context_overrides(
+	action: *const c_char,
+	handle: *const c_void,
+	_: *mut c_void,
+	_: *mut c_void,
+) -> c_int {
+	if action_is(action, ACTION_DESCRIBE_IN_CONTEXT) {
+		let props = unsafe { &*(crate::suites::tag::strip(handle as *mut c_void)) };
+		props.set_one(PROP_CPU_RENDER_SUPPORTED, Value::String(cs("false")));
+		props.set_one(PROP_CUDA_RENDER_SUPPORTED, Value::String(cs("true")));
+		props.set_one(PROP_CUDA_STREAM_SUPPORTED, Value::String(cs("true")));
+	}
+	status::OK
+}
+
 unsafe extern "C" fn entry_describe_fails(
 	action: *const c_char,
 	_: *const c_void,
@@ -271,6 +332,32 @@ fn local_host(plugins: Vec<Arc<Plugin>>) -> Host {
 		},
 		instances: Mutex::new(Vec::new()),
 	}
+}
+
+#[test]
+fn instance_inherits_cuda_capabilities_from_context_descriptor() {
+	let plugin = fake_plugin(
+		"test.cuda.inheritance",
+		vec!["OfxImageEffectContextFilter".into()],
+		entry_cuda_context_overrides,
+	);
+	init_descriptor_props(&plugin.descriptor.props, Path::new("test.ofx.bundle"));
+	let host = local_host(vec![plugin]);
+	let instance = host
+		.create_instance("test.cuda.inheritance", None)
+		.expect("CUDA test instance");
+	assert!(matches!(
+		instance.value.props.get(PROP_CPU_RENDER_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"false"
+	));
+	assert!(matches!(
+		instance.value.props.get(PROP_CUDA_RENDER_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"true"
+	));
+	assert!(matches!(
+		instance.value.props.get(PROP_CUDA_STREAM_SUPPORTED, 0),
+		Some(Value::String(ref value)) if value.to_bytes() == b"true"
+	));
 }
 
 // ---- dlopen/dlsym error paths ----------------------------------------
@@ -490,8 +577,16 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	assert_eq!(cache.count(), 6, "test plugin exports 6 effects");
+	let expected = 6 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	assert_eq!(
+		cache.count(),
+		expected,
+		"test plugin exports all compatible effects"
+	);
 	assert!(cache.find("org.quercus.test-plugin").is_some());
+	if crate::host::Host::global().cuda_capabilities().render {
+		assert!(cache.find("org.quercus.test-plugin.cuda").is_some());
+	}
 	assert_eq!(
 		cache
 			.binaries
@@ -503,7 +598,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 
 	// Loading the same bundle twice → deduped by path (dlclose then return).
 	cache.load_bundle(&bundle);
-	assert_eq!(cache.count(), 6);
+	assert_eq!(cache.count(), expected);
 	assert_eq!(
 		cache
 			.binaries
@@ -533,11 +628,12 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	assert_eq!(cache.count(), 6);
+	let expected = 6 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.
 	cache.load_bundle(&bundle2);
-	assert_eq!(cache.count(), 6);
+	assert_eq!(cache.count(), expected);
 	assert_eq!(
 		cache
 			.binaries
