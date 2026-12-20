@@ -586,10 +586,11 @@ impl RenderTask {
 					else {
 						continue;
 					};
+					let stream_index = Self::video_stream_index(footage);
 					let audio = MontageAudio::from_block_core(&core);
 					montage.push(MontageClip {
 						filename: footage.filename.clone(),
-						stream_index: 0,
+						stream_index,
 						in_time: core.in_(),
 						out_time: core.out(),
 						media_in: core.media_in,
@@ -609,6 +610,17 @@ impl RenderTask {
 			}
 		}
 		montage
+	}
+
+	/// Container stream index of a footage's first video stream (falling back
+	/// to `0` when the footage has not been probed yet).
+	fn video_stream_index(footage: &FootageBehavior) -> i32 {
+		footage
+			.streams
+			.iter()
+			.find(|stream| stream.is_video)
+			.map(|stream| stream.index)
+			.unwrap_or(0)
 	}
 
 	/// Pick a footage's audio stream (proxy-aware) for the export montage.
@@ -813,7 +825,7 @@ impl RenderTask {
 			};
 			let any = entry.behavior.as_any();
 			if let Some(footage) = any.and_then(|a| a.downcast_ref::<FootageBehavior>()) {
-				Some(footage.filename.clone())
+				Some((footage.filename.clone(), Self::video_stream_index(footage)))
 			} else if any
 				.and_then(|a| a.downcast_ref::<SequenceBehavior>())
 				.is_some()
@@ -826,7 +838,7 @@ impl RenderTask {
 			}
 		};
 		match footage {
-			Some(filename) => Ok(VideoTicketParams {
+			Some((filename, stream_index)) => Ok(VideoTicketParams {
 				viewer: viewer_id.identity(),
 				project: project_uuid.clone(),
 				time,
@@ -836,7 +848,7 @@ impl RenderTask {
 				cache_dir: None,
 				cache_id: None,
 				cache_timebase: None,
-				footage: Some((filename, 0)),
+				footage: Some((filename, stream_index)),
 				montage: Vec::new(),
 				adjustments: Vec::new(),
 			}),
@@ -1919,6 +1931,70 @@ mod audio_export_tests {
 
 		assert_eq!(node_length(&project, sequence), Rational::new(2, 1));
 		assert_eq!(video_length(&project, sequence), Rational::new(2, 1));
+	}
+
+	#[test]
+	fn video_montage_and_footage_ticket_propagate_nonzero_video_stream_index() {
+		let project = project();
+		let (sequence, track) = sequence_with_track(&project, TrackType::Video);
+		let footage = {
+			let (core, behavior) = quercus_node::footage::FootageBehavior::create();
+			let id = project.lock().unwrap().graph.add_node(core, behavior);
+			let mut guard = project.lock().unwrap();
+			let f = guard
+				.graph
+				.get_mut(id)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<quercus_node::footage::FootageBehavior>())
+				.unwrap();
+			f.filename = "audio_first.mp4".to_string();
+			f.streams.push(StreamInfo {
+				index: 0,
+				is_video: false,
+				video: None,
+				audio: None,
+				duration: Rational::new(5, 1),
+			});
+			f.streams.push(StreamInfo {
+				index: 1,
+				is_video: true,
+				video: None,
+				audio: None,
+				duration: Rational::new(5, 1),
+			});
+			id
+		};
+		clip_on(
+			&project,
+			footage,
+			track,
+			TimeRange::new(Rational::new(0, 1), Rational::new(2, 1)),
+		);
+
+		let montage = RenderTask::video_montage(&project, sequence, Rational::new(1, 1));
+		assert_eq!(montage.len(), 1);
+		assert_eq!(montage[0].filename, "audio_first.mp4");
+		assert_eq!(
+			montage[0].stream_index, 1,
+			"video montage must forward the probed video stream container index"
+		);
+
+		// Direct footage-viewer tickets must forward the same non-zero index.
+		let render = RenderTask::new(
+			Task::new("footage", None),
+			None,
+			(project.clone(), footage),
+			ForceParams::default(),
+			None,
+		);
+		let ticket = render
+			.build_video_ticket(Rational::new(0, 1))
+			.expect("footage video ticket");
+		assert_eq!(
+			ticket.footage,
+			Some(("audio_first.mp4".to_string(), 1)),
+			"footage ticket must forward the probed video stream container index"
+		);
 	}
 }
 
