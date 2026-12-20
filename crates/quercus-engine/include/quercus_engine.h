@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 787 functions. */
+/* 63 POD structs, 16 enums, 789 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1529,12 +1529,14 @@ int32_t quercus_render_textengine_font_option_count(void);
 int32_t quercus_render_textengine_font_option_display_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* buf, size_t buf_len);
 void quercus_render_textengine_install(void);
+bool quercus_sequence_audio_params(const void* project, uint64_t id, StreamAudioParams* out);
 uint64_t quercus_sequence_create(const void* project, const uint8_t* name, size_t name_len);
 Rational quercus_sequence_frame_rate(const void* project, uint64_t id);
 bool quercus_sequence_geometry(const void* project, uint64_t id, int32_t* width, int32_t* height);
 int32_t quercus_sequence_interlaced(const void* project, uint64_t id);
 Rational quercus_sequence_length(const void* project, uint64_t id);
 Rational quercus_sequence_playhead(const void* project, uint64_t id);
+bool quercus_sequence_set_audio_params(const void* project, uint64_t id, int32_t sample_rate, uint64_t channel_layout);
 bool quercus_sequence_set_interlaced(const void* project, uint64_t id, bool interlaced);
 bool quercus_sequence_set_pixel_aspect(const void* project, uint64_t id, int32_t num, int32_t den);
 bool quercus_sequence_set_video_params(const void* project, uint64_t id, int32_t width, int32_t height, int32_t frame_rate_num, int32_t frame_rate_den);

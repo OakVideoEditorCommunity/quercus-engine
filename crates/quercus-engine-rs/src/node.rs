@@ -145,6 +145,17 @@ unsafe extern "C" {
 		den: i32,
 	) -> bool;
 	fn quercus_sequence_set_interlaced(project: *const c_void, id: u64, interlaced: bool) -> bool;
+	fn quercus_sequence_audio_params(
+		project: *const c_void,
+		id: u64,
+		out: *mut StreamAudioParams,
+	) -> bool;
+	fn quercus_sequence_set_audio_params(
+		project: *const c_void,
+		id: u64,
+		sample_rate: i32,
+		channel_layout: u64,
+	) -> bool;
 	fn quercus_node_label(project: *const c_void, id: u64, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_node_set_label(
 		project: *const c_void,
@@ -928,6 +939,29 @@ impl Project {
 	/// Sets the first video stream's pixel aspect ratio. Both terms must be positive.
 	pub fn sequence_set_pixel_aspect(&self, sequence: NodeId, num: i32, den: i32) -> bool {
 		unsafe { quercus_sequence_set_pixel_aspect(self.ptr, sequence.0, num, den) }
+	}
+
+	/// Returns the sequence's primary audio stream parameters (sample rate,
+	/// FFmpeg channel-layout mask, and sample format), or `None` when the token
+	/// is not a sequence or has no audio stream parameters.
+	pub fn sequence_audio_params(&self, sequence: NodeId) -> Option<StreamAudioParams> {
+		let mut out = StreamAudioParams::default();
+		unsafe { quercus_sequence_audio_params(self.ptr, sequence.0, &mut out) }.then_some(out)
+	}
+
+	/// Sets the sequence's output audio sample rate (Hz, must be positive) and
+	/// FFmpeg native channel-layout bitmask (non-zero, bit 63 clear, such as
+	/// [`crate::audio::CHANNEL_LAYOUT_STEREO`] or
+	/// [`crate::audio::CHANNEL_LAYOUT_5POINT1`]).
+	pub fn sequence_set_audio_params(
+		&self,
+		sequence: NodeId,
+		sample_rate: i32,
+		channel_layout: u64,
+	) -> bool {
+		unsafe {
+			quercus_sequence_set_audio_params(self.ptr, sequence.0, sample_rate, channel_layout)
+		}
 	}
 
 	/// Returns the node's user-visible label (set on import/creation or via

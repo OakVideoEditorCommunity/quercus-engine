@@ -124,6 +124,20 @@ pub enum SampleFormat {
 	F64 = 11,
 }
 
+/// FFmpeg native channel-layout bitmask for mono (`AV_CH_LAYOUT_MONO`: FC).
+pub const CHANNEL_LAYOUT_MONO: u64 = 0x4;
+/// FFmpeg native channel-layout bitmask for stereo (`AV_CH_LAYOUT_STEREO`: FL | FR).
+pub const CHANNEL_LAYOUT_STEREO: u64 = 0x3;
+/// FFmpeg native channel-layout bitmask for 5.1 surround with side channels
+/// (`AV_CH_LAYOUT_5POINT1`: FL | FR | FC | LFE | SL | SR).
+pub const CHANNEL_LAYOUT_5POINT1: u64 = 0x60F;
+/// FFmpeg native channel-layout bitmask for 5.1 surround with back channels
+/// (`AV_CH_LAYOUT_5POINT1_BACK`: FL | FR | FC | LFE | BL | BR).
+pub const CHANNEL_LAYOUT_5POINT1_BACK: u64 = 0x3F;
+/// FFmpeg native channel-layout bitmask for 7.1 surround
+/// (`AV_CH_LAYOUT_7POINT1`: FL | FR | FC | LFE | BL | BR | SL | SR).
+pub const CHANNEL_LAYOUT_7POINT1: u64 = 0x63F;
+
 /// Audio stream parameters. `repr(C)` mirror of the engine's
 /// `QuercusAudioParams`; passed by value over the ABI.
 #[repr(C)]

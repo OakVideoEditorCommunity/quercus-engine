@@ -581,7 +581,17 @@ pub(crate) fn sequence_audio_params(project: &Project, sequence: NodeId) -> (i32
 	else {
 		return (48_000, 0x3);
 	};
-	(params.sample_rate.max(1), params.channel_layout.max(1))
+	let sample_rate = if params.sample_rate > 0 {
+		params.sample_rate
+	} else {
+		48_000
+	};
+	let channel_layout = if params.channel_layout != 0 {
+		params.channel_layout
+	} else {
+		0x3
+	};
+	(sample_rate, channel_layout)
 }
 
 /// Mix one sequence range through the normal public preview-audio path,

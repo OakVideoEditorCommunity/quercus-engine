@@ -163,6 +163,60 @@ fn node_label_and_sequence_params() {
 			1
 		));
 
+		// Default audio params (48 kHz stereo) + 5.1 round-trip and boundary validation.
+		let mut audio = QuercusStreamAudioParams::default();
+		assert!(quercus_sequence_audio_params(project, seq, &mut audio));
+		assert_eq!(audio.sample_rate, 48_000);
+		assert_eq!(audio.channel_layout, 0x3);
+		assert!(quercus_sequence_set_audio_params(
+			project, seq, 44_100, 0x60F
+		));
+		assert!(quercus_sequence_audio_params(project, seq, &mut audio));
+		assert_eq!(audio.sample_rate, 44_100);
+		assert_eq!(audio.channel_layout, 0x60F);
+
+		// Invalid inputs rejected at the C ABI boundary without mutating state or `*out`.
+		let sentinel = QuercusStreamAudioParams {
+			sample_rate: 99,
+			channel_layout: 0x1,
+			format: 7,
+		};
+		let mut out = sentinel;
+		assert!(!quercus_sequence_audio_params(
+			project,
+			seq,
+			std::ptr::null_mut()
+		));
+		assert!(!quercus_sequence_audio_params(
+			std::ptr::null(),
+			seq,
+			&mut out
+		));
+		assert!(!quercus_sequence_audio_params(project, folder, &mut out));
+		assert_eq!(out.sample_rate, sentinel.sample_rate);
+		assert_eq!(out.channel_layout, sentinel.channel_layout);
+		assert!(!quercus_sequence_set_audio_params(project, seq, 0, 0x60F));
+		assert!(!quercus_sequence_set_audio_params(project, seq, -1, 0x60F));
+		assert!(!quercus_sequence_set_audio_params(project, seq, 48_000, 0));
+		assert!(!quercus_sequence_set_audio_params(
+			project,
+			seq,
+			48_000,
+			1u64 << 63
+		));
+		assert!(!quercus_sequence_set_audio_params(
+			project, folder, 48_000, 0x60F
+		));
+		assert!(!quercus_sequence_set_audio_params(
+			std::ptr::null(),
+			seq,
+			48_000,
+			0x60F
+		));
+		assert!(quercus_sequence_audio_params(project, seq, &mut audio));
+		assert_eq!(audio.sample_rate, 44_100);
+		assert_eq!(audio.channel_layout, 0x60F);
+
 		quercus_project_release(project);
 		assert!(quercus_undo::global::clear().is_ok());
 	}

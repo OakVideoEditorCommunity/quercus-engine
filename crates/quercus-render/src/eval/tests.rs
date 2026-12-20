@@ -3558,11 +3558,11 @@ fn clip_animated_volume_and_pan_effects_ramp_channels() {
 		assert!((quad[base + 3] - 1.0).abs() < 1e-6, "ch3 untouched");
 	}
 
-	// Mono audio: negative pan is a no-op (no channel 1), positive pan attenuates
-	// channel 0 identically to `pan.rs::process_samples`.
+	// Mono audio: panning balances L/R only, so a 1-channel buffer passes
+	// through untouched identically to `pan.rs::process_samples`.
 	let mut mono = vec![1.0f32; 5];
 	process_clip_audio(&mut mono, 5, 1, &clip_pan, 0, 4, None);
-	for (frame, want) in [1.0f32, 1.0, 1.0, 0.5, 0.0].into_iter().enumerate() {
+	for (frame, want) in [1.0f32, 1.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
 		assert!(
 			(mono[frame] - want).abs() < 1e-6,
 			"mono pan frame {frame}: got {}, want {want}",

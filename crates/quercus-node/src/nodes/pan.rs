@@ -144,6 +144,11 @@ impl NodeBehavior for PanNode {
 				.value_at_time(PANNING_INPUT, -1, range.in_())
 				.to_double(),
 		};
+		let pan_val = if pan_val.is_finite() {
+			pan_val.clamp(-1.0, 1.0)
+		} else {
+			0.0
+		};
 
 		for c in 0..output.channels {
 			for i in 0..output.sample_count {
@@ -152,15 +157,19 @@ impl NodeBehavior for PanNode {
 			}
 		}
 
-		if pan_val > 0.0 {
-			for i in 0..output.sample_count {
-				let v = output.sample_value(0, i);
-				output.set_sample_value(0, i, v * (1.0 - pan_val));
-			}
-		} else if pan_val < 0.0 {
-			for i in 0..output.sample_count {
-				let v = output.sample_value(1, i);
-				output.set_sample_value(1, i, v * (1.0 - pan_val.abs()));
+		// Stereo balance applies to L/R (channels 0 and 1); mono passes
+		// through untouched and surround channels (2..) pass through intact.
+		if output.channels >= 2 {
+			if pan_val > 0.0 {
+				for i in 0..output.sample_count {
+					let v = output.sample_value(0, i);
+					output.set_sample_value(0, i, v * (1.0 - pan_val));
+				}
+			} else if pan_val < 0.0 {
+				for i in 0..output.sample_count {
+					let v = output.sample_value(1, i);
+					output.set_sample_value(1, i, v * (1.0 - pan_val.abs()));
+				}
 			}
 		}
 	}
@@ -345,6 +354,51 @@ mod tests {
 		);
 		assert_eq!(out.sample_value(0, 0), 0.75);
 		assert_eq!(out.sample_value(1, 0), 1.0);
+	}
+
+	#[test]
+	fn process_samples_mono_passes_through_and_surround_preserves_extra_channels() {
+		let (core, behavior) = create();
+		let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 1));
+
+		// Mono must pass through untouched for both positive and negative pan.
+		for pan in [-1.0, 0.5, 1.0] {
+			let buf = planar(1, 2, &[0.5, -0.25]);
+			let inputs = std::collections::BTreeMap::from([
+				(SAMPLES_INPUT.to_string(), NodeValue::Samples(buf)),
+				(PANNING_INPUT.to_string(), NodeValue::Float(pan)),
+			]);
+			let mut out = planar(1, 2, &[0.0, 0.0]);
+			behavior.process_samples(&core, &inputs, range, &mut out);
+			assert_eq!(out.sample_value(0, 0), 0.5);
+			assert_eq!(out.sample_value(0, 1), -0.25);
+		}
+
+		// 5.1 (6 channels): pan right attenuates FL (ch 0) and preserves FR..Rs (ch 1..5).
+		let buf = planar(6, 1, &[0.6, 0.5, 0.4, 0.3, 0.2, 0.1]);
+		let inputs = std::collections::BTreeMap::from([
+			(SAMPLES_INPUT.to_string(), NodeValue::Samples(buf)),
+			(PANNING_INPUT.to_string(), NodeValue::Float(1.0)),
+		]);
+		let mut out = planar(6, 1, &[0.0; 6]);
+		behavior.process_samples(&core, &inputs, range, &mut out);
+		assert_eq!(out.sample_value(0, 0), 0.0);
+		assert!((out.sample_value(1, 0) - 0.5).abs() < 1e-6);
+		assert!((out.sample_value(2, 0) - 0.4).abs() < 1e-6);
+		assert!((out.sample_value(3, 0) - 0.3).abs() < 1e-6);
+		assert!((out.sample_value(4, 0) - 0.2).abs() < 1e-6);
+		assert!((out.sample_value(5, 0) - 0.1).abs() < 1e-6);
+
+		// Out-of-range pan clamps instead of inverting phase.
+		let buf = planar(2, 1, &[0.8, 0.8]);
+		let inputs = std::collections::BTreeMap::from([
+			(SAMPLES_INPUT.to_string(), NodeValue::Samples(buf)),
+			(PANNING_INPUT.to_string(), NodeValue::Float(2.0)),
+		]);
+		let mut out = planar(2, 1, &[0.0; 2]);
+		behavior.process_samples(&core, &inputs, range, &mut out);
+		assert_eq!(out.sample_value(0, 0), 0.0);
+		assert!((out.sample_value(1, 0) - 0.8).abs() < 1e-6);
 	}
 
 	#[test]

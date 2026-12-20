@@ -134,6 +134,10 @@ impl SequenceBehavior {
 		let width = config.get_int(None, "DefaultSequenceWidth", 1920);
 		let height = config.get_int(None, "DefaultSequenceHeight", 1080);
 		let sample_rate = config.get_int(None, "DefaultSequenceAudioFrequency", 48000);
+		let channel_layout = u64::try_from(config.get_int(None, "DefaultSequenceAudioLayout", 3))
+			.ok()
+			.filter(|&mask| mask != 0 && (mask & (1u64 << 63)) == 0)
+			.unwrap_or(0x3);
 		// The canonical setting is the "num/den" string
 		// `DefaultSequenceFrameRate` (a frame DURATION; the rate is
 		// den/num, see quercus-task's footage import). The `...Num`/`...Den`
@@ -161,9 +165,9 @@ impl SequenceBehavior {
 			..Default::default()
 		}];
 		self.audio_params = vec![AudioParams {
-			sample_rate,
-			channel_layout: 0x3, // stereo
-			format: 4,           // f32
+			sample_rate: if sample_rate > 0 { sample_rate } else { 48000 },
+			channel_layout,
+			format: 4, // f32
 		}];
 	}
 

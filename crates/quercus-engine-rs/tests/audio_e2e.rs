@@ -1,6 +1,8 @@
 #![cfg(any(feature = "engine-rlib", feature = "engine-cdylib"))]
 
-use quercus_engine_rs::audio::SampleFormat;
+use quercus_engine_rs::audio::{
+	CHANNEL_LAYOUT_5POINT1, CHANNEL_LAYOUT_5POINT1_BACK, CHANNEL_LAYOUT_STEREO, SampleFormat,
+};
 use quercus_engine_rs::codec::{Codec, EncoderSession, EncodingParams as CodecParams, Format};
 use quercus_engine_rs::edit::EditCommand;
 use quercus_engine_rs::editor::{EditorSession, KeyframeInterpolation, TrackKind};
@@ -19,7 +21,10 @@ use std::sync::Mutex;
 
 const AUDIO_VOLUME_ID: &str = "org.olivevideoeditor.Olive.volume";
 const AUDIO_PAN_ID: &str = "org.olivevideoeditor.Olive.pan";
+const AUDIO_EQ_ID: &str = "org.olivevideoeditor.Olive.eq";
+const AUDIO_COMPRESSOR_ID: &str = "org.olivevideoeditor.Olive.compressor";
 const AUDIO_LIMITER_ID: &str = "org.olivevideoeditor.Olive.limiter";
+const AUDIO_GATE_ID: &str = "org.olivevideoeditor.Olive.gate";
 const AUDIO_DUCKING_ID: &str = "org.olivevideoeditor.Olive.ducking";
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -1845,4 +1850,396 @@ fn explicit_sidechain_ducking_with_keyframed_source_track_e2e() {
 		(r_early_l - early_l).abs() < 1e-3 && (r_late_l - late_l).abs() < 1e-3,
 		"reopened project mismatch: early=({r_early_l},{early_l}) late=({r_late_l},{late_l})"
 	);
+}
+
+fn write_multichannel_wav_fixture(
+	tag: &str,
+	sample_rate: i32,
+	channel_layout: u64,
+	channel_tones: &[(f32, f32)],
+) -> TempFile {
+	let file = temp_path(tag, "wav");
+	let channels = channel_layout.count_ones() as usize;
+	assert_eq!(channels, channel_tones.len());
+	let mut params = CodecParams::new();
+	params
+		.set_filename(file.0.to_str().expect("utf-8 temp path"))
+		.expect("set wav filename");
+	params.format = Format::WAV as i32;
+	params.audio_enabled = 1;
+	params.audio_codec = Codec::PCM as i32;
+	params.audio_sample_rate = sample_rate;
+	params.audio_channel_layout = channel_layout;
+	params.audio_sample_format = SampleFormat::F32 as i32;
+
+	let session = EncoderSession::create(&params).expect("create multichannel wav encoder");
+	session.open().expect("open multichannel wav encoder");
+	let mut samples = Vec::with_capacity(sample_rate as usize * channels);
+	for frame in 0..sample_rate as usize {
+		for &(freq_hz, amp) in channel_tones {
+			let v = if amp == 0.0 {
+				0.0
+			} else {
+				(frame as f32 * freq_hz * TAU / sample_rate as f32).sin() * amp
+			};
+			samples.push(v);
+		}
+	}
+	session
+		.write_audio(&samples, sample_rate)
+		.expect("write multichannel wav samples");
+	session.flush().expect("flush multichannel wav encoder");
+	session.close().expect("close multichannel wav encoder");
+	file
+}
+
+fn render_preview_block_one_sec(session: &EditorSession, sequence: NodeId) -> AudioBlock {
+	let preview_session = EditorSession::from_project(session.project()).expect("preview session");
+	let mut program =
+		PreviewSession::program(preview_session, sequence, (16, 16)).expect("program preview");
+	program
+		.seek(Rational::new(0, 1))
+		.expect("seek preview to 0");
+	let preview_req = program.request_audio(1.0).expect("request preview audio");
+	assert!(preview_req.wait(), "preview audio wait");
+	preview_req.take().expect("take preview").block
+}
+
+#[test]
+fn multichannel_51_preview_render_export_and_channel_isolation() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	// Distinct frequency and amplitude per channel: FL, FR, FC, LFE, Ls, Rs.
+	let tones: [(f32, f32); 6] = [
+		(220.0, 0.60),
+		(330.0, 0.50),
+		(440.0, 0.40),
+		(80.0, 0.30),
+		(550.0, 0.20),
+		(660.0, 0.10),
+	];
+
+	for (tag, layout) in [
+		("51_side", CHANNEL_LAYOUT_5POINT1),
+		("51_back", CHANNEL_LAYOUT_5POINT1_BACK),
+	] {
+		let src = write_multichannel_wav_fixture(tag, 48_000, layout, &tones);
+		let (session, sequence, _clip) = setup_audio_sequence(tag, &src.0);
+		assert!(
+			session
+				.project()
+				.sequence_set_audio_params(sequence, 48_000, layout)
+		);
+		let seq_params = session
+			.project()
+			.sequence_audio_params(sequence)
+			.expect("sequence audio params");
+		assert_eq!(seq_params.sample_rate, 48_000);
+		assert_eq!(seq_params.channel_layout, layout);
+
+		// 1. PreviewSession::program respects the sequence's 5.1 layout (not stereo).
+		let preview_block = render_preview_block_one_sec(&session, sequence);
+		let info = preview_block.info();
+		assert_eq!(info.sample_rate, 48_000);
+		assert_eq!(info.channel_layout, layout);
+		assert_eq!(info.channel_count, 6);
+		assert_eq!(preview_block.frame_count(), 48_000);
+
+		let preview_samples = preview_block.samples();
+		assert_all_finite(&preview_samples, tag);
+		let levels = preview_block.levels();
+		assert_eq!(levels.channels.len(), 6);
+		assert!(!levels.silence);
+
+		let (ss, se) = frame_range(48_000, 0.1, 0.9);
+		for (ch, &(_freq, amp)) in tones.iter().enumerate() {
+			let expected_rms = amp / 2.0f32.sqrt();
+			let got_rms = channel_rms(&preview_samples, 6, ch, ss, se);
+			let got_peak = levels.channels[ch].peak_linear as f32;
+			assert!(
+				(got_rms - expected_rms).abs() < 0.015,
+				"{tag} ch{ch}: rms {got_rms:.4} != expected {expected_rms:.4}"
+			);
+			assert!(
+				(got_peak - amp).abs() < 0.02,
+				"{tag} ch{ch}: level peak {got_peak:.4} != expected {amp:.4}"
+			);
+		}
+
+		// 2. Preview matches task::render_audio and WAV export (both explicit and inherited 0 layout).
+		let rendered = render_sequence_block(&session.project(), sequence, 48_000, layout);
+		let render_samples = rendered.samples();
+		assert!(
+			max_abs_diff(&preview_samples, &render_samples) < 1e-6,
+			"{tag}: preview and render_audio diverged"
+		);
+
+		let explicit_wav = export_and_decode_wav(
+			&session.project(),
+			sequence,
+			&format!("{tag}_exp"),
+			48_000,
+			layout,
+		);
+		assert_eq!(explicit_wav.info().channel_count, 6);
+		assert!(
+			max_abs_diff(&render_samples, &explicit_wav.samples()) < 1e-3,
+			"{tag}: explicit 5.1 WAV export diverged from render_audio"
+		);
+
+		// Inherited export (audio_sample_rate = 0, audio_channel_layout = 0) must use sequence 5.1.
+		let inherited_wav = temp_path(&format!("{tag}_inh"), "wav");
+		export_audio_only(
+			&session.project(),
+			sequence,
+			&inherited_wav.0,
+			Format::WAV,
+			Codec::PCM,
+			0,
+			0,
+			0,
+		);
+		let decoded_inherited = decode_audio_file(&inherited_wav.0, 48_000, layout);
+		assert_eq!(decoded_inherited.info().channel_count, 6);
+		assert_eq!(decoded_inherited.frame_count(), 48_000);
+		assert!(
+			max_abs_diff(&render_samples, &decoded_inherited.samples()) < 1e-3,
+			"{tag}: inherited 5.1 WAV export diverged from render_audio"
+		);
+
+		// 3. Save .ove and reopen: sequence 5.1 audio params survive round-trip.
+		let (_ove, reopened, reopened_seq, _reopened_clip) =
+			save_and_reopen_sequence_and_clip(session, &format!("{tag}_ove"), tag);
+		let reopened_params = reopened
+			.project()
+			.sequence_audio_params(reopened_seq)
+			.expect("reopened sequence audio params");
+		assert_eq!(reopened_params.sample_rate, 48_000);
+		assert_eq!(reopened_params.channel_layout, layout);
+		let reopened_preview = render_preview_block_one_sec(&reopened, reopened_seq);
+		assert_eq!(reopened_preview.info().channel_count, 6);
+		assert_eq!(reopened_preview.info().channel_layout, layout);
+		assert!(
+			max_abs_diff(&preview_samples, &reopened_preview.samples()) < 1e-6,
+			"{tag}: reopened 5.1 preview diverged"
+		);
+	}
+
+	// 4. 5.1 -> stereo downmix and stereo -> 5.1 upmix produce finite, audible audio.
+	let src_51 = write_multichannel_wav_fixture("dm_51", 48_000, CHANNEL_LAYOUT_5POINT1, &tones);
+	let (s_dm, seq_dm, _) = setup_audio_sequence("Downmix51", &src_51.0);
+	let downmixed = render_sequence_block(&s_dm.project(), seq_dm, 48_000, CHANNEL_LAYOUT_STEREO);
+	assert_eq!(downmixed.info().channel_count, 2);
+	assert_eq!(downmixed.frame_count(), 48_000);
+	assert_all_finite(&downmixed.samples(), "5.1->stereo");
+	assert!(!downmixed.levels().silence);
+
+	let src_st = write_wav_fixture("um_st", 48_000, CHANNEL_LAYOUT_STEREO, 440.0, 0.5);
+	let (s_um, seq_um, _) = setup_audio_sequence("Upmix51", &src_st.0);
+	assert!(
+		s_um.project()
+			.sequence_set_audio_params(seq_um, 48_000, CHANNEL_LAYOUT_5POINT1)
+	);
+	let upmixed = render_preview_block_one_sec(&s_um, seq_um);
+	assert_eq!(upmixed.info().channel_count, 6);
+	assert_eq!(upmixed.info().channel_layout, CHANNEL_LAYOUT_5POINT1);
+	assert_eq!(upmixed.frame_count(), 48_000);
+	assert_all_finite(&upmixed.samples(), "stereo->5.1");
+	assert!(!upmixed.levels().silence);
+
+	// 5. Runtime-probed optional 5.1 AAC/M4A export check (skips gracefully if codec lacks 5.1).
+	let probe_m4a = temp_path("51_aac_probe", "m4a");
+	let mut probe = CodecParams::new();
+	probe
+		.set_filename(probe_m4a.0.to_str().expect("utf-8 probe path"))
+		.expect("probe filename");
+	probe.format = Format::MPEG4Audio as i32;
+	probe.audio_enabled = 1;
+	probe.audio_codec = Codec::AAC as i32;
+	probe.audio_sample_rate = 48_000;
+	probe.audio_channel_layout = CHANNEL_LAYOUT_5POINT1;
+	probe.audio_bit_rate = 384_000;
+	let aac_51_supported = EncoderSession::create(&probe)
+		.and_then(|enc| {
+			let ok = enc.open().is_ok();
+			let _ = enc.close();
+			ok.then_some(true)
+		})
+		.unwrap_or(false);
+	if aac_51_supported {
+		let m4a = temp_path("51_aac_out", "m4a");
+		export_audio_only(
+			&s_dm.project(),
+			seq_dm,
+			&m4a.0,
+			Format::MPEG4Audio,
+			Codec::AAC,
+			48_000,
+			CHANNEL_LAYOUT_5POINT1,
+			384_000,
+		);
+		let decoded_m4a = decode_audio_file(&m4a.0, 48_000, CHANNEL_LAYOUT_5POINT1);
+		assert_eq!(decoded_m4a.info().channel_count, 6);
+		assert_eq!(decoded_m4a.frame_count(), 48_000);
+		assert_all_finite(&decoded_m4a.samples(), "5.1 AAC decode");
+		assert!(!decoded_m4a.levels().silence);
+	}
+}
+
+#[test]
+fn multichannel_51_effects_loudness_and_normalize() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+
+	// 1. Clip Pan + built-in DSP chain (EQ, Compressor, Limiter, Gate) on 5.1.
+	let tones: [(f32, f32); 6] = [
+		(440.0, 0.50),
+		(440.0, 0.50),
+		(440.0, 0.40),
+		(80.0, 0.35),
+		(440.0, 0.30),
+		(440.0, 0.25),
+	];
+	let src = write_multichannel_wav_fixture("fx_51", 48_000, CHANNEL_LAYOUT_5POINT1, &tones);
+	let (session, sequence, clip) = setup_audio_sequence("Effects51", &src.0);
+	assert!(
+		session
+			.project()
+			.sequence_set_audio_params(sequence, 48_000, CHANNEL_LAYOUT_5POINT1)
+	);
+
+	// Base clip pan hard right: silences FL (ch 0), preserves FR (ch 1) and FC/LFE/Ls/Rs (ch 2..5).
+	assert!(session.set_clip_pan(clip, 1.0));
+	let panned = render_preview_block_one_sec(&session, sequence);
+	let panned_samples = panned.samples();
+	let (ss, se) = frame_range(48_000, 0.1, 0.9);
+	assert!(channel_peak(&panned_samples, 6, 0, ss, se) < 1e-3);
+	for (ch, &(_f, amp)) in tones.iter().enumerate().skip(1) {
+		let rms = channel_rms(&panned_samples, 6, ch, ss, se);
+		let expected = amp / 2.0f32.sqrt();
+		assert!(
+			(rms - expected).abs() < 0.02,
+			"pan ch{ch}: rms {rms:.4} != {expected:.4}"
+		);
+	}
+
+	// Reset clip pan and exercise Pan effect, keyframed Pan, EQ, Compressor, Gate, and Limiter on 5.1.
+	assert!(session.set_clip_pan(clip, 0.0));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_PAN_ID, 0));
+	assert!(session.set_clip_audio_effect_param(clip, 0, "panning_in", -1.0));
+	let fx_panned = render_preview_block_one_sec(&session, sequence).samples();
+	assert!(channel_peak(&fx_panned, 6, 1, ss, se) < 1e-3);
+	assert!(channel_rms(&fx_panned, 6, 0, ss, se) > 0.3);
+	assert!(channel_rms(&fx_panned, 6, 2, ss, se) > 0.2);
+	assert!(channel_rms(&fx_panned, 6, 4, ss, se) > 0.15);
+
+	// Keyframed Pan effect (hard left -> hard right) must preserve surround channels 2..5.
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(0),
+		"panning_in",
+		Rational::new(0, 1),
+		-1.0,
+		KeyframeInterpolation::Hold,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	assert!(session.upsert_clip_audio_keyframe(
+		clip,
+		Some(0),
+		"panning_in",
+		Rational::new(1, 2),
+		1.0,
+		KeyframeInterpolation::Hold,
+		(0.0, 0.0),
+		(0.0, 0.0),
+	));
+	let kf_panned = render_preview_block_one_sec(&session, sequence).samples();
+	let (es, ee) = frame_range(48_000, 0.1, 0.4);
+	let (ls, le) = frame_range(48_000, 0.6, 0.9);
+	assert!(channel_peak(&kf_panned, 6, 1, es, ee) < 1e-3);
+	assert!(channel_peak(&kf_panned, 6, 0, ls, le) < 1e-3);
+	assert!(channel_rms(&kf_panned, 6, 4, es, ee) > 0.15);
+	assert!(channel_rms(&kf_panned, 6, 4, ls, le) > 0.15);
+
+	// Stack EQ + Compressor + Gate + Master-bus Limiter on 5.1.
+	assert!(session.remove_clip_audio_effect(clip, 0));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_EQ_ID, 0));
+	assert!(session.set_clip_audio_effect_param(clip, 0, "low_gain_db", 2.0));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_COMPRESSOR_ID, 1));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_GATE_ID, 2));
+	assert!(session.add_audio_bus_effect(AUDIO_LIMITER_ID, 0));
+	assert!(session.set_audio_bus_effect_param(0, "ceiling_db", -12.0));
+	let limited = render_preview_block_one_sec(&session, sequence).samples();
+	assert_all_finite(&limited, "5.1 full DSP chain");
+	let ceiling = 10f32.powf(-12.0 / 20.0);
+	for ch in 0..6 {
+		let peak = channel_peak(&limited, 6, ch, 0, 48_000);
+		assert!(
+			peak <= ceiling + 0.01,
+			"5.1 limiter ch{ch} peak {peak:.4} exceeded ceiling {ceiling:.4}"
+		);
+	}
+
+	// 2. Loudness on LFE-only 5.1 clip: LFE is excluded from BS.1770 LUFS, still metered by peak.
+	let lfe_only = write_multichannel_wav_fixture(
+		"lfe_only_51",
+		48_000,
+		CHANNEL_LAYOUT_5POINT1,
+		&[
+			(0.0, 0.0),
+			(0.0, 0.0),
+			(0.0, 0.0),
+			(80.0, 0.5),
+			(0.0, 0.0),
+			(0.0, 0.0),
+		],
+	);
+	let (s_lfe, seq_lfe, _) = setup_audio_sequence("LfeOnly51", &lfe_only.0);
+	assert!(
+		s_lfe
+			.project()
+			.sequence_set_audio_params(seq_lfe, 48_000, CHANNEL_LAYOUT_5POINT1)
+	);
+	let lfe_loudness = s_lfe
+		.measure_loudness(one_sec())
+		.expect("measure LFE-only 5.1 loudness");
+	assert_eq!(lfe_loudness.integrated_lufs, f64::NEG_INFINITY);
+	assert!(lfe_loudness.peak_dbfs.is_finite() && lfe_loudness.peak_dbfs > -10.0);
+	assert_eq!(s_lfe.normalize_loudness(one_sec(), -14.0, Some(-1.0)), None);
+
+	// 3. Loudness normalization on a quiet 5.1 mix converges to -14 LUFS with true-peak guard.
+	let quiet_51 = write_multichannel_wav_fixture(
+		"quiet_51",
+		48_000,
+		CHANNEL_LAYOUT_5POINT1,
+		&[
+			(1_000.0, 0.05),
+			(1_000.0, 0.05),
+			(1_000.0, 0.04),
+			(80.0, 0.08),
+			(1_000.0, 0.03),
+			(1_000.0, 0.03),
+		],
+	);
+	let (s_norm, seq_norm, _) = setup_audio_sequence("Norm51", &quiet_51.0);
+	assert!(
+		s_norm
+			.project()
+			.sequence_set_audio_params(seq_norm, 48_000, CHANNEL_LAYOUT_5POINT1)
+	);
+	let before = s_norm.measure_loudness(one_sec()).expect("before 5.1");
+	assert!(before.integrated_lufs < -18.0);
+	let norm = s_norm
+		.normalize_loudness(one_sec(), -14.0, Some(-1.0))
+		.expect("normalize 5.1");
+	assert!(norm.applied);
+	let after = s_norm.measure_loudness(one_sec()).expect("after 5.1");
+	assert!(
+		(after.integrated_lufs - (-14.0)).abs() < 0.3,
+		"normalized 5.1 LUFS {:.2} != -14.0",
+		after.integrated_lufs
+	);
+	assert!(after.peak_dbfs <= -0.95);
 }
