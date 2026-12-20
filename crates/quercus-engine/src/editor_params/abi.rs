@@ -1,13 +1,16 @@
 //! C ABI for immutable parameter and keyframe snapshots.
 
+use std::ffi::c_void;
+
 use quercus_node::id::NodeId;
 use quercus_node::value::QuercusNodeValue;
 
-use crate::codec::copy_str_out;
+use crate::codec::{copy_str_out, str_arg};
 use crate::coretypes::QuercusRational;
 use crate::editor::EditorSessionHandle;
 use crate::editor_params::snapshot::{
 	Param, ParamKeyframe, ParamProperty, ParamSnapshot, ParamValue, build,
+	build_clip_audio_keyframes,
 };
 use crate::handle::NativeMirror;
 
@@ -214,6 +217,52 @@ pub unsafe extern "C" fn quercus_editor_params_snapshot(
 	build(&project, node)
 		.map(|snapshot| {
 			crate::handle::into_ffi(EditorParamHandle { snapshot }) as *mut EditorParamHandle
+		})
+		.unwrap_or(std::ptr::null_mut())
+}
+
+/// Captures the stored keys for base `audio_gain` (index -1), Volume
+/// `volume_in` or Pan `panning_in` (zero-based effect index), even if disabled.
+/// Surrounding whitespace is trimmed. Invalid targets return null. A valid
+/// target always has one Float parameter at index 0, scalar element -1, with
+/// zero or more keys in time order. Release with `quercus_editor_params_release`.
+///
+/// # Safety
+/// `session` must be null or a live editor session. A non-null `input_id`
+/// must be readable for `input_id_len` bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_clip_audio_keyframes_snapshot(
+	session: *const c_void,
+	clip: u64,
+	effect_index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+) -> *mut c_void {
+	let Some(session) = (unsafe { session.cast::<EditorSessionHandle>().as_ref() }) else {
+		return std::ptr::null_mut();
+	};
+	let Some(clip) = NodeId::from_identity(clip) else {
+		return std::ptr::null_mut();
+	};
+	let effect_index = match effect_index {
+		-1 => None,
+		0.. => Some(effect_index as usize),
+		_ => return std::ptr::null_mut(),
+	};
+	let Some(input_id) = (unsafe { str_arg(input_id, input_id_len) }) else {
+		return std::ptr::null_mut();
+	};
+	let project = session
+		.inner
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.project
+		.clone();
+	build_clip_audio_keyframes(&project, clip, effect_index, input_id)
+		.map(|snapshot| {
+			crate::handle::into_ffi(EditorParamHandle { snapshot })
+				.cast_mut()
+				.cast()
 		})
 		.unwrap_or(std::ptr::null_mut())
 }

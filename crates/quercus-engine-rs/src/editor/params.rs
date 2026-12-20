@@ -253,6 +253,71 @@ fn convert_value(raw: ValueRaw, text: Option<String>) -> ParameterValue {
 	}
 }
 
+/// Snapshot base `audio_gain` (-1) or indexed Volume `volume_in` / Pan
+/// `panning_in`, including disabled effects. Invalid targets return null. Read
+/// parameter 0, element -1 (possibly empty), then release with
+/// `quercus_editor_params_release`.
+pub(super) fn read_clip_audio_keyframes(
+	session: &EditorSession,
+	clip: NodeId,
+	effect_index: i32,
+	input_id: &str,
+) -> Option<Vec<ParameterKeyframe>> {
+	let ptr = unsafe {
+		quercus_editor_clip_audio_keyframes_snapshot(
+			session.ptr,
+			clip.raw(),
+			effect_index,
+			input_id.as_ptr(),
+			input_id.len(),
+		)
+	};
+	if ptr.is_null() {
+		return None;
+	}
+	read_audio_track(ParamsHandle(ptr))
+}
+
+// Unlike a general parameter listing, this single track must be complete.
+fn read_audio_track(handle: ParamsHandle) -> Option<Vec<ParameterKeyframe>> {
+	let count = unsafe { quercus_editor_params_keyframe_count(handle.0, 0, -1) };
+	if count < 0 {
+		return None;
+	}
+	(0..count)
+		.map(|index| {
+			let mut key = KeyframeRaw::default();
+			if !unsafe { quercus_editor_params_keyframe_at(handle.0, 0, -1, index, &mut key) } {
+				return None;
+			}
+			audio_keyframe(key)
+		})
+		.collect()
+}
+
+fn audio_keyframe(key: KeyframeRaw) -> Option<ParameterKeyframe> {
+	if key.time.num < 0
+		|| key.time.den <= 0
+		|| !key.value.has_pod
+		|| key.value.has_text
+		|| key.value.pod.kind != 2 // FLOAT
+		|| !key.value.pod.f[0].is_finite()
+		|| !key.bezier_in_x.is_finite()
+		|| !key.bezier_in_y.is_finite()
+		|| !key.bezier_out_x.is_finite()
+		|| !key.bezier_out_y.is_finite()
+	{
+		return None;
+	}
+	Some(ParameterKeyframe {
+		time: key.time,
+		value: convert_value(key.value, None),
+		interpolation: KeyframeInterpolation::try_from(key.interpolation).ok()?,
+		bezier_in: (key.bezier_in_x, key.bezier_in_y),
+		bezier_out: (key.bezier_out_x, key.bezier_out_y),
+	})
+}
+
 impl ParameterSnapshot {
 	/// Reads an owned snapshot out of a C-side parameter handle.
 	///
