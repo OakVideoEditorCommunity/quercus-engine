@@ -1378,9 +1378,11 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 				)],
 				..Default::default()
 			}],
+			submix_bus: None,
 		}],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		submix_buses: Vec::new(),
 	};
 	let inline = match eval::render_audio_samples(&audio_params).expect("inline render") {
 		TicketPayload::Audio(s) => s.samples,
@@ -1571,6 +1573,7 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 					sidechain: Some(AudioSidechainSource::Track(1)),
 					..Default::default()
 				}],
+				submix_bus: None,
 			},
 			AudioTrackBus {
 				clip_start: 1,
@@ -1585,10 +1588,12 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 					sidechain: None,
 					..Default::default()
 				}],
+				submix_bus: None,
 			},
 		],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		submix_buses: Vec::new(),
 	};
 	let inline = match eval::render_audio_samples(&audio_params).expect("inline render") {
 		TicketPayload::Audio(s) => s.samples,
@@ -1657,6 +1662,231 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 		assert!(
 			(w - i).abs() < 1e-6,
 			"out-of-process sidechain worker/inline mismatch: worker={w} inline={i}"
+		);
+	}
+}
+
+/// Out-of-process worker audio rendering with single-layer `submix_buses`
+/// (including gain/pan and explicit track sidechain ducking on the submix bus)
+/// matches inline rendering bit-for-bit.
+#[test]
+fn audio_tickets_with_submix_buses_match_inline_rendering() {
+	use quercus_node::block::{
+		AUDIO_DUCKING_AMOUNT_INPUT, AUDIO_DUCKING_ATTACK_INPUT, AUDIO_DUCKING_RELEASE_INPUT,
+		AUDIO_DUCKING_THRESHOLD_INPUT, AUDIO_EFFECT_DUCKING_TYPE_ID,
+	};
+	use quercus_render::eval;
+	use quercus_render::ticket::{
+		AudioSidechainSource, AudioSubmixBus, AudioTicketParams, AudioTrackBus, MontageAudioEffect,
+		MontageClip, TicketPayload, VideoTicketParams,
+	};
+	use quercus_render::worker::{Job, JobDispatch, JobSchedule};
+
+	if skip_without_worker() {
+		return;
+	}
+	let _guard = lock_test();
+	let rate = 48_000i32;
+	let frames = (rate / 20) as usize;
+	let tmp = std::env::temp_dir();
+	let pid = std::process::id();
+	let bgm1_path = tmp.join(format!("quercus_worker_submix_bgm1_{pid}.wav"));
+	let bgm2_path = tmp.join(format!("quercus_worker_submix_bgm2_{pid}.wav"));
+	let voice_path = tmp.join(format!("quercus_worker_submix_voice_{pid}.wav"));
+	let write_wav = |path: &std::path::Path, amp: f32| {
+		let path_str = path.to_string_lossy().into_owned();
+		let mut filename = [0u8; 1024];
+		filename[..path_str.len()].copy_from_slice(path_str.as_bytes());
+		let enc_params = quercus_codec::encodingparams::EncodingParams {
+			filename,
+			format: quercus_codec::exportformat::Format::WAV as i32,
+			audio_enabled: 1,
+			audio_codec: quercus_codec::exportcodec::Codec::PCM as i32,
+			audio_sample_rate: rate,
+			audio_channel_layout: 0x3,
+			audio_sample_format: quercus_core::SampleFormat::F32,
+			..Default::default()
+		};
+		let enc = quercus_codec::encoder::create_from_params(&enc_params).expect("wav encoder");
+		enc.open().expect("open wav");
+		enc.write_audio(&vec![amp; frames * 2], rate)
+			.expect("write wav");
+		let _ = enc.flush();
+		let _ = enc.close();
+		path_str
+	};
+	let bgm1_str = write_wav(&bgm1_path, 0.25);
+	let bgm2_str = write_wav(&bgm2_path, 0.25);
+	let voice_str = write_wav(&voice_path, 0.5);
+
+	let audio_params = AudioTicketParams {
+		viewer: 1,
+		range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 20)),
+		sample_rate: rate,
+		channel_layout: 0x3,
+		montage: vec![
+			MontageClip {
+				filename: bgm1_str,
+				stream_index: 0,
+				in_time: Rational::new(0, 1),
+				out_time: Rational::new(1, 20),
+				media_in: Rational::new(0, 1),
+				gain: 1.0,
+				pan: 0.0,
+				fade_in: Rational::new(0, 1),
+				fade_out: Rational::new(0, 1),
+				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			},
+			MontageClip {
+				filename: bgm2_str,
+				stream_index: 0,
+				in_time: Rational::new(0, 1),
+				out_time: Rational::new(1, 20),
+				media_in: Rational::new(0, 1),
+				gain: 1.0,
+				pan: 0.0,
+				fade_in: Rational::new(0, 1),
+				fade_out: Rational::new(0, 1),
+				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			},
+			MontageClip {
+				filename: voice_str,
+				stream_index: 0,
+				in_time: Rational::new(0, 1),
+				out_time: Rational::new(1, 20),
+				media_in: Rational::new(0, 1),
+				gain: 1.0,
+				pan: 1.0,
+				fade_in: Rational::new(0, 1),
+				fade_out: Rational::new(0, 1),
+				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
+				effects: Vec::new(),
+				audio_effects: Vec::new(),
+			},
+		],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: Vec::new(),
+				submix_bus: Some(0),
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: Vec::new(),
+				submix_bus: Some(0),
+			},
+			AudioTrackBus {
+				clip_start: 2,
+				clip_end: 3,
+				effects: Vec::new(),
+				submix_bus: None,
+			},
+		],
+		submix_buses: vec![AudioSubmixBus {
+			gain: 0.8,
+			pan: -1.0,
+			effects: vec![MontageAudioEffect {
+				type_id: AUDIO_EFFECT_DUCKING_TYPE_ID.to_string(),
+				enabled: true,
+				params: vec![
+					(
+						AUDIO_DUCKING_THRESHOLD_INPUT.to_string(),
+						quercus_node::value::NodeValue::Float(-12.0),
+					),
+					(
+						AUDIO_DUCKING_AMOUNT_INPUT.to_string(),
+						quercus_node::value::NodeValue::Float(-12.0),
+					),
+					(
+						AUDIO_DUCKING_ATTACK_INPUT.to_string(),
+						quercus_node::value::NodeValue::Float(0.5),
+					),
+					(
+						AUDIO_DUCKING_RELEASE_INPUT.to_string(),
+						quercus_node::value::NodeValue::Float(10.0),
+					),
+				],
+				sidechain: Some(AudioSidechainSource::Track(2)),
+				..Default::default()
+			}],
+		}],
+		bus_effects: Vec::new(),
+		unclipped: false,
+	};
+	let inline = match eval::render_audio_samples(&audio_params).expect("inline render") {
+		TicketPayload::Audio(s) => s.samples,
+		_ => panic!("expected Audio payload"),
+	};
+
+	let dispatcher = ProcessDispatcher::new(config(1, 4)).expect("dispatcher config");
+	dispatcher.start().expect("worker starts");
+	let results = Arc::new(Mutex::new(Vec::new()));
+	let results_cb = results.clone();
+	let job = Job {
+		node_identity: 1,
+		time: Rational::new(0, 1),
+		params: Arc::new(VideoTicketParams {
+			viewer: 1,
+			project: String::new(),
+			time: Rational::new(0, 1),
+			force_size: None,
+			force_format: None,
+			cache: None,
+			cache_dir: None,
+			cache_id: None,
+			cache_timebase: None,
+			footage: None,
+			montage: Vec::new(),
+			adjustments: Vec::new(),
+		}),
+		audio: Some(Arc::new(audio_params)),
+		produce: Arc::new(|_, _| {
+			Err(error::Error::Failed(
+				"process backend does not use the in-process producer".into(),
+			))
+		}),
+		done: Box::new(move |result| {
+			results_cb
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.push(result);
+		}),
+		schedule: JobSchedule::seek(),
+		cancelled: None,
+	};
+	assert!(
+		dispatcher.post(job),
+		"worker must accept audio submix bus ticket"
+	);
+	pump_until(&dispatcher, &results, 1);
+
+	let result = results
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.pop()
+		.unwrap()
+		.expect("worker submix ticket succeeded");
+	let TicketPayload::ShmAudio(shm) = result else {
+		panic!("expected ShmAudio payload");
+	};
+	let worker_samples = shm.samples().to_vec();
+	dispatcher.release_audio_frame(&shm);
+	dispatcher.shutdown();
+	let _ = fs::remove_file(&bgm1_path);
+	let _ = fs::remove_file(&bgm2_path);
+	let _ = fs::remove_file(&voice_path);
+
+	assert_eq!(worker_samples.len(), inline.len());
+	for (w, i) in worker_samples.iter().zip(inline.iter()) {
+		assert!(
+			(w - i).abs() < 1e-6,
+			"out-of-process submix worker/inline mismatch: worker={w} inline={i}"
 		);
 	}
 }

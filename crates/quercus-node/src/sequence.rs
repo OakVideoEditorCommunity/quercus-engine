@@ -36,6 +36,45 @@ pub const SAMPLES_INPUT: &str = "samples_in";
 /// Sequence per-track input id format (C++ `Sequence::k_track_input_format`).
 pub const TRACK_INPUT_FORMAT: &str = "track_in_%1";
 
+/// One named single-layer audio submix / group bus owned by a sequence.
+///
+/// Audio tracks routed to this bus (`TrackBehavior::audio_submix == Some(id)`)
+/// are summed after per-track effects, scaled by `gain` and `pan`, processed
+/// through `audio_effects`, and mixed once into the sequence master bus.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSubmixBus {
+	/// Stable non-zero identifier unique within the owning sequence.
+	pub id: u32,
+	/// Human-readable bus name (UTF-8, XML-safe).
+	pub name: String,
+	/// Linear bus gain (`0.0..=4.0`, `1.0` = unity).
+	pub gain: f64,
+	/// Stereo balance pan (`-1.0..=1.0`, `0.0` = centre).
+	pub pan: f64,
+	/// Muted flag (`muted` always takes precedence over `solo`).
+	pub muted: bool,
+	/// Solo flag (participates in sequence-wide audio solo).
+	pub solo: bool,
+	/// Ordered submix-level audio effect chain.
+	pub audio_effects: Vec<crate::block::ClipAudioEffect>,
+}
+
+impl AudioSubmixBus {
+	/// New submix bus with unity gain, centre pan, unmuted, unsoloed, and an
+	/// empty audio effect chain.
+	pub fn new(id: u32, name: impl Into<String>) -> Self {
+		Self {
+			id,
+			name: name.into(),
+			gain: 1.0,
+			pan: 0.0,
+			muted: false,
+			solo: false,
+			audio_effects: Vec::new(),
+		}
+	}
+}
+
 /// Sequence behavior (viewer node).
 pub struct SequenceBehavior {
 	/// Track list node ids (video then audio, C++ order).
@@ -58,6 +97,11 @@ pub struct SequenceBehavior {
 	pub video_params: Vec<VideoParams>,
 	/// Audio parameter streams.
 	pub audio_params: Vec<AudioParams>,
+	/// Single-layer named audio submix / group buses owned by this sequence.
+	pub audio_submixes: Vec<AudioSubmixBus>,
+	/// Next monotonic non-zero id to assign to a newly created audio submix
+	/// bus (never decremented on delete so undo/redo never collides on ids).
+	pub next_audio_submix_id: u32,
 }
 
 impl SequenceBehavior {
@@ -73,7 +117,39 @@ impl SequenceBehavior {
 			playhead: Rational::new(0, 1),
 			video_params: Vec::new(),
 			audio_params: Vec::new(),
+			audio_submixes: Vec::new(),
+			next_audio_submix_id: 1,
 		}
+	}
+
+	/// Look up an audio submix bus by its sequence-local id.
+	pub fn audio_submix(&self, id: u32) -> Option<&AudioSubmixBus> {
+		if id == 0 {
+			return None;
+		}
+		self.audio_submixes.iter().find(|bus| bus.id == id)
+	}
+
+	/// Mutably look up an audio submix bus by its sequence-local id.
+	pub fn audio_submix_mut(&mut self, id: u32) -> Option<&mut AudioSubmixBus> {
+		if id == 0 {
+			return None;
+		}
+		self.audio_submixes.iter_mut().find(|bus| bus.id == id)
+	}
+
+	/// Reserve the next unused non-zero audio submix id for this sequence.
+	pub fn allocate_audio_submix_id(&mut self) -> Option<u32> {
+		let floor = self
+			.audio_submixes
+			.iter()
+			.map(|bus| bus.id)
+			.max()
+			.unwrap_or(0)
+			.checked_add(1)?;
+		let id = self.next_audio_submix_id.max(floor).max(1);
+		self.next_audio_submix_id = id.saturating_add(1);
+		Some(id)
 	}
 
 	/// Constructor: the C++ `Sequence` input surface with default
@@ -305,6 +381,8 @@ impl NodeBehavior for SequenceBehavior {
 			playhead: self.playhead,
 			video_params: self.video_params.clone(),
 			audio_params: self.audio_params.clone(),
+			audio_submixes: self.audio_submixes.clone(),
+			next_audio_submix_id: self.next_audio_submix_id,
 		}))
 	}
 
@@ -358,6 +436,34 @@ impl NodeBehavior for SequenceBehavior {
 			writer.attribute("layout", &a.channel_layout.to_string());
 			writer.attribute("format", &a.format.to_string());
 			writer.end_element(); // audioparams
+		}
+		if !self.audio_submixes.is_empty() {
+			writer.start_element("audio_submixes");
+			for submix in &self.audio_submixes {
+				if submix.id == 0 {
+					continue;
+				}
+				writer.start_element("audio_submix");
+				writer.attribute("id", &submix.id.to_string());
+				writer.attribute("name", &submix.name);
+				let gain = if submix.gain.is_finite() {
+					submix.gain.clamp(0.0, 4.0)
+				} else {
+					1.0
+				};
+				let pan = if submix.pan.is_finite() {
+					submix.pan.clamp(-1.0, 1.0)
+				} else {
+					0.0
+				};
+				writer.attribute("gain", &gain.to_string());
+				writer.attribute("pan", &pan.to_string());
+				writer.attribute("muted", if submix.muted { "1" } else { "0" });
+				writer.attribute("solo", if submix.solo { "1" } else { "0" });
+				crate::block::save_audio_effects(writer, &submix.audio_effects);
+				writer.end_element(); // audio_submix
+			}
+			writer.end_element(); // audio_submixes
 		}
 	}
 
@@ -425,6 +531,64 @@ impl NodeBehavior for SequenceBehavior {
 						format: read_i32_attribute(reader, "format", 0),
 					});
 					reader.skip_current_element();
+				}
+				"audio_submixes" => {
+					self.audio_submixes.clear();
+					let mut seen_ids = std::collections::HashSet::new();
+					while reader.next_start_element() {
+						if reader.name() != "audio_submix" {
+							reader.skip_current_element();
+							continue;
+						}
+						let id = reader
+							.attribute("id")
+							.and_then(|v| v.trim().parse::<u32>().ok())
+							.unwrap_or(0);
+						if id == 0 || !seen_ids.insert(id) {
+							reader.skip_current_element();
+							continue;
+						}
+						let name = reader.attribute("name").unwrap_or_default();
+						let gain = reader
+							.attribute("gain")
+							.and_then(|v| v.trim().parse::<f64>().ok())
+							.filter(|v| v.is_finite())
+							.map(|v| v.clamp(0.0, 4.0))
+							.unwrap_or(1.0);
+						let pan = reader
+							.attribute("pan")
+							.and_then(|v| v.trim().parse::<f64>().ok())
+							.filter(|v| v.is_finite())
+							.map(|v| v.clamp(-1.0, 1.0))
+							.unwrap_or(0.0);
+						let muted = read_bool_attribute(reader, "muted");
+						let solo = read_bool_attribute(reader, "solo");
+						let mut audio_effects = Vec::new();
+						while reader.next_start_element() {
+							if reader.name() == "audio_effects" {
+								crate::block::load_audio_effects(reader, &mut audio_effects);
+							} else {
+								reader.skip_current_element();
+							}
+						}
+						self.audio_submixes.push(AudioSubmixBus {
+							id,
+							name,
+							gain,
+							pan,
+							muted,
+							solo,
+							audio_effects,
+						});
+					}
+					self.next_audio_submix_id = self
+						.audio_submixes
+						.iter()
+						.map(|bus| bus.id)
+						.max()
+						.unwrap_or(0)
+						.saturating_add(1)
+						.max(1);
 				}
 				_ => reader.skip_current_element(),
 			}
@@ -525,6 +689,57 @@ mod tests {
 		assert_eq!(seq.video_params.len(), 1);
 		assert_eq!(seq.video_params[0].width, 1280);
 		assert!(seq.video_params[0].interlaced);
+		assert!(seq.audio_submixes.is_empty());
+	}
+
+	#[test]
+	fn custom_segment_round_trips_audio_submixes_and_deduplicates_invalid() {
+		use crate::block::{
+			ClipAudioEffect, AUDIO_EFFECT_DUCKING_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID,
+			AUDIO_VOLUME_INPUT,
+		};
+		let mut seq = SequenceBehavior::new();
+		let mut music = AudioSubmixBus::new(1, "Music");
+		music.gain = 0.65;
+		music.pan = -0.25;
+		music.muted = false;
+		music.solo = true;
+		let mut vol = ClipAudioEffect::new(AUDIO_EFFECT_VOLUME_TYPE_ID);
+		vol.set_param(AUDIO_VOLUME_INPUT, NodeValue::Float(0.8));
+		let mut duck = ClipAudioEffect::new(AUDIO_EFFECT_DUCKING_TYPE_ID);
+		duck.sidechain_track = Some(NodeId::from_identity(42).expect("valid id"));
+		music.audio_effects = vec![vol, duck];
+		seq.audio_submixes.push(music);
+
+		let mut writer = crate::serializer::XmlWriterBridge::new().expect("XML writer");
+		writer.start_element("custom");
+		seq.save_custom(&NodeCore::new(), &mut writer);
+		writer.end_element();
+		let xml = writer.output();
+		assert!(xml.contains("<audio_submixes>"), "xml: {xml}");
+		assert!(xml.contains("name=\"Music\""), "xml: {xml}");
+
+		let mut reader = crate::serializer::XmlReaderBridge::new(&xml).expect("XML reader");
+		assert!(reader.next_start_element());
+		let mut loaded = SequenceBehavior::new();
+		assert!(loaded.load_custom(&mut NodeCore::new(), &mut reader));
+		assert_eq!(loaded.audio_submixes, seq.audio_submixes);
+		assert_eq!(loaded.next_audio_submix_id, 2);
+
+		// Invalid id=0 and duplicate id=1 entries are ignored on load.
+		let malformed = "<custom><audio_submixes>\
+			<audio_submix id=\"0\" name=\"Zero\"/>\
+			<audio_submix id=\"1\" name=\"First\" gain=\"9.0\" pan=\"-3.0\"/>\
+			<audio_submix id=\"1\" name=\"Dup\"/>\
+		</audio_submixes></custom>";
+		let mut reader = crate::serializer::XmlReaderBridge::new(malformed).expect("XML reader");
+		assert!(reader.next_start_element());
+		let mut loaded = SequenceBehavior::new();
+		assert!(loaded.load_custom(&mut NodeCore::new(), &mut reader));
+		assert_eq!(loaded.audio_submixes.len(), 1);
+		assert_eq!(loaded.audio_submixes[0].name, "First");
+		assert_eq!(loaded.audio_submixes[0].gain, 4.0);
+		assert_eq!(loaded.audio_submixes[0].pan, -1.0);
 	}
 }
 

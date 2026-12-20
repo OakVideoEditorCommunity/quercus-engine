@@ -2950,6 +2950,7 @@ fn track_bus_limiter_processes_summed_track_without_affecting_other_tracks() {
 			clip_start: 0,
 			clip_end: 2,
 			effects: vec![limiter.clone()],
+			..Default::default()
 		}],
 		unclipped: true,
 		..Default::default()
@@ -3002,6 +3003,7 @@ fn track_bus_three_stage_chain_ordering_clip_track_master() {
 					(quercus_node::block::AUDIO_LIMITER_RELEASE_INPUT, 50.0),
 				],
 			)],
+			..Default::default()
 		}],
 		bus_effects: vec![volume_effect(0.5)],
 		unclipped: true,
@@ -3045,6 +3047,7 @@ fn track_bus_disabled_and_unknown_effects_are_bypassed() {
 			clip_start: 0,
 			clip_end: 1,
 			effects: vec![disabled_vol, unknown],
+			..Default::default()
 		}],
 		..Default::default()
 	};
@@ -3090,6 +3093,7 @@ fn track_bus_ducking_uses_prior_tracks_in_acc_as_sidechain() {
 					(quercus_node::block::AUDIO_DUCKING_RELEASE_INPUT, 20.0),
 				],
 			)],
+			..Default::default()
 		}],
 		unclipped: true,
 		..Default::default()
@@ -3149,23 +3153,27 @@ fn track_bus_defensive_bounds_out_of_bounds_and_overlapping() {
 				clip_start: 10,
 				clip_end: 20,
 				effects: vec![volume_effect(2.0)],
+				..Default::default()
 			},
 			// Inverted / empty
 			crate::ticket::AudioTrackBus {
 				clip_start: 2,
 				clip_end: 0,
 				effects: vec![volume_effect(2.0)],
+				..Default::default()
 			},
 			// Overlapping buses (0..2 and 1..5): clip 1 must never be mixed twice.
 			crate::ticket::AudioTrackBus {
 				clip_start: 1,
 				clip_end: 5,
 				effects: vec![volume_effect(0.5)],
+				..Default::default()
 			},
 			crate::ticket::AudioTrackBus {
 				clip_start: 0,
 				clip_end: 2,
 				effects: vec![volume_effect(0.5)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -3214,11 +3222,13 @@ fn track_bus_dual_active_non_overlapping_reuses_buffer_without_bleed() {
 				clip_start: 0,
 				clip_end: 1,
 				effects: vec![volume_effect(0.5)],
+				..Default::default()
 			},
 			crate::ticket::AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![volume_effect(0.5)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -3262,6 +3272,7 @@ fn track_bus_clips_outside_range_produce_exact_silence() {
 			clip_start: 0,
 			clip_end: 1,
 			effects: vec![volume_effect(2.0)],
+			..Default::default()
 		}],
 		..Default::default()
 	};
@@ -3292,6 +3303,7 @@ fn mix_audio_montage_sanitizes_non_finite_extreme_gain_and_overflow_in_both_mode
 				clip_start: 0,
 				clip_end: 1,
 				effects: vec![volume_effect(1e308)],
+				..Default::default()
 			}],
 			unclipped,
 			..Default::default()
@@ -3321,11 +3333,13 @@ fn mix_audio_montage_sanitizes_non_finite_extreme_gain_and_overflow_in_both_mode
 					clip_start: 0,
 					clip_end: 2,
 					effects: vec![volume_effect(1.0)],
+					..Default::default()
 				},
 				crate::ticket::AudioTrackBus {
 					clip_start: 2,
 					clip_end: 4,
 					effects: vec![volume_effect(1.0)],
+					..Default::default()
 				},
 			],
 			unclipped,
@@ -6744,6 +6758,7 @@ fn track_bus_eq_at_seek_matches_continuous_render() {
 			clip_start: 0,
 			clip_end: 1,
 			effects: vec![eq],
+			..Default::default()
 		}],
 		range,
 		..Default::default()
@@ -6916,11 +6931,13 @@ fn explicit_sidechain_ducking_reversed_order_post_track_fx_and_clip_level() {
 					-12.0,
 					Some(AudioSidechainSource::Track(1)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![volume_effect(2.5)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -6953,11 +6970,13 @@ fn explicit_sidechain_ducking_reversed_order_post_track_fx_and_clip_level() {
 					-12.0,
 					Some(AudioSidechainSource::Track(1)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![volume_effect(0.25)],
+				..Default::default()
 			},
 		],
 		..boosted.clone()
@@ -6996,11 +7015,13 @@ fn explicit_sidechain_ducking_reversed_order_post_track_fx_and_clip_level() {
 				clip_start: 0,
 				clip_end: 1,
 				effects: Vec::new(),
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![volume_effect(2.5)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -7043,6 +7064,7 @@ fn explicit_sidechain_silent_never_falls_back_to_legacy_accumulator() {
 				clip_start: 0,
 				clip_end: 1,
 				effects: Vec::new(),
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
@@ -7052,6 +7074,7 @@ fn explicit_sidechain_silent_never_falls_back_to_legacy_accumulator() {
 					-18.0,
 					Some(AudioSidechainSource::Silent),
 				)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -7073,11 +7096,13 @@ fn explicit_sidechain_silent_never_falls_back_to_legacy_accumulator() {
 				clip_start: 0,
 				clip_end: 1,
 				effects: Vec::new(),
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![ducking_effect(-20.0, -18.0, None)],
+				..Default::default()
 			},
 		],
 		..silent_params
@@ -7122,6 +7147,7 @@ fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
 					-18.0,
 					Some(AudioSidechainSource::Track(0)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
@@ -7131,6 +7157,7 @@ fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
 					-18.0,
 					Some(AudioSidechainSource::Track(99)),
 				)],
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -7154,6 +7181,7 @@ fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
 					-18.0,
 					Some(AudioSidechainSource::Track(1)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
@@ -7163,6 +7191,7 @@ fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
 					-18.0,
 					Some(AudioSidechainSource::Track(0)),
 				)],
+				..Default::default()
 			},
 		],
 		..self_and_oob.clone()
@@ -7191,11 +7220,13 @@ fn explicit_sidechain_self_ref_oob_and_cycles_are_deterministic_and_safe() {
 					-18.0,
 					Some(AudioSidechainSource::Track(1)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: vec![ducking_effect(-20.0, -18.0, None)],
+				..Default::default()
 			},
 		],
 		..self_and_oob
@@ -7233,11 +7264,13 @@ fn explicit_sidechain_mixed_with_legacy_and_empty_source_track() {
 					-18.0,
 					Some(AudioSidechainSource::Track(1)),
 				)],
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 1,
 				effects: Vec::new(),
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -7324,11 +7357,13 @@ fn explicit_sidechain_ducking_driven_by_keyframed_source_and_animated_target() {
 				clip_start: 0,
 				clip_end: 1,
 				effects: Vec::new(),
+				..Default::default()
 			},
 			AudioTrackBus {
 				clip_start: 1,
 				clip_end: 2,
 				effects: Vec::new(),
+				..Default::default()
 			},
 		],
 		..Default::default()
@@ -7388,6 +7423,7 @@ fn explicit_sidechain_preserves_legacy_prefix_and_cycle_outputs() {
 		clip_start: i,
 		clip_end: i + 1,
 		effects,
+		..Default::default()
 	};
 	let duck = |source| ducking_effect(-20., -18., source);
 	let run = |p: &AudioTicketParams| {
@@ -7418,4 +7454,137 @@ fn explicit_sidechain_preserves_legacy_prefix_and_cycle_outputs() {
 		bus(2, vec![duck(Some(Track(1)))]),
 	];
 	assert!(run(&p) < 0.1);
+}
+
+#[test]
+fn submix_buses_sum_without_double_mix_apply_gain_pan_fx_and_explicit_sidechain() {
+	use crate::ticket::{
+		AudioSidechainSource::Track, AudioSubmixBus, AudioTicketParams, AudioTrackBus,
+		MontageAudioEffect,
+	};
+	let rate = 48_000;
+	let frames = 2400;
+	let range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 20));
+	let wav_a = TempWav::write_mono_f32("submix_a", rate, &vec![0.25; frames]);
+	let wav_b = TempWav::write_mono_f32("submix_b", rate, &vec![0.25; frames]);
+	let wav_c = TempWav::write_mono_f32("submix_c", rate, &vec![0.5; frames]);
+
+	let clip_a = wav_clip(&wav_a, range.in_(), range.out(), vec![]);
+	let clip_b = wav_clip(&wav_b, range.in_(), range.out(), vec![]);
+	let mut clip_c = wav_clip(&wav_c, range.in_(), range.out(), vec![]);
+	clip_c.pan = 1.0;
+
+	let upmix = std::f32::consts::FRAC_1_SQRT_2;
+	let params = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3,
+		montage: vec![clip_a.clone(), clip_b.clone(), clip_c.clone()],
+		track_buses: vec![
+			AudioTrackBus {
+				clip_start: 0,
+				clip_end: 1,
+				effects: vec![],
+				submix_bus: Some(0),
+			},
+			AudioTrackBus {
+				clip_start: 1,
+				clip_end: 2,
+				effects: vec![],
+				submix_bus: Some(0),
+			},
+			AudioTrackBus {
+				clip_start: 2,
+				clip_end: 3,
+				effects: vec![],
+				submix_bus: None,
+			},
+		],
+		submix_buses: vec![AudioSubmixBus {
+			gain: 0.5,
+			pan: -1.0,
+			effects: vec![],
+		}],
+		..Default::default()
+	};
+	assert!(params.has_submix_buses());
+
+	let mut acc = vec![0.0f32; frames * 2];
+	mix_audio_montage(&params, rate as i32, 2, frames, &mut acc).unwrap();
+	let mid = (frames / 2) * 2;
+	let expected_l = (0.25 + 0.25) * 0.5 * upmix;
+	let expected_r = 0.5 * upmix;
+	assert!(
+		(acc[mid] - expected_l).abs() < 1e-3,
+		"submix L mismatch (possible double-mix): got {}, want {expected_l}",
+		acc[mid]
+	);
+	assert!(
+		(acc[mid + 1] - expected_r).abs() < 1e-3,
+		"ungrouped R mismatch (possible double-mix): got {}, want {expected_r}",
+		acc[mid + 1]
+	);
+
+	// Explicit Ducking on Submix 0 keyed by ungrouped Track 2.
+	let mut ducked_params = params.clone();
+	ducked_params.submix_buses[0].effects = vec![ducking_effect(-20.0, -12.0, Some(Track(2)))];
+	assert!(ducked_params.has_explicit_sidechain());
+	let mut ducked_acc = vec![0.0f32; frames * 2];
+	mix_audio_montage(&ducked_params, rate as i32, 2, frames, &mut ducked_acc).unwrap();
+	let late = (frames * 3 / 4) * 2;
+	assert!(
+		ducked_acc[late] < expected_l * 0.4,
+		"submix L must duck against Track 2 sidechain: got {}, unducked={expected_l}",
+		ducked_acc[late]
+	);
+	assert!(
+		(ducked_acc[late + 1] - expected_r).abs() < 1e-3,
+		"sidechain Track 2 R must stay untouched: got {}, want {expected_r}",
+		ducked_acc[late + 1]
+	);
+
+	// 5.1 surround layout: submix pan=-1.0 attenuates ch 1 only, preserving ch 2..6 scaled by gain.
+	let surround_params = AudioTicketParams {
+		viewer: 1,
+		range,
+		sample_rate: rate as i32,
+		channel_layout: 0x3F,
+		montage: vec![clip_a],
+		track_buses: vec![AudioTrackBus {
+			clip_start: 0,
+			clip_end: 1,
+			effects: vec![],
+			submix_bus: Some(0),
+		}],
+		submix_buses: vec![AudioSubmixBus {
+			gain: 0.5,
+			pan: -1.0,
+			effects: vec![MontageAudioEffect {
+				type_id: quercus_node::block::AUDIO_EFFECT_VOLUME_TYPE_ID.into(),
+				enabled: true,
+				params: vec![(
+					quercus_node::block::AUDIO_VOLUME_INPUT.into(),
+					quercus_node::value::NodeValue::Float(1.0),
+				)],
+				..Default::default()
+			}],
+		}],
+		..Default::default()
+	};
+	let mut surround_acc = vec![0.0f32; frames * 6];
+	mix_audio_montage(&surround_params, rate as i32, 6, frames, &mut surround_acc).unwrap();
+	let s_mid = (frames / 2) * 6;
+	// Mono WAV upmixed to 5.1 (0x3F) lands on Center (ch 2): verify ch 2 is
+	// preserved and scaled by submix gain=0.5 despite hard-left pan=-1.0.
+	assert!(
+		(surround_acc[s_mid + 2] - 0.125).abs() < 1e-3,
+		"5.1 FC (ch 2) must be preserved at 0.25 * 0.5 = 0.125, got {}",
+		surround_acc[s_mid + 2]
+	);
+	assert!(
+		surround_acc[s_mid + 1].abs() < 1e-6,
+		"5.1 FR must remain silent under hard-left submix pan, got {}",
+		surround_acc[s_mid + 1]
+	);
 }

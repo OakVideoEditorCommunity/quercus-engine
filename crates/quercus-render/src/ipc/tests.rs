@@ -656,6 +656,7 @@ fn audio_ticket_spec_track_buses_and_hello_caps_roundtrip_and_legacy_defaults() 
 			)],
 			..Default::default()
 		}],
+		..Default::default()
 	};
 	let wire_bus = wire_audio_track_bus_from(&ticket_bus);
 	assert_eq!(audio_track_bus_from(&wire_bus), ticket_bus);
@@ -1551,4 +1552,50 @@ fn ofx_job_msg_animation_snapshot_roundtrip() {
 	assert_eq!(restored.behavior.pre, ExtrapolationMode::Relative);
 	assert_eq!(restored.behavior.post, ExtrapolationMode::PingPong);
 	assert_eq!(round.instance_key, 7);
+}
+
+#[test]
+fn audio_ticket_spec_submix_buses_and_hello_caps_roundtrip_and_legacy_defaults() {
+	let submix = crate::ticket::AudioSubmixBus {
+		gain: 0.65,
+		pan: -0.5,
+		effects: vec![crate::ticket::MontageAudioEffect {
+			type_id: "org.olivevideoeditor.Olive.ducking".into(),
+			enabled: true,
+			params: vec![(
+				"amount_db".into(),
+				quercus_node::value::NodeValue::Float(-12.0),
+			)],
+			sidechain: Some(crate::ticket::AudioSidechainSource::Track(2)),
+			..Default::default()
+		}],
+	};
+	let wire_submix = wire_audio_submix_bus_from(&submix);
+	assert_eq!(audio_submix_bus_from(&wire_submix), submix);
+
+	let track_bus = crate::ticket::AudioTrackBus {
+		clip_start: 0,
+		clip_end: 2,
+		effects: Vec::new(),
+		submix_bus: Some(0),
+	};
+	let wire_track = wire_audio_track_bus_from(&track_bus);
+	assert_eq!(audio_track_bus_from(&wire_track), track_bus);
+
+	// Legacy wire payloads without submix fields default safely (gain=1.0, empty submix_buses).
+	let partial_submix: WireAudioSubmixBus = serde_json::from_str("{}").unwrap();
+	assert_eq!(partial_submix.gain, 1.0);
+	assert_eq!(partial_submix.pan, 0.0);
+	assert!(partial_submix.effects.is_empty());
+
+	let legacy_caps: HelloCapsMsg =
+		serde_json::from_str(r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096}"#)
+			.unwrap();
+	assert!(!legacy_caps.audio_submix_buses);
+
+	let new_caps: HelloCapsMsg = serde_json::from_str(
+		r#"{"protocol_version":1,"formats":[4],"max_slot_bytes":4096,"audio_submix_buses":true}"#,
+	)
+	.unwrap();
+	assert!(new_caps.audio_submix_buses);
 }

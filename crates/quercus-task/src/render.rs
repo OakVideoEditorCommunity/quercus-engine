@@ -74,8 +74,8 @@ use quercus_node::sequence::SequenceBehavior;
 use quercus_node::track::{TrackBehavior, TrackListBehavior, TrackType};
 use quercus_render::procpool::{bgra8_to_f32_rgba, ShmFrameRef};
 use quercus_render::ticket::{
-	resolve_audio_track_buses, ticket_kind, AudioTicketParams, AudioTrackBus, MontageAudio,
-	MontageClip, MontageEffect, TicketArena, TicketId, TicketPayload, TicketResult,
+	resolve_audio_buses, ticket_kind, AudioSubmixBus, AudioTicketParams, AudioTrackBus,
+	MontageAudio, MontageClip, MontageEffect, TicketArena, TicketId, TicketPayload, TicketResult,
 	VideoTicketParams,
 };
 use quercus_render::worker::{InlineDispatcher, JobDispatch};
@@ -684,20 +684,23 @@ impl RenderTask {
 		sequence: id::NodeId,
 		range_in: Rational,
 		range_out: Rational,
-	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	) -> (Vec<MontageClip>, Vec<AudioTrackBus>, Vec<AudioSubmixBus>) {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		let Some(entry) = guard.graph.get(sequence) else {
-			return (Vec::new(), Vec::new());
+			return (Vec::new(), Vec::new(), Vec::new());
 		};
 		let Some(seq) = entry
 			.behavior
 			.as_any()
 			.and_then(|a| a.downcast_ref::<SequenceBehavior>())
 		else {
-			return (Vec::new(), Vec::new());
+			return (Vec::new(), Vec::new(), Vec::new());
 		};
-		let (tracks, history) =
-			quercus_node::track::audible_tracks_with_history(&guard.graph, &seq.track_lists);
+		let (tracks, history) = quercus_node::track::audible_tracks_with_submix_history(
+			&guard.graph,
+			&seq.track_lists,
+			&seq.audio_submixes,
+		);
 		let decode_start = range_in - history;
 		let mut montage = Vec::new();
 		let mut clip_sidechains: Vec<Vec<Option<id::NodeId>>> = Vec::new();
@@ -706,6 +709,7 @@ impl RenderTask {
 			usize,
 			usize,
 			&[quercus_node::block::ClipAudioEffect],
+			Option<u32>,
 		)> = Vec::new();
 		for (track_id, track) in tracks {
 			let clip_start = montage.len();
@@ -757,11 +761,21 @@ impl RenderTask {
 				});
 			}
 			let clip_end = montage.len();
-			audible_tracks.push((track_id, clip_start, clip_end, &track.audio_effects));
+			audible_tracks.push((
+				track_id,
+				clip_start,
+				clip_end,
+				&track.audio_effects,
+				track.audio_submix,
+			));
 		}
-		let track_buses =
-			resolve_audio_track_buses(&mut montage, &clip_sidechains, &audible_tracks);
-		(montage, track_buses)
+		let (track_buses, submix_buses) = resolve_audio_buses(
+			&mut montage,
+			&clip_sidechains,
+			&audible_tracks,
+			&seq.audio_submixes,
+		);
+		(montage, track_buses, submix_buses)
 	}
 
 	/// Build the video ticket params for the frame at `time` (mirrors the
@@ -868,7 +882,7 @@ impl RenderTask {
 		let (seq_rate, seq_layout) = crate::nodeops::sequence_audio_params(project, *viewer_id);
 		let sample_rate = self.audio_override.0.unwrap_or(seq_rate);
 		let channel_layout = self.audio_override.1.unwrap_or(seq_layout);
-		let (montage, track_buses) =
+		let (montage, track_buses, submix_buses) =
 			Self::audio_montage_in(project, *viewer_id, range.in_(), range.out());
 		let bus_effects = {
 			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
@@ -881,6 +895,7 @@ impl RenderTask {
 			channel_layout,
 			montage,
 			track_buses,
+			submix_buses,
 			bus_effects,
 			..Default::default()
 		})

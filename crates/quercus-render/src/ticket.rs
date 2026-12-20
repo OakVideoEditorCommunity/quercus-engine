@@ -326,6 +326,32 @@ pub struct AudioTrackBus {
 	pub clip_end: usize,
 	/// Ordered track-level audio effect chain.
 	pub effects: Vec<MontageAudioEffect>,
+	/// Optional index into [`AudioTicketParams::submix_buses`]. `None` routes
+	/// this track directly into the master accumulator.
+	pub submix_bus: Option<usize>,
+}
+
+/// One single-layer audio submix / group bus rendered after per-track
+/// effects and mixed once into the master accumulator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSubmixBus {
+	/// Linear bus gain (`0.0..=4.0`, `1.0` = unity).
+	pub gain: f32,
+	/// Stereo balance pan (`-1.0..=1.0`, `0.0` = centre). Applied to the first
+	/// two channels; mono output and extra surround channels pass through.
+	pub pan: f32,
+	/// Ordered submix-level audio effect chain.
+	pub effects: Vec<MontageAudioEffect>,
+}
+
+impl Default for AudioSubmixBus {
+	fn default() -> Self {
+		Self {
+			gain: 1.0,
+			pan: 0.0,
+			effects: Vec::new(),
+		}
+	}
 }
 
 impl AudioTrackBus {
@@ -353,27 +379,13 @@ impl AudioTrackBus {
 					sidechain: None,
 				})
 				.collect(),
+			submix_bus: None,
 		})
 	}
 }
 
 /// Resolve per-track audio buses and explicit `Ducking` sidechain routing for
-/// a sequence audio montage.
-///
-/// `audible_tracks` lists `(track_id, clip_start, clip_end, track_effects)` in
-/// track order for every audible audio track. `clip_sidechains` aligns 1:1
-/// with `clips`, and each inner `Vec` aligns 1:1 with `clip.audio_effects`.
-///
-/// When no active clip or track `Ducking` effect carries an explicit
-/// `sidechain_track`, this returns the sparse bus list (only audible tracks
-/// with overlapping clips and at least one enabled track effect). Otherwise,
-/// it emits one [`AudioTrackBus`] per audible audio track in track order and
-/// resolves every enabled `Ducking` effect's `sidechain` field to
-/// `Some(AudioSidechainSource::Track(bus_idx))` when the target is a different
-/// audible audio track in the same sequence, or
-/// `Some(AudioSidechainSource::Silent)` otherwise (muted, unsoloed, deleted,
-/// foreign, or self-referencing — never falling back to the legacy
-/// accumulator).
+/// a sequence audio montage (without submix buses).
 pub fn resolve_audio_track_buses(
 	clips: &mut [MontageClip],
 	clip_sidechains: &[Vec<Option<quercus_node::id::NodeId>>],
@@ -384,7 +396,84 @@ pub fn resolve_audio_track_buses(
 		&[block::ClipAudioEffect],
 	)],
 ) -> Vec<AudioTrackBus> {
-	let has_explicit = audible_tracks.iter().any(|&(_, start, end, effects)| {
+	let routed: Vec<_> = audible_tracks
+		.iter()
+		.map(|&(id, start, end, effects)| (id, start, end, effects, None))
+		.collect();
+	resolve_audio_buses(clips, clip_sidechains, &routed, &[]).0
+}
+
+/// Resolve per-track audio buses, single-layer audio submix buses, and
+/// explicit `Ducking` sidechain routing for a sequence audio montage.
+///
+/// `audible_tracks` lists `(track_id, clip_start, clip_end, track_effects,
+/// audio_submix)` in track order for every audible audio track.
+/// `clip_sidechains` aligns 1:1 with `clips`, and each inner `Vec` aligns 1:1
+/// with `clip.audio_effects`. `submixes` lists the sequence's persisted
+/// [`quercus_node::sequence::AudioSubmixBus`] entries.
+///
+/// A submix bus is emitted only when at least one audible track with clips
+/// routes into it and the submix performs non-identity processing (`gain != 1`,
+/// `pan != 0`, or at least one enabled effect). Tracks routed to an unknown or
+/// identity-passthrough submix route directly to the master accumulator,
+/// preserving the fast path and older worker compatibility when no submix
+/// processing is needed.
+pub fn resolve_audio_buses(
+	clips: &mut [MontageClip],
+	clip_sidechains: &[Vec<Option<quercus_node::id::NodeId>>],
+	audible_tracks: &[(
+		quercus_node::id::NodeId,
+		usize,
+		usize,
+		&[block::ClipAudioEffect],
+		Option<u32>,
+	)],
+	submixes: &[quercus_node::sequence::AudioSubmixBus],
+) -> (Vec<AudioTrackBus>, Vec<AudioSubmixBus>) {
+	let submix_by_id: HashMap<u32, &quercus_node::sequence::AudioSubmixBus> = submixes
+		.iter()
+		.filter(|bus| bus.id != 0)
+		.map(|bus| (bus.id, bus))
+		.collect();
+
+	// Collect submixes that have at least one audible track with clips and
+	// actually modify the summed signal (gain/pan or an enabled effect).
+	let mut active_submix_ids: Vec<u32> = Vec::new();
+	let mut active_submix_map: HashMap<u32, usize> = HashMap::new();
+	for &(_, start, end, _, submix_id) in audible_tracks {
+		let end_clamped = end.min(clips.len());
+		if start >= end_clamped {
+			continue;
+		}
+		let Some(id) = submix_id.filter(|&id| id != 0) else {
+			continue;
+		};
+		if active_submix_map.contains_key(&id) {
+			continue;
+		}
+		let Some(&submix) = submix_by_id.get(&id) else {
+			continue;
+		};
+		let gain = if submix.gain.is_finite() {
+			submix.gain.clamp(0.0, 4.0) as f32
+		} else {
+			1.0
+		};
+		let pan = if submix.pan.is_finite() {
+			submix.pan.clamp(-1.0, 1.0) as f32
+		} else {
+			0.0
+		};
+		let has_enabled_fx = submix.audio_effects.iter().any(|e| e.enabled);
+		if gain != 1.0 || pan != 0.0 || has_enabled_fx {
+			let idx = active_submix_ids.len();
+			active_submix_ids.push(id);
+			active_submix_map.insert(id, idx);
+		}
+	}
+
+	let has_active_submixes = !active_submix_ids.is_empty();
+	let has_explicit = audible_tracks.iter().any(|&(_, start, end, effects, _)| {
 		let end_clamped = end.min(clips.len());
 		let track_explicit = start < end_clamped
 			&& effects.iter().any(|e| {
@@ -405,24 +494,31 @@ pub fn resolve_audio_track_buses(
 			})
 		});
 		track_explicit || clip_explicit
+	}) || active_submix_ids.iter().any(|id| {
+		submix_by_id[id].audio_effects.iter().any(|e| {
+			e.enabled
+				&& e.type_id == block::AUDIO_EFFECT_DUCKING_TYPE_ID
+				&& e.sidechain_track.is_some()
+		})
 	});
 
-	if !has_explicit {
-		return audible_tracks
+	if !has_explicit && !has_active_submixes {
+		let buses = audible_tracks
 			.iter()
-			.filter_map(|&(_, start, end, effects)| {
+			.filter_map(|&(_, start, end, effects, _)| {
 				AudioTrackBus::from_track_effects(start, end, effects)
 			})
 			.collect();
+		return (buses, Vec::new());
 	}
 
 	let track_bus_map: HashMap<quercus_node::id::NodeId, usize> = audible_tracks
 		.iter()
 		.enumerate()
-		.map(|(bus_idx, &(track_id, _, _, _))| (track_id, bus_idx))
+		.map(|(bus_idx, &(track_id, _, _, _, _))| (track_id, bus_idx))
 		.collect();
 
-	let resolve_sidechain = |own_track: quercus_node::id::NodeId,
+	let resolve_sidechain = |own_track: Option<quercus_node::id::NodeId>,
 	                         enabled: bool,
 	                         type_id: &str,
 	                         sidechain_track: Option<quercus_node::id::NodeId>|
@@ -431,7 +527,7 @@ pub fn resolve_audio_track_buses(
 			return None;
 		}
 		let target = sidechain_track?;
-		if target == own_track {
+		if own_track == Some(target) {
 			return Some(AudioSidechainSource::Silent);
 		}
 		match track_bus_map.get(&target).copied() {
@@ -441,7 +537,7 @@ pub fn resolve_audio_track_buses(
 	};
 
 	let mut buses = Vec::with_capacity(audible_tracks.len());
-	for &(track_id, start, end, track_effects) in audible_tracks {
+	for &(track_id, start, end, track_effects, submix_id) in audible_tracks {
 		let start_clamped = start.min(clips.len());
 		let end_clamped = end.min(clips.len()).max(start_clamped);
 		for ci in start_clamped..end_clamped {
@@ -451,7 +547,8 @@ pub fn resolve_audio_track_buses(
 					.and_then(|v| v.get(ei))
 					.copied()
 					.flatten();
-				effect.sidechain = resolve_sidechain(track_id, effect.enabled, &effect.type_id, sc);
+				effect.sidechain =
+					resolve_sidechain(Some(track_id), effect.enabled, &effect.type_id, sc);
 			}
 		}
 		let effects = if start_clamped < end_clamped && track_effects.iter().any(|e| e.enabled) {
@@ -463,7 +560,7 @@ pub fn resolve_audio_track_buses(
 					params: effect.params.clone(),
 					keyframes: effect.keyframes.clone(),
 					sidechain: resolve_sidechain(
-						track_id,
+						Some(track_id),
 						effect.enabled,
 						&effect.type_id,
 						effect.sidechain_track,
@@ -473,13 +570,54 @@ pub fn resolve_audio_track_buses(
 		} else {
 			Vec::new()
 		};
+		let submix_bus = submix_id.and_then(|id| active_submix_map.get(&id).copied());
 		buses.push(AudioTrackBus {
 			clip_start: start_clamped,
 			clip_end: end_clamped,
 			effects,
+			submix_bus,
 		});
 	}
-	buses
+
+	let resolved_submixes = active_submix_ids
+		.into_iter()
+		.map(|id| {
+			let submix = submix_by_id[&id];
+			let gain = if submix.gain.is_finite() {
+				submix.gain.clamp(0.0, 4.0) as f32
+			} else {
+				1.0
+			};
+			let pan = if submix.pan.is_finite() {
+				submix.pan.clamp(-1.0, 1.0) as f32
+			} else {
+				0.0
+			};
+			let effects = if submix.audio_effects.iter().any(|e| e.enabled) {
+				submix
+					.audio_effects
+					.iter()
+					.map(|effect| MontageAudioEffect {
+						type_id: effect.type_id.clone(),
+						enabled: effect.enabled,
+						params: effect.params.clone(),
+						keyframes: effect.keyframes.clone(),
+						sidechain: resolve_sidechain(
+							None,
+							effect.enabled,
+							&effect.type_id,
+							effect.sidechain_track,
+						),
+					})
+					.collect()
+			} else {
+				Vec::new()
+			};
+			AudioSubmixBus { gain, pan, effects }
+		})
+		.collect();
+
+	(buses, resolved_submixes)
 }
 
 /// Audio ticket parameters (M12 P1): the output format plus the audio
@@ -502,6 +640,9 @@ pub struct AudioTicketParams {
 	/// ranges in [`Self::montage`]. Empty means clips mix directly into
 	/// the master accumulator with no per-track pass.
 	pub track_buses: Vec<AudioTrackBus>,
+	/// Optional single-layer audio submix / group buses referenced by
+	/// [`AudioTrackBus::submix_bus`]. Empty means no submix processing.
+	pub submix_buses: Vec<AudioSubmixBus>,
 	/// Sequence master-bus effect chain, applied to the mixed accumulator
 	/// after every clip and before the final full-scale clamp. Additive
 	/// field: older callers leave it empty (no bus processing).
@@ -530,14 +671,23 @@ impl AudioTicketParams {
 		self.montage.iter().any(MontageClip::has_audio_keyframes)
 	}
 
-	/// True when any enabled `Ducking` effect on a montage clip or track bus
-	/// carries an explicit sidechain routing (`sidechain.is_some()`).
+	/// True when at least one single-layer audio submix bus is present.
+	pub fn has_submix_buses(&self) -> bool {
+		!self.submix_buses.is_empty()
+	}
+
+	/// True when any enabled `Ducking` effect on a montage clip, track bus, or
+	/// submix bus carries an explicit sidechain routing (`sidechain.is_some()`).
 	pub fn has_explicit_sidechain(&self) -> bool {
 		self.montage.iter().any(|clip| {
 			clip.audio_effects
 				.iter()
 				.any(MontageAudioEffect::is_explicit_sidechain_ducking)
 		}) || self.track_buses.iter().any(|bus| {
+			bus.effects
+				.iter()
+				.any(MontageAudioEffect::is_explicit_sidechain_ducking)
+		}) || self.submix_buses.iter().any(|bus| {
 			bus.effects
 				.iter()
 				.any(MontageAudioEffect::is_explicit_sidechain_ducking)

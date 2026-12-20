@@ -45,6 +45,40 @@ impl Default for QuercusClipAudioEffectInfo {
 	}
 }
 
+/// C mirror of one sequence single-layer audio submix bus.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct QuercusAudioSubmixInfo {
+	/// Stable non-zero submix bus id within the sequence.
+	pub id: u32,
+	/// NUL-terminated UTF-8 bus name.
+	pub name: [u8; 128],
+	/// Linear bus gain (`0.0..=4.0`, `1.0` = unity).
+	pub gain: f64,
+	/// Stereo balance pan (`-1.0..=1.0`, `0.0` = centre).
+	pub pan: f64,
+	/// Whether the submix bus is muted.
+	pub muted: bool,
+	/// Whether the submix bus is soloed.
+	pub solo: bool,
+	/// Number of entries in the submix bus audio effect chain.
+	pub effect_count: i32,
+}
+
+impl Default for QuercusAudioSubmixInfo {
+	fn default() -> Self {
+		Self {
+			id: 0,
+			name: [0u8; 128],
+			gain: 1.0,
+			pan: 0.0,
+			muted: false,
+			solo: false,
+			effect_count: 0,
+		}
+	}
+}
+
 /// Reads a clip's audio mix core: gain, pan, fade-in/out and a snapshot of
 /// its effect chain.
 ///
@@ -1336,6 +1370,692 @@ pub unsafe extern "C" fn quercus_editor_set_track_audio_effect_sidechain_track(
 	crate::editor_commands::set_track_audio_effect_sidechain_track(
 		&session.project(),
 		track,
+		index,
+		target,
+	)
+	.is_ok()
+}
+
+/// Counts the single-layer audio submix buses on the session's current
+/// sequence.
+///
+/// # Returns
+///
+/// The number of submix buses, or `0` for a null/invalid session or when no
+/// current sequence is selected.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI; it is dereferenced
+/// only for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_audio_submix_count(
+	session: *const EditorSessionHandle,
+) -> i32 {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return 0;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return 0;
+	};
+	crate::editor_commands::audio_submix_count(&session.project(), sequence)
+		.map(|count| i32::try_from(count).unwrap_or(i32::MAX))
+		.unwrap_or(0)
+}
+
+/// Reads one audio submix bus snapshot by zero-based list index into `out`.
+///
+/// `index` is the position in the current sequence's submix bus list. On
+/// success `out` is overwritten with the bus's stable id, NUL-terminated name,
+/// gain, pan, mute/solo flags, and effect count.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, a negative or
+/// out-of-range `index`, a null `out`, or a bus name that does not fit the
+/// 128-byte NUL-terminated buffer.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out` must be
+/// null or point to one writable [`QuercusAudioSubmixInfo`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_audio_submix_info(
+	session: *const EditorSessionHandle,
+	index: i32,
+	out: *mut QuercusAudioSubmixInfo,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let Ok(Some(info)) =
+		crate::editor_commands::with_audio_submixes(&session.project(), sequence, |submixes| {
+			let bus = submixes.get(index)?;
+			let bytes = bus.name.as_bytes();
+			let mut info = QuercusAudioSubmixInfo {
+				id: bus.id,
+				gain: bus.gain,
+				pan: bus.pan,
+				muted: bus.muted,
+				solo: bus.solo,
+				effect_count: i32::try_from(bus.audio_effects.len()).unwrap_or(i32::MAX),
+				..Default::default()
+			};
+			if bytes.len() >= info.name.len() || bytes.contains(&0) {
+				return None;
+			}
+			info.name[..bytes.len()].copy_from_slice(bytes);
+			Some(info)
+		})
+	else {
+		return false;
+	};
+	unsafe {
+		out.write(info);
+	}
+	true
+}
+
+/// Creates a new named single-layer audio submix bus on the current sequence
+/// as one undo entry.
+///
+/// When `out_id` is non-null, writes the newly assigned non-zero submix bus id
+/// into `*out_id` on success.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, a null/non-UTF-8
+/// `name`, or an empty, overly long (`>= 128` bytes), or XML-incompatible name.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, `name` must be null
+/// or point to `name_len` readable bytes of valid UTF-8, and `out_id` must be
+/// null or point to one writable `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_create_audio_submix(
+	session: *const EditorSessionHandle,
+	name: *const u8,
+	name_len: usize,
+	out_id: *mut u32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(name) = (unsafe { str_arg(name, name_len) }) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let Ok(id) = crate::editor_commands::create_audio_submix(&session.project(), sequence, name)
+	else {
+		return false;
+	};
+	if !out_id.is_null() {
+		unsafe {
+			out_id.write(id);
+		}
+	}
+	true
+}
+
+/// Removes an audio submix bus and unassigns all audio tracks routed to it as
+/// one atomic undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, or an unknown/zero
+/// `submix_id`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_remove_audio_submix(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::remove_audio_submix(&session.project(), sequence, submix_id).is_ok()
+}
+
+/// Renames an audio submix bus on the current sequence as one undo entry.
+///
+/// Writing the name already stored is a no-op and records no undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a null/non-UTF-8 `name`, or an empty, overly long (`>= 128`
+/// bytes), or XML-incompatible name.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `name` must be
+/// null or point to `name_len` readable bytes of valid UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_rename_audio_submix(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	name: *const u8,
+	name_len: usize,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(name) = (unsafe { str_arg(name, name_len) }) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::rename_audio_submix(&session.project(), sequence, submix_id, name)
+		.is_ok()
+}
+
+/// Sets an audio submix bus's gain, stereo balance pan, mute, and solo flags
+/// as one undo entry.
+///
+/// `gain` must be finite in `0.0..=4.0` and `pan` must be finite in
+/// `-1.0..=1.0`. Writing values already stored is a no-op and records no undo
+/// entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, or out-of-range/non-finite `gain` or `pan`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_audio_submix_state(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	gain: f64,
+	pan: f64,
+	muted: bool,
+	solo: bool,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::set_audio_submix_state(
+		&session.project(),
+		sequence,
+		submix_id,
+		gain,
+		pan,
+		muted,
+		solo,
+	)
+	.is_ok()
+}
+
+/// Reads an audio track's assigned submix bus id into `out_submix_id`.
+///
+/// Writes `0` into `*out_submix_id` when the track routes directly to the
+/// master bus, or the non-zero submix bus id when assigned.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, or a
+/// null `out_submix_id` (nothing is written).
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out_submix_id`
+/// must be null or point to one writable `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_track_audio_submix(
+	session: *const EditorSessionHandle,
+	track: u64,
+	out_submix_id: *mut u32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out_submix_id.is_null() {
+		return false;
+	}
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let Ok(submix) = crate::editor_commands::track_audio_submix(&session.project(), track) else {
+		return false;
+	};
+	unsafe {
+		out_submix_id.write(submix.unwrap_or(0));
+	}
+	true
+}
+
+/// Assigns or clears an audio track's single-layer submix bus routing as one
+/// undo entry.
+///
+/// Passing `submix_id == 0` clears the assignment so the track routes directly
+/// to the master bus. A non-zero `submix_id` must exist on the track's owning
+/// sequence. Writing the already stored assignment is a no-op and records no
+/// undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, a non-audio or invalid `track`, or an
+/// unknown non-zero `submix_id`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_track_audio_submix(
+	session: *const EditorSessionHandle,
+	track: u64,
+	submix_id: u32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(track) = NodeId::from_identity(track) else {
+		return false;
+	};
+	let target = (submix_id != 0).then_some(submix_id);
+	crate::editor_commands::set_track_audio_submix(&session.project(), track, target).is_ok()
+}
+
+/// Reads one audio submix effect entry's type id and enabled flag into `out`.
+///
+/// `index` is the zero-based position in the submix bus's audio effect chain.
+/// On success `out.type_id` is NUL-filled and holds the NUL-terminated type id,
+/// and `out.enabled` mirrors the chain entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative or out-of-range `index`, a null `out`, or a type id
+/// that does not fit the 128-byte buffer.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out` must be
+/// null or point to one writable [`QuercusClipAudioEffectInfo`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_audio_submix_effect_info(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	out: *mut QuercusClipAudioEffectInfo,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let Ok(Some(info)) =
+		crate::editor_commands::with_audio_submix(&session.project(), sequence, submix_id, |bus| {
+			let effect = bus.audio_effects.get(index)?;
+			let bytes = effect.type_id.as_bytes();
+			let mut info = QuercusClipAudioEffectInfo {
+				enabled: effect.enabled,
+				..Default::default()
+			};
+			if bytes.len() >= info.type_id.len() || bytes.contains(&0) {
+				return None;
+			}
+			info.type_id[..bytes.len()].copy_from_slice(bytes);
+			Some(info)
+		})
+	else {
+		return false;
+	};
+	unsafe {
+		out.write(info);
+	}
+	true
+}
+
+/// Reads one static scalar parameter of an audio submix effect entry into
+/// `out_value`.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative or out-of-range `index`, a null/non-UTF-8 or
+/// XML-incompatible `input_id`, a null `out_value`, or a parameter not stored
+/// on that entry.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, `input_id` must be
+/// null or point to `input_id_len` readable bytes of valid UTF-8, and
+/// `out_value` must be null or point to one writable `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_audio_submix_effect_param(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+	out_value: *mut f64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out_value.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(input_id) = (unsafe { str_arg(input_id, input_id_len) }) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let Some(value) = crate::editor_commands::audio_submix_effect_param(
+		&session.project(),
+		sequence,
+		submix_id,
+		index,
+		input_id,
+	) else {
+		return false;
+	};
+	unsafe {
+		out_value.write(value);
+	}
+	true
+}
+
+/// Attaches an audio effect to a submix bus at `index` as one undo entry.
+///
+/// `index` is clamped to the chain length. Unknown type ids are stored and
+/// bypassed with a warning during mixing.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative `index`, or a null, non-UTF-8, empty, overly long
+/// (`>= 128` bytes), or XML-incompatible `type_id`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `type_id` must
+/// be null or point to `type_id_len` readable bytes of valid UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_add_audio_submix_effect(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	type_id: *const u8,
+	type_id_len: usize,
+	index: i32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(type_id) = (unsafe { str_arg(type_id, type_id_len) }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::add_audio_submix_effect(
+		&session.project(),
+		sequence,
+		submix_id,
+		type_id,
+		index,
+	)
+	.is_ok()
+}
+
+/// Removes one entry of an audio submix bus's effect chain as one undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, or a negative or out-of-range `index`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_remove_audio_submix_effect(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::remove_audio_submix_effect(
+		&session.project(),
+		sequence,
+		submix_id,
+		index,
+	)
+	.is_ok()
+}
+
+/// Enables or disables one entry of an audio submix bus's effect chain as one
+/// undo entry.
+///
+/// Writing the state already stored is a no-op and records no undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, or a negative or out-of-range `index`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_audio_submix_effect_enabled(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	enabled: bool,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::set_audio_submix_effect_enabled(
+		&session.project(),
+		sequence,
+		submix_id,
+		index,
+		enabled,
+	)
+	.is_ok()
+}
+
+/// Sets one static float parameter of an audio submix effect entry as one undo
+/// entry.
+///
+/// Writing the value already stored is a no-op and records no undo entry.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative or out-of-range `index`, a null/non-UTF-8 or
+/// XML-incompatible `input_id`, or a non-finite `value`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `input_id` must
+/// be null or point to `input_id_len` readable bytes of valid UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_audio_submix_effect_param(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	input_id: *const u8,
+	input_id_len: usize,
+	value: f64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Some(input_id) = (unsafe { str_arg(input_id, input_id_len) }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	crate::editor_commands::set_audio_submix_effect_param(
+		&session.project(),
+		sequence,
+		submix_id,
+		index,
+		input_id,
+		value,
+	)
+	.is_ok()
+}
+
+/// Reads the explicit sidechain source track id of one audio submix effect
+/// entry into `out_track`.
+///
+/// Writes `0` into `*out_track` when no explicit sidechain track is configured,
+/// or the non-zero sidechain track identity when set.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative or out-of-range `index`, or a null `out_track`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and `out_track` must
+/// be null or point to one writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_audio_submix_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	out_track: *mut u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	if out_track.is_null() {
+		return false;
+	}
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let Ok(sidechain) = crate::editor_commands::audio_submix_effect_sidechain_track(
+		&session.project(),
+		sequence,
+		submix_id,
+		index,
+	) else {
+		return false;
+	};
+	unsafe {
+		out_track.write(sidechain.map(|id| id.identity()).unwrap_or(0));
+	}
+	true
+}
+
+/// Sets or clears the explicit sidechain source track of one audio submix
+/// effect entry as one undo entry.
+///
+/// Passing `sidechain_track == 0` clears the explicit sidechain routing. A
+/// non-zero `sidechain_track` requires the effect to be `Ducking` and
+/// `sidechain_track` to name an audio track in the current sequence.
+///
+/// # Returns
+///
+/// `false` for a null/invalid session, no current sequence, an unknown/zero
+/// `submix_id`, a negative or out-of-range `index`, a non-ducking effect when
+/// `sidechain_track != 0`, or an invalid, non-audio, or cross-sequence
+/// `sidechain_track`.
+///
+/// # Safety
+///
+/// `session` must be null or a live handle from this ABI, and must not be used
+/// concurrently from another thread for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_set_audio_submix_effect_sidechain_track(
+	session: *const EditorSessionHandle,
+	submix_id: u32,
+	index: i32,
+	sidechain_track: u64,
+) -> bool {
+	let Some(session) = (unsafe { session.as_ref() }) else {
+		return false;
+	};
+	let Ok(index) = usize::try_from(index) else {
+		return false;
+	};
+	let Some(sequence) = current_sequence(session) else {
+		return false;
+	};
+	let target = if sidechain_track == 0 {
+		None
+	} else {
+		let Some(id) = NodeId::from_identity(sidechain_track) else {
+			return false;
+		};
+		Some(id)
+	};
+	crate::editor_commands::set_audio_submix_effect_sidechain_track(
+		&session.project(),
+		sequence,
+		submix_id,
 		index,
 		target,
 	)

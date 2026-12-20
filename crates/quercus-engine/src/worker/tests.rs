@@ -1452,9 +1452,11 @@ fn audio_ticket_params_maps_montage_and_effects() {
 				}],
 				..Default::default()
 			}],
+			submix_bus: None,
 		}],
 		bus_effects: Vec::new(),
 		unclipped: true,
+		submix_buses: Vec::new(),
 	};
 	let params = s.audio_ticket_params(&spec).expect("valid geometry");
 	assert!(params.unclipped);
@@ -1577,6 +1579,7 @@ fn audio_ticket_params_maps_audio_keyframes_and_legacy_defaults() {
 		}],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		submix_buses: Vec::new(),
 	};
 
 	// Simulate NDJSON wire delivery from main process to worker.
@@ -2147,9 +2150,11 @@ fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
 				)],
 				..Default::default()
 			}],
+			submix_bus: None,
 		}],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		submix_buses: Vec::new(),
 	};
 	let inline = match eval::render_audio_samples(&params).expect("inline audio") {
 		quercus_render::ticket::TicketPayload::Audio(s) => s.samples,
@@ -2182,6 +2187,7 @@ fn render_audio_ticket_to_slot_with_track_buses_matches_inline() {
 			.collect(),
 		bus_effects: Vec::new(),
 		unclipped: false,
+		..Default::default()
 	};
 	let slot = s
 		.render_audio_ticket_to_slot(&spec)
@@ -2357,6 +2363,7 @@ fn render_audio_batch_animated_keyframes_matches_inline_render() {
 		montage: vec![clip.clone()],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		..Default::default()
 	};
 
 	let inline_samples = match eval::render_audio_samples(&params).expect("inline audio render") {
@@ -2385,6 +2392,7 @@ fn render_audio_batch_animated_keyframes_matches_inline_render() {
 		montage: vec![wire_clip],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		..Default::default()
 	};
 	let mut batch_value = serde_json::to_value(RenderAudioBatchMsg {
 		batch_id: 19,
@@ -2550,6 +2558,7 @@ fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain(
 					sidechain: Some(AudioSidechainSource::Track(1)),
 					..Default::default()
 				}],
+				submix_bus: None,
 			},
 			AudioTrackBus {
 				clip_start: 1,
@@ -2564,10 +2573,12 @@ fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain(
 					sidechain: None,
 					..Default::default()
 				}],
+				submix_bus: None,
 			},
 		],
 		bus_effects: Vec::new(),
 		unclipped: false,
+		submix_buses: Vec::new(),
 	};
 	let inline = match eval::render_audio_samples(&params).expect("inline audio") {
 		quercus_render::ticket::TicketPayload::Audio(a) => a.samples,
@@ -2596,6 +2607,7 @@ fn worker_handshake_advertises_sidechain_ducking_and_renders_reversed_sidechain(
 			.collect(),
 		bus_effects: Vec::new(),
 		unclipped: false,
+		..Default::default()
 	};
 	let slot = s
 		.render_audio_ticket_to_slot(&spec)

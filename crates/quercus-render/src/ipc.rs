@@ -291,6 +291,11 @@ pub struct HelloCapsMsg {
 	/// `WireMontageAudioEffect::sidechain_track` (additive v2 cap).
 	#[serde(default)]
 	pub sidechain_ducking: bool,
+	/// Whether the worker honors single-layer audio submix buses via
+	/// `AudioTicketSpec::submix_buses` and `WireAudioTrackBus::submix_bus`
+	/// (additive v2 cap).
+	#[serde(default)]
+	pub audio_submix_buses: bool,
 }
 
 /// A node value on the wire (protocol v2, montage effect parameters).
@@ -529,6 +534,10 @@ pub struct WireMontageAudioEffect {
 	pub sidechain_track: Option<i32>,
 }
 
+fn default_submix_gain() -> f32 {
+	1.0
+}
+
 /// One track-level audio effect bus on the wire (protocol v2 additive field
 /// of [`AudioTicketSpec`]).
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -540,6 +549,34 @@ pub struct WireAudioTrackBus {
 	pub clip_end: usize,
 	/// Ordered track-level effect chain.
 	pub effects: Vec<WireMontageAudioEffect>,
+	/// Optional index into [`AudioTicketSpec::submix_buses`] (protocol v2
+	/// additive; `None` routes directly to the master bus).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submix_bus: Option<usize>,
+}
+
+/// One single-layer audio submix / group bus on the wire (protocol v2 additive
+/// field of [`AudioTicketSpec`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct WireAudioSubmixBus {
+	/// Linear bus gain (`0.0..=4.0`, defaults to `1.0`).
+	#[serde(default = "default_submix_gain")]
+	pub gain: f32,
+	/// Stereo balance pan (`-1.0..=1.0`, defaults to `0.0`).
+	pub pan: f32,
+	/// Ordered submix-level effect chain.
+	pub effects: Vec<WireMontageAudioEffect>,
+}
+
+impl Default for WireAudioSubmixBus {
+	fn default() -> Self {
+		Self {
+			gain: 1.0,
+			pan: 0.0,
+			effects: Vec::new(),
+		}
+	}
 }
 
 /// One montage clip on the wire (rationals flattened to num/den pairs).
@@ -685,6 +722,7 @@ pub fn wire_audio_track_bus_from(bus: &crate::ticket::AudioTrackBus) -> WireAudi
 		clip_start: bus.clip_start,
 		clip_end: bus.clip_end,
 		effects: bus.effects.iter().map(wire_audio_effect_from).collect(),
+		submix_bus: bus.submix_bus,
 	}
 }
 
@@ -693,6 +731,25 @@ pub fn audio_track_bus_from(wire: &WireAudioTrackBus) -> crate::ticket::AudioTra
 	crate::ticket::AudioTrackBus {
 		clip_start: wire.clip_start,
 		clip_end: wire.clip_end,
+		effects: wire.effects.iter().map(montage_audio_effect_from).collect(),
+		submix_bus: wire.submix_bus,
+	}
+}
+
+/// Map a ticket-side audio submix bus to its wire form.
+pub fn wire_audio_submix_bus_from(bus: &crate::ticket::AudioSubmixBus) -> WireAudioSubmixBus {
+	WireAudioSubmixBus {
+		gain: bus.gain,
+		pan: bus.pan,
+		effects: bus.effects.iter().map(wire_audio_effect_from).collect(),
+	}
+}
+
+/// Map a wire audio submix bus back to the ticket-side form (worker).
+pub fn audio_submix_bus_from(wire: &WireAudioSubmixBus) -> crate::ticket::AudioSubmixBus {
+	crate::ticket::AudioSubmixBus {
+		gain: wire.gain,
+		pan: wire.pan,
 		effects: wire.effects.iter().map(montage_audio_effect_from).collect(),
 	}
 }
@@ -962,6 +1019,10 @@ pub struct AudioTicketSpec {
 	/// the field and it defaults to no per-track processing).
 	#[serde(default)]
 	pub track_buses: Vec<WireAudioTrackBus>,
+	/// Single-layer audio submix / group buses (protocol v2 additive: older
+	/// peers omit the field and it defaults to no submix processing).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub submix_buses: Vec<WireAudioSubmixBus>,
 	/// Sequence master-bus chain (protocol v2 additive: older peers omit
 	/// the field and it defaults to no bus processing).
 	pub bus_effects: Vec<WireMontageAudioEffect>,
