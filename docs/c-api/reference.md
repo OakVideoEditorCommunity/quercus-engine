@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6d99707426a33bea6298a5a4471069fb222a25e0848717c6da6cce59022fc5b8` |
-| Header lines | 1663 |
-| Functions | 787 |
+| Header SHA-256 | `d5ec1dc6acc7eca6f60a5826270c7fb914485db165994177283d5aa76501ded7` |
+| Header lines | 1665 |
+| Functions | 789 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -43,7 +43,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`editor`](#module-editor) | 118 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
-| [`sequence`](#module-sequence) | 11 |
+| [`sequence`](#module-sequence) | 13 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
 | [`block`](#module-block) | 21 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **787** |
+| **Total** | **789** |
 
 ## Enums (16)
 
@@ -2675,8 +2675,12 @@ bool quercus_footage_video_params(const void* project, uint64_t id, int32_t ordi
 int32_t quercus_footage_video_stream_count(const void* project, uint64_t id);
 ```
 <a id="module-sequence"></a>
-## Module: `sequence` (11 functions)
+## Module: `sequence` (13 functions)
 
+### `quercus_sequence_audio_params` — Returns the sequence's primary audio stream parameters (sample rate, FFmpeg channel-layout mask, and sample format), or `None` when the token is not a sequence or has no audio stream parameters.
+```c
+bool quercus_sequence_audio_params(const void* project, uint64_t id, StreamAudioParams* out);
+```
 ### `quercus_sequence_create` — Creates a sequence with the default 2V+2A track layout, mounted in the bin root. (Creation itself is not undoable, like the app.)
 ```c
 uint64_t quercus_sequence_create(const void* project, const uint8_t* name, size_t name_len);
@@ -2700,6 +2704,10 @@ Rational quercus_sequence_length(const void* project, uint64_t id);
 ### `quercus_sequence_playhead` — Returns the sequence playhead position in rational seconds, relative to the sequence start.
 ```c
 Rational quercus_sequence_playhead(const void* project, uint64_t id);
+```
+### `quercus_sequence_set_audio_params` — Sets the sequence's output audio sample rate (Hz, must be positive) and FFmpeg native channel-layout bitmask (non-zero, bit 63 clear, such as `crate::audio::CHANNEL_LAYOUT_STEREO` or `crate::audio::CHANNEL_LAYOUT_5POINT1`).
+```c
+bool quercus_sequence_set_audio_params(const void* project, uint64_t id, int32_t sample_rate, uint64_t channel_layout);
 ```
 ### `quercus_sequence_set_interlaced` — Sets the sequence's interlaced flag (true when it was a sequence).
 ```c
@@ -4786,6 +4794,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 718 | 787 |
-| Functions (neutral fallback) | 69 | 787 |
+| Functions (Rust SDK summary) | 720 | 789 |
+| Functions (neutral fallback) | 69 | 789 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

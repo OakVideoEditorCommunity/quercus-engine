@@ -206,8 +206,23 @@ impl ExportTask {
 			crate::nodeops::pixel_format_from_code(self.encoding_params.video_pixel_format);
 		params.audio_enabled = self.encoding_params.audio_enabled as i32;
 		params.audio_codec = self.encoding_params.audio_codec;
-		params.audio_sample_rate = self.encoding_params.audio_sample_rate;
-		params.audio_channel_layout = self.encoding_params.audio_channel_layout;
+		if self.encoding_params.audio_enabled {
+			let (seq_rate, seq_layout) =
+				nodeops::sequence_audio_params(&self.viewer_node.0, self.viewer_node.1);
+			params.audio_sample_rate = if self.encoding_params.audio_sample_rate > 0 {
+				self.encoding_params.audio_sample_rate
+			} else {
+				seq_rate
+			};
+			params.audio_channel_layout = if self.encoding_params.audio_channel_layout != 0 {
+				self.encoding_params.audio_channel_layout
+			} else {
+				seq_layout
+			};
+		} else {
+			params.audio_sample_rate = self.encoding_params.audio_sample_rate;
+			params.audio_channel_layout = self.encoding_params.audio_channel_layout;
+		}
 		params.subtitles_enabled = self.encoding_params.subtitles_enabled as i32;
 		params.export_length_num = self.encoding_params.export_length_num;
 		params.export_length_den = self.encoding_params.export_length_den;

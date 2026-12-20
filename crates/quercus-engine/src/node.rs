@@ -2227,6 +2227,110 @@ pub unsafe extern "C" fn quercus_sequence_set_interlaced(
 	.unwrap_or(false)
 }
 
+/// Reads the sequence's primary audio stream parameters into `*out`.
+///
+/// The values come from the sequence's first audio stream (sample rate in Hz,
+/// FFmpeg-style channel-layout bitmask, and sample format discriminant). A
+/// sequence with no audio stream fails without writing `*out`. Pair with
+/// `quercus_sequence_set_audio_params`.
+///
+/// # Returns
+///
+/// `false` — writing nothing — for a null handle, null `out`, malformed or
+/// non-sequence `id`, or a sequence with no audio stream parameters; `true`
+/// otherwise.
+///
+/// # Safety
+///
+/// `project` must be null or a live handle owned by the caller; `out` must be
+/// null or writable for one `QuercusStreamAudioParams`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_sequence_audio_params(
+	project: *const ProjectHandle,
+	id: u64,
+	out: *mut QuercusStreamAudioParams,
+) -> bool {
+	if out.is_null() {
+		return false;
+	}
+	let Some(id) = NodeId::from_identity(id) else {
+		return false;
+	};
+	let params = with_project(project, |g| {
+		g.graph
+			.get(id)
+			.and_then(|e| e.behavior.as_any())
+			.and_then(|a| a.downcast_ref::<SequenceBehavior>())
+			.and_then(|s| s.audio_params.first())
+			.map(QuercusStreamAudioParams::from_native)
+	})
+	.flatten();
+	match params {
+		Some(v) => {
+			unsafe { out.write(v) };
+			true
+		}
+		None => false,
+	}
+}
+
+/// Sets the sequence's output audio sample rate and channel layout mask.
+///
+/// `sample_rate` is in Hz (must be positive) and `channel_layout` is a
+/// non-zero FFmpeg native channel-layout bitmask with bit 63 clear (for
+/// example `0x4` mono, `0x3` stereo, `0x60F` 5.1, `0x3F` 5.1 back, `0x63F`
+/// 7.1). When the sequence has no audio stream yet, one is created with
+/// `F32Planar` sample format; otherwise the first stream's sample rate and
+/// channel layout are overwritten while preserving its format. This is a
+/// direct graph write: not undoable, and it does not set the project's
+/// modified flag.
+///
+/// # Returns
+///
+/// `false` for a null handle, a malformed/non-sequence `id`, a non-positive
+/// `sample_rate`, or an invalid/zero `channel_layout`; `true` otherwise.
+///
+/// # Safety
+///
+/// `project` must be null or a live handle owned by the caller for the duration
+/// of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_sequence_set_audio_params(
+	project: *const ProjectHandle,
+	id: u64,
+	sample_rate: i32,
+	channel_layout: u64,
+) -> bool {
+	if sample_rate <= 0 || channel_layout == 0 || (channel_layout & (1u64 << 63)) != 0 {
+		return false;
+	}
+	let Some(id) = NodeId::from_identity(id) else {
+		return false;
+	};
+	with_project_mut(project, |g| {
+		let Some(s) = g
+			.graph
+			.get_mut(id)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<SequenceBehavior>())
+		else {
+			return false;
+		};
+		if let Some(a) = s.audio_params.first_mut() {
+			a.sample_rate = sample_rate;
+			a.channel_layout = channel_layout;
+		} else {
+			s.audio_params.push(quercus_node::value::AudioParams {
+				sample_rate,
+				channel_layout,
+				format: quercus_core::SampleFormat::F32Planar as i32,
+			});
+		}
+		true
+	})
+	.unwrap_or(false)
+}
+
 /// Whether the process-wide undo stack can undo right now.
 ///
 /// The stack is global — shared by all projects and by this crate's editing entry

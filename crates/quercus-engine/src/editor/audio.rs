@@ -262,6 +262,27 @@ pub struct QuercusLoudnessNormalization {
 	pub applied: bool,
 }
 
+/// Measure an owned rendered audio buffer using BS.1770-4 layout weights when
+/// a channel layout mask is available, falling back to uniform weights otherwise.
+fn measure_buffer_loudness(
+	audio: &crate::preview_audio::AudioBufferData,
+) -> quercus_render::audio::LoudnessMeasurement {
+	let rate = audio.sample_rate.max(1) as u32;
+	if audio.channel_layout != 0 {
+		quercus_render::audio::measure_loudness_with_layout(
+			&audio.samples,
+			rate,
+			audio.channel_layout,
+		)
+	} else {
+		quercus_render::audio::measure_loudness(
+			&audio.samples,
+			rate,
+			audio.channel_count.max(1) as u16,
+		)
+	}
+}
+
 /// The session's current sequence, or `None` when none is selected.
 fn current_sequence(session: &EditorSessionHandle) -> Option<NodeId> {
 	let state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,11 +331,7 @@ pub unsafe extern "C" fn quercus_editor_measure_loudness(
 	let Ok(audio) = crate::preview_audio::render_sequence_audio(project, sequence, range) else {
 		return false;
 	};
-	let measured = quercus_render::audio::measure_loudness(
-		&audio.samples,
-		audio.sample_rate.max(1) as u32,
-		audio.channel_count.max(1) as u16,
-	);
+	let measured = measure_buffer_loudness(&audio);
 	*out = QuercusLoudness {
 		integrated_lufs: measured.integrated_lufs,
 		peak_dbfs: measured.peak_dbfs,
@@ -391,11 +408,7 @@ pub unsafe extern "C" fn quercus_editor_normalize_loudness(
 		else {
 			return false;
 		};
-		let measured = quercus_render::audio::measure_loudness(
-			&audio.samples,
-			audio.sample_rate.max(1) as u32,
-			audio.channel_count.max(1) as u16,
-		);
+		let measured = measure_buffer_loudness(&audio);
 		let Some(norm) = quercus_render::audio::normalization_gain(measured, target_lufs, ceiling)
 		else {
 			return false;
@@ -502,11 +515,7 @@ pub unsafe extern "C" fn quercus_editor_normalize_clip_loudness(
 		if !old_gain.is_finite() || old_gain <= 0.0 {
 			return false;
 		}
-		let measured = quercus_render::audio::measure_loudness(
-			&audio.samples,
-			audio.sample_rate.max(1) as u32,
-			audio.channel_count.max(1) as u16,
-		);
+		let measured = measure_buffer_loudness(&audio);
 		let Some(norm) = quercus_render::audio::normalization_gain(measured, target_lufs, ceiling)
 		else {
 			return false;

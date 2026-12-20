@@ -361,6 +361,9 @@ fn apply_animated_pan(
 	first_sample: i64,
 	rate: u32,
 ) {
+	if channels < 2 {
+		return;
+	}
 	let fallback = effect_param(effect, quercus_node::block::AUDIO_PAN_INPUT, 0.0);
 	let rate_i64 = i64::from(rate);
 	for frame in 0..frames {
@@ -370,7 +373,7 @@ fn apply_animated_pan(
 		let base = frame * channels;
 		if pan > 0.0 {
 			buf[base] = finite_f32_sample(f64::from(sanitize_f32(buf[base])) * (1.0 - pan));
-		} else if pan < 0.0 && channels >= 2 {
+		} else if pan < 0.0 {
 			buf[base + 1] =
 				finite_f32_sample(f64::from(sanitize_f32(buf[base + 1])) * (1.0 - pan.abs()));
 		}
