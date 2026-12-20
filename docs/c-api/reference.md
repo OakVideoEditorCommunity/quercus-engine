@@ -5,11 +5,11 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6d99707426a33bea6298a5a4471069fb222a25e0848717c6da6cce59022fc5b8` |
-| Header lines | 1663 |
-| Functions | 787 |
+| Header SHA-256 | `0ba5c4f76e7783ce54e0ef27e7bba0cc0117752c61d71ab392378b8fd1587f5a` |
+| Header lines | 1689 |
+| Functions | 803 |
 | Modules | 26 |
-| Named POD structs | 63 |
+| Named POD structs | 64 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
 | Callback typedefs | 13 |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 118 |
+| [`editor`](#module-editor) | 134 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **787** |
+| **Total** | **803** |
 
 ## Enums (16)
 
@@ -431,7 +431,7 @@ typedef enum VideoRateControl {
 } VideoRateControl;
 ```
 
-## Structs (63 named POD structs)
+## Structs (64 named POD structs)
 
 All structs are plain data (`#[repr(C)]` in Rust). Field declarations are reproduced verbatim from the header. The header also type-checks the layout of `Rational` (16 bytes), `TimeRange` (32 bytes), `NodeValue` (56 bytes), and `StorageProjectHandle` (32 bytes) with static assertions.
 
@@ -733,6 +733,22 @@ struct ProxyParams {
     int32_t include_audio;
     uint8_t extension[32];
     uint8_t preset[32];
+};
+```
+
+### `QuercusAudioSubmixInfo`
+
+No Rust SDK doc comment is available for this pod struct.
+
+```c
+struct QuercusAudioSubmixInfo {
+    uint32_t id;
+    uint8_t name[128];
+    double gain;
+    double pan;
+    bool muted;
+    bool solo;
+    int32_t effect_count;
 };
 ```
 
@@ -2030,11 +2046,15 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (118 functions)
+## Module: `editor` (134 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
 bool quercus_editor_add_audio_bus_effect(const void* session, const uint8_t* type_id, size_t type_id_len, int32_t index);
+```
+### `quercus_editor_add_audio_submix_effect` — Appends an audio effect to a submix bus at `index` (clamped to the chain length) as one undo entry.
+```c
+bool quercus_editor_add_audio_submix_effect(const void* session, uint32_t submix_id, const uint8_t* type_id, size_t type_id_len, int32_t index);
 ```
 ### `quercus_editor_add_clip_audio_effect` — Attaches an audio effect to a clip's chain at `index` (clamped to the chain length) as one undo entry. Returns false for an empty type id.
 ```c
@@ -2063,6 +2083,26 @@ bool quercus_editor_audio_bus_effect_info(const void* session, int32_t index, Qu
 ### `quercus_editor_audio_bus_effect_param` — Read the current sequence's master-bus effect chain.
 ```c
 bool quercus_editor_audio_bus_effect_param(const void* session, int32_t index, const uint8_t* input, size_t input_len, double* out);
+```
+### `quercus_editor_audio_submix_count` — Read all single-layer audio submix / group buses on the current sequence.
+```c
+int32_t quercus_editor_audio_submix_count(const void* session);
+```
+### `quercus_editor_audio_submix_effect_info` — Read all single-layer audio submix / group buses on the current sequence.
+```c
+bool quercus_editor_audio_submix_effect_info(const void* session, uint32_t submix_id, int32_t index, QuercusClipAudioEffectInfo* out);
+```
+### `quercus_editor_audio_submix_effect_param` — Read all single-layer audio submix / group buses on the current sequence.
+```c
+bool quercus_editor_audio_submix_effect_param(const void* session, uint32_t submix_id, int32_t index, const uint8_t* input_id, size_t input_id_len, double* out_value);
+```
+### `quercus_editor_audio_submix_effect_sidechain_track` — Reads the explicit sidechain source track id of one audio submix effect entry, or `None` when none is configured.
+```c
+bool quercus_editor_audio_submix_effect_sidechain_track(const void* session, uint32_t submix_id, int32_t index, uint64_t* out_track);
+```
+### `quercus_editor_audio_submix_info` — Read all single-layer audio submix / group buses on the current sequence.
+```c
+bool quercus_editor_audio_submix_info(const void* session, int32_t index, QuercusAudioSubmixInfo* out);
 ```
 ### `quercus_editor_bind_project_to_library` — Registers this exact project for write-through persistence in the default library. Later successful undo-path edits can be written back automatically.
 ```c
@@ -2107,6 +2147,10 @@ bool quercus_editor_clip_sync_info(const void* session, uint64_t clip, ClipSyncI
 ### `quercus_editor_convert_text_v1` — Commit the preview and disable originals in a single undo row.
 ```c
 bool quercus_editor_convert_text_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len, const uint8_t* selection, size_t selection_len);
+```
+### `quercus_editor_create_audio_submix` — Creates a new named single-layer audio submix bus on the current sequence as one undo entry, returning its stable non-zero id.
+```c
+bool quercus_editor_create_audio_submix(const void* session, const uint8_t* name, size_t name_len, uint32_t* out_id);
 ```
 ### `quercus_editor_create_library` — Creates a blank row in the default library without reloading it.
 ```c
@@ -2388,6 +2432,14 @@ void quercus_editor_release(const void* session);
 ```c
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
 ```
+### `quercus_editor_remove_audio_submix` — Removes an audio submix bus and unassigns all audio tracks routed to it as one atomic undo entry.
+```c
+bool quercus_editor_remove_audio_submix(const void* session, uint32_t submix_id);
+```
+### `quercus_editor_remove_audio_submix_effect` — Removes one entry of an audio submix bus's effect chain as one undo entry.
+```c
+bool quercus_editor_remove_audio_submix_effect(const void* session, uint32_t submix_id, int32_t index);
+```
 ### `quercus_editor_remove_clip_audio_effect` — Removes one entry of a clip's audio effect chain.
 ```c
 bool quercus_editor_remove_clip_audio_effect(const void* session, uint64_t clip, int32_t index);
@@ -2399,6 +2451,10 @@ bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t cli
 ### `quercus_editor_remove_track_audio_effect` — Removes one entry of an audio track's effect chain as one undo entry.
 ```c
 bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t track, int32_t index);
+```
+### `quercus_editor_rename_audio_submix` — Renames an audio submix bus on the current sequence as one undo entry.
+```c
+bool quercus_editor_rename_audio_submix(const void* session, uint32_t submix_id, const uint8_t* name, size_t name_len);
 ```
 ### `quercus_editor_replace_captions_v1` — Commit a complete, validated transaction. A stale snapshot fails instead of overwriting another edit.
 ```c
@@ -2415,6 +2471,22 @@ bool quercus_editor_set_audio_bus_effect_enabled(const void* session, int32_t in
 ### `quercus_editor_set_audio_bus_effect_param` — Set one static (non-keyframed) scalar parameter of a master-bus effect entry.
 ```c
 bool quercus_editor_set_audio_bus_effect_param(const void* session, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
+```
+### `quercus_editor_set_audio_submix_effect_enabled` — Enables or disables one entry of an audio submix bus's effect chain as one undo entry.
+```c
+bool quercus_editor_set_audio_submix_effect_enabled(const void* session, uint32_t submix_id, int32_t index, bool enabled);
+```
+### `quercus_editor_set_audio_submix_effect_param` — Sets one static scalar parameter of an audio submix bus effect entry as one undo entry.
+```c
+bool quercus_editor_set_audio_submix_effect_param(const void* session, uint32_t submix_id, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
+```
+### `quercus_editor_set_audio_submix_effect_sidechain_track` — Sets or clears the explicit sidechain source track of one audio submix effect entry as one undo entry.
+```c
+bool quercus_editor_set_audio_submix_effect_sidechain_track(const void* session, uint32_t submix_id, int32_t index, uint64_t sidechain_track);
+```
+### `quercus_editor_set_audio_submix_state` — Sets an audio submix bus's gain (`0.0..=4.0`), pan (`-1.0..=1.0`), muted, and solo flags as one undo entry.
+```c
+bool quercus_editor_set_audio_submix_state(const void* session, uint32_t submix_id, double gain, double pan, bool muted, bool solo);
 ```
 ### `quercus_editor_set_clip_audio_effect_enabled` — Enables or disables one entry of a clip's audio effect chain.
 ```c
@@ -2460,6 +2532,10 @@ bool quercus_editor_set_track_audio_effect_param(const void* session, uint64_t t
 ```c
 bool quercus_editor_set_track_audio_effect_sidechain_track(const void* session, uint64_t track, int32_t index, uint64_t sidechain_track);
 ```
+### `quercus_editor_set_track_audio_submix` — Assigns or clears an audio track's single-layer submix bus routing as one undo entry. Passing `None` routes directly to the master bus.
+```c
+bool quercus_editor_set_track_audio_submix(const void* session, uint64_t track, uint32_t submix_id);
+```
 ### `quercus_editor_storage_bound` — Queries whether the project currently has an active write-through binding.
 ```c
 bool quercus_editor_storage_bound(const void* session);
@@ -2491,6 +2567,10 @@ bool quercus_editor_track_audio_effect_param(const void* session, uint64_t track
 ### `quercus_editor_track_audio_effect_sidechain_track` — Reads the explicit sidechain source track id of one audio-track effect entry.
 ```c
 bool quercus_editor_track_audio_effect_sidechain_track(const void* session, uint64_t track, int32_t index, uint64_t* out_track);
+```
+### `quercus_editor_track_audio_submix` — Reads an audio track's assigned submix bus id (`None` = direct to master).
+```c
+bool quercus_editor_track_audio_submix(const void* session, uint64_t track, uint32_t* out_submix_id);
 ```
 ### `quercus_editor_unbind` — Explicitly flushes pending writes and removes the library binding.
 ```c
@@ -4786,6 +4866,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 718 | 787 |
-| Functions (neutral fallback) | 69 | 787 |
-| Types and callbacks (Rust SDK summary) | 70 | 93 |
+| Functions (Rust SDK summary) | 734 | 803 |
+| Functions (neutral fallback) | 69 | 803 |
+| Types and callbacks (Rust SDK summary) | 70 | 94 |

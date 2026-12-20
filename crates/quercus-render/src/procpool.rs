@@ -2071,6 +2071,10 @@ impl ProcessDispatcher {
 						&& !caps.is_some_and(|c| c.sidechain_ducking)
 					{
 						Some("worker does not support explicit sidechain ducking")
+					} else if audio.has_submix_buses()
+						&& !caps.is_some_and(|c| c.audio_submix_buses)
+					{
+						Some("worker does not support audio submix buses")
 					} else {
 						None
 					}
@@ -2510,6 +2514,11 @@ impl JobDispatch for ProcessDispatcher {
 				{
 					return false;
 				}
+				if audio.has_submix_buses()
+					&& !workers_support_cap(&inner.workers, |c| c.audio_submix_buses)
+				{
+					return false;
+				}
 			}
 			let id = inner.next_ticket;
 			inner.next_ticket += 1;
@@ -2864,6 +2873,11 @@ fn build_audio_ticket_spec(ticket: i64, slot: u32, params: &AudioTicketParams) -
 		.iter()
 		.map(crate::ipc::wire_audio_track_bus_from)
 		.collect();
+	let submix_buses = params
+		.submix_buses
+		.iter()
+		.map(crate::ipc::wire_audio_submix_bus_from)
+		.collect();
 	let bus_effects = params
 		.bus_effects
 		.iter()
@@ -2881,6 +2895,7 @@ fn build_audio_ticket_spec(ticket: i64, slot: u32, params: &AudioTicketParams) -
 		channels: params.channel_layout.count_ones().max(1) as i32,
 		montage,
 		track_buses,
+		submix_buses,
 		bus_effects,
 		unclipped: params.unclipped,
 	}

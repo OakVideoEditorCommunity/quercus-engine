@@ -73,7 +73,7 @@ pub struct AudioBusEffect {
 	pub params: Vec<(String, f64)>,
 }
 
-/// One entry of an audio track's effect chain.
+/// One entry of an audio track's or submix bus's effect chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackAudioEffect {
 	/// Built-in effect type id.
@@ -83,8 +83,28 @@ pub struct TrackAudioEffect {
 	/// All static scalar parameters the entry carries, keyed by input id.
 	pub params: Vec<(String, f64)>,
 	/// Optional explicit sidechain source audio track id (used by `Ducking`).
-	/// `None` uses the legacy sequence-accumulator fallback.
+	/// `None` uses the legacy sequence-accumulator fallback on tracks, or
+	/// bypasses on submix buses.
 	pub sidechain_track: Option<NodeId>,
+}
+
+/// One named single-layer audio submix / group bus on the current sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSubmixBus {
+	/// Stable non-zero identifier unique within the owning sequence.
+	pub id: u32,
+	/// Human-readable submix bus name.
+	pub name: String,
+	/// Linear bus gain (`0.0..=4.0`, `1.0` = unity).
+	pub gain: f64,
+	/// Stereo balance pan (`-1.0..=1.0`, `0.0` = centre).
+	pub pan: f64,
+	/// Whether the submix bus is muted (`muted` overrides `solo`).
+	pub muted: bool,
+	/// Whether the submix bus is soloed.
+	pub solo: bool,
+	/// Ordered submix-level audio effect chain.
+	pub effects: Vec<TrackAudioEffect>,
 }
 
 /// Per-clip audio mix state.
@@ -126,6 +146,32 @@ impl Default for QuercusClipAudioEffectInfo {
 		Self {
 			type_id: [0u8; 128],
 			enabled: true,
+		}
+	}
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct QuercusAudioSubmixInfo {
+	id: u32,
+	name: [u8; 128],
+	gain: f64,
+	pan: f64,
+	muted: bool,
+	solo: bool,
+	effect_count: i32,
+}
+
+impl Default for QuercusAudioSubmixInfo {
+	fn default() -> Self {
+		Self {
+			id: 0,
+			name: [0u8; 128],
+			gain: 1.0,
+			pan: 0.0,
+			muted: false,
+			solo: false,
+			effect_count: 0,
 		}
 	}
 }
@@ -302,6 +348,95 @@ unsafe extern "C" {
 	fn quercus_editor_set_track_audio_effect_sidechain_track(
 		session: *const c_void,
 		track: u64,
+		index: i32,
+		sidechain_track: u64,
+	) -> bool;
+	fn quercus_editor_audio_submix_count(session: *const c_void) -> i32;
+	fn quercus_editor_audio_submix_info(
+		session: *const c_void,
+		index: i32,
+		out: *mut QuercusAudioSubmixInfo,
+	) -> bool;
+	fn quercus_editor_create_audio_submix(
+		session: *const c_void,
+		name: *const u8,
+		name_len: usize,
+		out_id: *mut u32,
+	) -> bool;
+	fn quercus_editor_remove_audio_submix(session: *const c_void, submix_id: u32) -> bool;
+	fn quercus_editor_rename_audio_submix(
+		session: *const c_void,
+		submix_id: u32,
+		name: *const u8,
+		name_len: usize,
+	) -> bool;
+	fn quercus_editor_set_audio_submix_state(
+		session: *const c_void,
+		submix_id: u32,
+		gain: f64,
+		pan: f64,
+		muted: bool,
+		solo: bool,
+	) -> bool;
+	fn quercus_editor_track_audio_submix(
+		session: *const c_void,
+		track: u64,
+		out_submix_id: *mut u32,
+	) -> bool;
+	fn quercus_editor_set_track_audio_submix(
+		session: *const c_void,
+		track: u64,
+		submix_id: u32,
+	) -> bool;
+	fn quercus_editor_audio_submix_effect_info(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+		out: *mut QuercusClipAudioEffectInfo,
+	) -> bool;
+	fn quercus_editor_audio_submix_effect_param(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+		out_value: *mut f64,
+	) -> bool;
+	fn quercus_editor_add_audio_submix_effect(
+		session: *const c_void,
+		submix_id: u32,
+		type_id: *const u8,
+		type_id_len: usize,
+		index: i32,
+	) -> bool;
+	fn quercus_editor_remove_audio_submix_effect(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+	) -> bool;
+	fn quercus_editor_set_audio_submix_effect_enabled(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+		enabled: bool,
+	) -> bool;
+	fn quercus_editor_set_audio_submix_effect_param(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+		value: f64,
+	) -> bool;
+	fn quercus_editor_audio_submix_effect_sidechain_track(
+		session: *const c_void,
+		submix_id: u32,
+		index: i32,
+		out_track: *mut u64,
+	) -> bool;
+	fn quercus_editor_set_audio_submix_effect_sidechain_track(
+		session: *const c_void,
+		submix_id: u32,
 		index: i32,
 		sidechain_track: u64,
 	) -> bool;
@@ -963,6 +1098,286 @@ impl EditorSession {
 				track.raw(),
 				index,
 				raw_target,
+			)
+		}
+	}
+
+	/// Read all single-layer audio submix / group buses on the current
+	/// sequence.
+	pub fn audio_submixes(&self) -> Vec<AudioSubmixBus> {
+		let count = unsafe { quercus_editor_audio_submix_count(self.ptr) }.max(0);
+		let mut submixes = Vec::with_capacity(count as usize);
+		for index in 0..count {
+			let mut info = QuercusAudioSubmixInfo::default();
+			if !unsafe { quercus_editor_audio_submix_info(self.ptr, index, &mut info) } {
+				continue;
+			}
+			let end = info
+				.name
+				.iter()
+				.position(|&byte| byte == 0)
+				.unwrap_or(info.name.len());
+			let name = String::from_utf8_lossy(&info.name[..end]).into_owned();
+			let effect_count = info.effect_count.max(0);
+			let mut effects = Vec::with_capacity(effect_count as usize);
+			for fx_idx in 0..effect_count {
+				let mut fx_info = QuercusClipAudioEffectInfo::default();
+				if !unsafe {
+					quercus_editor_audio_submix_effect_info(self.ptr, info.id, fx_idx, &mut fx_info)
+				} {
+					continue;
+				}
+				let type_id = decode_effect_type_id(&fx_info);
+				let params = read_audio_effect_params(&type_id, |input| {
+					let mut value = 0.0f64;
+					unsafe {
+						quercus_editor_audio_submix_effect_param(
+							self.ptr,
+							info.id,
+							fx_idx,
+							input.as_ptr(),
+							input.len(),
+							&mut value,
+						)
+					}
+					.then_some(value)
+				});
+				let sidechain_track =
+					self.audio_submix_effect_sidechain_track(info.id, fx_idx as usize);
+				effects.push(TrackAudioEffect {
+					type_id,
+					enabled: fx_info.enabled,
+					params,
+					sidechain_track,
+				});
+			}
+			submixes.push(AudioSubmixBus {
+				id: info.id,
+				name,
+				gain: info.gain,
+				pan: info.pan,
+				muted: info.muted,
+				solo: info.solo,
+				effects,
+			});
+		}
+		submixes
+	}
+
+	/// Look up one audio submix bus on the current sequence by id.
+	pub fn audio_submix(&self, submix_id: u32) -> Option<AudioSubmixBus> {
+		if submix_id == 0 {
+			return None;
+		}
+		self.audio_submixes()
+			.into_iter()
+			.find(|bus| bus.id == submix_id)
+	}
+
+	/// Creates a new named single-layer audio submix bus on the current
+	/// sequence as one undo entry, returning its stable non-zero id.
+	pub fn create_audio_submix(&self, name: &str) -> Option<u32> {
+		let mut id = 0u32;
+		let ok = unsafe {
+			quercus_editor_create_audio_submix(self.ptr, name.as_ptr(), name.len(), &mut id)
+		};
+		(ok && id != 0).then_some(id)
+	}
+
+	/// Removes an audio submix bus and unassigns all audio tracks routed to it
+	/// as one atomic undo entry.
+	pub fn remove_audio_submix(&self, submix_id: u32) -> bool {
+		unsafe { quercus_editor_remove_audio_submix(self.ptr, submix_id) }
+	}
+
+	/// Renames an audio submix bus on the current sequence as one undo entry.
+	pub fn rename_audio_submix(&self, submix_id: u32, name: &str) -> bool {
+		unsafe {
+			quercus_editor_rename_audio_submix(self.ptr, submix_id, name.as_ptr(), name.len())
+		}
+	}
+
+	/// Sets an audio submix bus's gain (`0.0..=4.0`), pan (`-1.0..=1.0`),
+	/// muted, and solo flags as one undo entry.
+	pub fn set_audio_submix_state(
+		&self,
+		submix_id: u32,
+		gain: f64,
+		pan: f64,
+		muted: bool,
+		solo: bool,
+	) -> bool {
+		unsafe {
+			quercus_editor_set_audio_submix_state(self.ptr, submix_id, gain, pan, muted, solo)
+		}
+	}
+
+	/// Sets only an audio submix bus's linear gain (`0.0..=4.0`) as one undo
+	/// entry.
+	pub fn set_audio_submix_gain(&self, submix_id: u32, gain: f64) -> bool {
+		let Some(bus) = self.audio_submix(submix_id) else {
+			return false;
+		};
+		self.set_audio_submix_state(submix_id, gain, bus.pan, bus.muted, bus.solo)
+	}
+
+	/// Sets only an audio submix bus's stereo balance pan (`-1.0..=1.0`) as
+	/// one undo entry.
+	pub fn set_audio_submix_pan(&self, submix_id: u32, pan: f64) -> bool {
+		let Some(bus) = self.audio_submix(submix_id) else {
+			return false;
+		};
+		self.set_audio_submix_state(submix_id, bus.gain, pan, bus.muted, bus.solo)
+	}
+
+	/// Sets only an audio submix bus's muted flag as one undo entry.
+	pub fn set_audio_submix_muted(&self, submix_id: u32, muted: bool) -> bool {
+		let Some(bus) = self.audio_submix(submix_id) else {
+			return false;
+		};
+		self.set_audio_submix_state(submix_id, bus.gain, bus.pan, muted, bus.solo)
+	}
+
+	/// Sets only an audio submix bus's solo flag as one undo entry.
+	pub fn set_audio_submix_solo(&self, submix_id: u32, solo: bool) -> bool {
+		let Some(bus) = self.audio_submix(submix_id) else {
+			return false;
+		};
+		self.set_audio_submix_state(submix_id, bus.gain, bus.pan, bus.muted, solo)
+	}
+
+	/// Reads an audio track's assigned submix bus id (`None` = direct to
+	/// master).
+	pub fn track_audio_submix(&self, track: NodeId) -> Option<u32> {
+		let mut submix_id = 0u32;
+		if !unsafe { quercus_editor_track_audio_submix(self.ptr, track.raw(), &mut submix_id) }
+			|| submix_id == 0
+		{
+			return None;
+		}
+		Some(submix_id)
+	}
+
+	/// Assigns or clears an audio track's single-layer submix bus routing as
+	/// one undo entry. Passing `None` routes directly to the master bus.
+	pub fn set_track_audio_submix(&self, track: NodeId, submix_id: Option<u32>) -> bool {
+		let raw = match submix_id {
+			None => 0,
+			Some(0) => return false,
+			Some(id) => id,
+		};
+		unsafe { quercus_editor_set_track_audio_submix(self.ptr, track.raw(), raw) }
+	}
+
+	/// Appends an audio effect to a submix bus at `index` (clamped to the
+	/// chain length) as one undo entry.
+	pub fn add_audio_submix_effect(&self, submix_id: u32, type_id: &str, index: usize) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_add_audio_submix_effect(
+				self.ptr,
+				submix_id,
+				type_id.as_ptr(),
+				type_id.len(),
+				index,
+			)
+		}
+	}
+
+	/// Removes one entry of an audio submix bus's effect chain as one undo
+	/// entry.
+	pub fn remove_audio_submix_effect(&self, submix_id: u32, index: usize) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe { quercus_editor_remove_audio_submix_effect(self.ptr, submix_id, index) }
+	}
+
+	/// Enables or disables one entry of an audio submix bus's effect chain as
+	/// one undo entry.
+	pub fn set_audio_submix_effect_enabled(
+		&self,
+		submix_id: u32,
+		index: usize,
+		enabled: bool,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_set_audio_submix_effect_enabled(self.ptr, submix_id, index, enabled)
+		}
+	}
+
+	/// Sets one static scalar parameter of an audio submix bus effect entry as
+	/// one undo entry.
+	pub fn set_audio_submix_effect_param(
+		&self,
+		submix_id: u32,
+		index: usize,
+		input_id: &str,
+		value: f64,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		unsafe {
+			quercus_editor_set_audio_submix_effect_param(
+				self.ptr,
+				submix_id,
+				index,
+				input_id.as_ptr(),
+				input_id.len(),
+				value,
+			)
+		}
+	}
+
+	/// Reads the explicit sidechain source track id of one audio submix effect
+	/// entry, or `None` when none is configured.
+	pub fn audio_submix_effect_sidechain_track(
+		&self,
+		submix_id: u32,
+		index: usize,
+	) -> Option<NodeId> {
+		let Ok(index) = i32::try_from(index) else {
+			return None;
+		};
+		let mut raw = 0u64;
+		if !unsafe {
+			quercus_editor_audio_submix_effect_sidechain_track(self.ptr, submix_id, index, &mut raw)
+		} || raw == 0
+		{
+			return None;
+		}
+		Some(NodeId::from_raw(raw))
+	}
+
+	/// Sets or clears the explicit sidechain source track of one audio submix
+	/// effect entry as one undo entry.
+	pub fn set_audio_submix_effect_sidechain_track(
+		&self,
+		submix_id: u32,
+		index: usize,
+		sidechain_track: Option<NodeId>,
+	) -> bool {
+		let Ok(index) = i32::try_from(index) else {
+			return false;
+		};
+		let raw_target = match sidechain_track {
+			None => 0,
+			Some(id) => {
+				if !id.is_valid() || id.raw() == 0 {
+					return false;
+				}
+				id.raw()
+			}
+		};
+		unsafe {
+			quercus_editor_set_audio_submix_effect_sidechain_track(
+				self.ptr, submix_id, index, raw_target,
 			)
 		}
 	}

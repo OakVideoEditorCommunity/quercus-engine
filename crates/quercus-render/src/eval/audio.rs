@@ -924,6 +924,28 @@ fn mix_audio_montage_explicit(
 	let mut explicit_sources_per_bus: Vec<Vec<usize>> = vec![Vec::new(); bus_count];
 	let mut remaining_consumers: Vec<usize> = vec![0; bus_count];
 
+	let submix_count = params.submix_buses.len();
+	let mut explicit_sources_per_submix: Vec<Vec<usize>> = vec![Vec::new(); submix_count];
+	for (si, submix) in params.submix_buses.iter().enumerate() {
+		let mut submix_srcs: BTreeSet<usize> = BTreeSet::new();
+		for effect in &submix.effects {
+			if !effect.enabled
+				|| effect.type_id != quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID
+			{
+				continue;
+			}
+			if let Some(crate::ticket::AudioSidechainSource::Track(src)) = effect.sidechain {
+				if src < bus_count {
+					submix_srcs.insert(src);
+				}
+			}
+		}
+		for &src in &submix_srcs {
+			remaining_consumers[src] += 1;
+		}
+		explicit_sources_per_submix[si] = submix_srcs.into_iter().collect();
+	}
+
 	for dst in 0..bus_count {
 		if bus_clips[dst].is_empty() {
 			continue;
@@ -976,6 +998,7 @@ fn mix_audio_montage_explicit(
 	let order = detector_order(&adj);
 	let mut prefix = 0;
 	let mut detector_bufs: Vec<Option<Vec<f32>>> = vec![None; bus_count];
+	let mut submix_bufs: Vec<Option<Vec<f32>>> = vec![None; submix_count];
 	let mut evaluated = vec![false; bus_count];
 	let mut reusable_buf: Vec<f32> = Vec::new();
 
@@ -1051,14 +1074,28 @@ fn mix_audio_montage_explicit(
 			}
 		}
 		evaluated[bus_idx] = true;
-		// Legacy detectors see exactly the preceding tracks in timeline order.
-		// Hold any later source until every intervening track has been mixed.
+		// Legacy detectors see exactly the preceding ungrouped tracks in
+		// timeline order; grouped tracks accumulate strictly into their single
+		// submix buffer (never into `acc` here) to guarantee zero double-mix.
 		while prefix < bus_count && evaluated[prefix] {
 			if let Some(buf) = &detector_bufs[prefix] {
-				for (dst, src) in acc.iter_mut().zip(buf) {
-					*dst = finite_f32_sample(
-						f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
-					);
+				if let Some(submix_idx) = params.track_buses[prefix]
+					.submix_bus
+					.filter(|&s| s < submix_count)
+				{
+					let dest =
+						submix_bufs[submix_idx].get_or_insert_with(|| vec![0.0f32; acc.len()]);
+					for (dst, src) in dest.iter_mut().zip(buf) {
+						*dst = finite_f32_sample(
+							f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+						);
+					}
+				} else {
+					for (dst, src) in acc.iter_mut().zip(buf) {
+						*dst = finite_f32_sample(
+							f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+						);
+					}
 				}
 			}
 			if remaining_consumers[prefix] == 0 {
@@ -1110,6 +1147,104 @@ fn mix_audio_montage_explicit(
 		}
 	}
 
+	// Single-layer submix pass: each active submix applies gain/pan (matching
+	// clip stereo balance pan, preserving mono & ch 2.. for surround), runs its
+	// ordered effect chain (with optional explicit track sidechain), and mixes
+	// into the master accumulator once.
+	for (submix_idx, submix) in params.submix_buses.iter().enumerate() {
+		if let Some(mut submix_buf) = submix_bufs[submix_idx].take() {
+			let gain = if submix.gain.is_finite() {
+				f64::from(submix.gain).clamp(0.0, 4.0)
+			} else {
+				1.0
+			};
+			let pan = if submix.pan.is_finite() {
+				f64::from(submix.pan).clamp(-1.0, 1.0)
+			} else {
+				0.0
+			};
+			if gain != 1.0 || pan != 0.0 {
+				let (left_pan, right_pan) = if pan > 0.0 {
+					((pan * std::f64::consts::FRAC_PI_2).cos(), 1.0)
+				} else if pan < 0.0 {
+					(1.0, (-pan * std::f64::consts::FRAC_PI_2).cos())
+				} else {
+					(1.0, 1.0)
+				};
+				for frame in 0..total_frames {
+					let base = frame * ch;
+					if ch >= 2 {
+						submix_buf[base] = finite_f32_sample(
+							f64::from(sanitize_f32(submix_buf[base])) * (gain * left_pan),
+						);
+						submix_buf[base + 1] = finite_f32_sample(
+							f64::from(sanitize_f32(submix_buf[base + 1])) * (gain * right_pan),
+						);
+						for channel in 2..ch {
+							submix_buf[base + channel] = finite_f32_sample(
+								f64::from(sanitize_f32(submix_buf[base + channel])) * gain,
+							);
+						}
+					} else {
+						submix_buf[base] =
+							finite_f32_sample(f64::from(sanitize_f32(submix_buf[base])) * gain);
+					}
+				}
+			}
+			for effect in &submix.effects {
+				let sc = if effect.enabled
+					&& effect.type_id == quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID
+				{
+					match effect.sidechain {
+						None => None,
+						Some(crate::ticket::AudioSidechainSource::Silent) => Some(&[][..]),
+						Some(crate::ticket::AudioSidechainSource::Track(src)) => {
+							if src >= bus_count {
+								Some(&[][..])
+							} else {
+								Some(
+									detector_bufs
+										.get(src)
+										.and_then(|b| b.as_deref())
+										.unwrap_or(&[]),
+								)
+							}
+						}
+					}
+				} else {
+					None
+				};
+				apply_effect_with_output(
+					&mut submix_buf,
+					total_frames,
+					ch,
+					effect,
+					rate as f64,
+					sc,
+					|v| {
+						let sample = v as f32;
+						if sample.is_finite() {
+							sample
+						} else {
+							0.
+						}
+					},
+				);
+			}
+			for (dst, src) in acc.iter_mut().zip(submix_buf.iter()) {
+				*dst = finite_f32_sample(
+					f64::from(sanitize_f32(*dst)) + f64::from(sanitize_f32(*src)),
+				);
+			}
+		}
+		for &src in &explicit_sources_per_submix[submix_idx] {
+			remaining_consumers[src] = remaining_consumers[src].saturating_sub(1);
+			if remaining_consumers[src] == 0 {
+				detector_bufs[src].take();
+			}
+		}
+	}
+
 	Ok(())
 }
 
@@ -1130,6 +1265,7 @@ pub(crate) fn mix_audio_montage(
 			.iter()
 			.filter(|b| b.clip_start < b.clip_end.min(params.montage.len()))
 			.flat_map(|b| &b.effects)
+			.chain(params.submix_buses.iter().flat_map(|b| &b.effects))
 			.filter(|e| e.enabled)
 			.map(|e| e.type_id.as_str()),
 	);
@@ -1160,7 +1296,7 @@ fn mix_audio_window(
 	let ch = channels.max(1) as usize;
 	let montage_len = params.montage.len();
 
-	if params.has_explicit_sidechain() {
+	if params.has_explicit_sidechain() || params.has_submix_buses() {
 		mix_audio_montage_explicit(params, rate, ch, total_frames, acc)?;
 	} else if !params.has_active_track_buses() {
 		// Fast path: when no track bus has an active, in-range clip slice with

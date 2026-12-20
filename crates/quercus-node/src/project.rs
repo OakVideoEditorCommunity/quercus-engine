@@ -260,7 +260,14 @@ impl Project {
 				continue;
 			};
 			let behavior = &mut *entry.behavior;
-			if let Some(t) = behavior
+			if let Some(s) = behavior
+				.as_any_mut()
+				.and_then(|a| a.downcast_mut::<crate::sequence::SequenceBehavior>())
+			{
+				for submix in &mut s.audio_submixes {
+					remap_effects(&mut submix.audio_effects);
+				}
+			} else if let Some(t) = behavior
 				.as_any_mut()
 				.and_then(|a| a.downcast_mut::<crate::track::TrackBehavior>())
 			{

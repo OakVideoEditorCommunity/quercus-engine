@@ -1846,3 +1846,245 @@ fn explicit_sidechain_ducking_with_keyframed_source_track_e2e() {
 		"reopened project mismatch: early=({r_early_l},{early_l}) late=({r_late_l},{late_l})"
 	);
 }
+
+#[test]
+fn audio_submix_buses_e2e_routing_solo_mute_ducking_undo_and_ove_roundtrip() {
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+	let bgm1_wav = write_wav_fixture("submix_e2e_bgm1", 48_000, 0x3, 220.0, 0.25);
+	let bgm2_wav = write_wav_fixture("submix_e2e_bgm2", 48_000, 0x3, 220.0, 0.25);
+	let voice_wav = write_wav_fixture("submix_e2e_voice", 48_000, 0x3, 440.0, 0.5);
+
+	let (session, sequence, _clip_bgm1) = setup_audio_sequence("AudioSubmixE2E", &bgm1_wav.0);
+	let fps = session
+		.snapshot()
+		.sequences
+		.first()
+		.map(|s| s.frame_rate)
+		.unwrap_or(Rational::new(25, 1));
+	let one_sec_ticks = (fps.num as f64 / fps.den.max(1) as f64).round().max(1.0) as i64;
+
+	let footage_bgm2 = session
+		.project()
+		.import_footage(bgm2_wav.0.to_str().expect("utf-8 bgm2 path"))
+		.expect("import bgm2");
+	session
+		.execute(EditCommand::PlaceFootageClip {
+			footage: footage_bgm2,
+			kind: TrackKind::Audio,
+			track_index: 1,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place bgm2 on track 1");
+
+	session
+		.execute(EditCommand::AddTrack {
+			kind: TrackKind::Audio,
+		})
+		.expect("add third audio track");
+	let footage_voice = session
+		.project()
+		.import_footage(voice_wav.0.to_str().expect("utf-8 voice path"))
+		.expect("import voice");
+	let clip_voice = session
+		.execute(EditCommand::PlaceFootageClip {
+			footage: footage_voice,
+			kind: TrackKind::Audio,
+			track_index: 2,
+			in_ts: 0,
+			out_ts: one_sec_ticks,
+			media_in_ts: 0,
+		})
+		.expect("place voice on track 2")
+		.primary
+		.expect("voice clip id");
+	assert!(session.set_clip_pan(clip_voice, 1.0)); // hard right
+
+	let snap = session.snapshot();
+	let seq_snap = snap.sequences.first().expect("sequence");
+	let video_track = seq_snap
+		.tracks
+		.iter()
+		.find(|t| t.kind == Some(TrackKind::Video))
+		.map(|t| t.id);
+	let audio_tracks: Vec<NodeId> = seq_snap
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.map(|t| t.id)
+		.collect();
+	assert!(audio_tracks.len() >= 3);
+	let (t_bgm1, t_bgm2, t_voice) = (audio_tracks[0], audio_tracks[1], audio_tracks[2]);
+
+	// 1. Validation: reject empty/control/overlong names, bad gain/pan, non-audio tracks, bad ids.
+	assert!(session.create_audio_submix("   ").is_none());
+	assert!(session.create_audio_submix("bad\nname").is_none());
+	assert!(session.create_audio_submix(&"a".repeat(128)).is_none());
+	assert!(!session.set_track_audio_submix(t_bgm1, Some(999)));
+	if let Some(vt) = video_track {
+		assert!(!session.set_track_audio_submix(vt, None));
+	}
+
+	// 2. Create "Music" submix, rename, route Track 0 & Track 1 into it, leave Track 2 ungrouped.
+	let music_bus = session
+		.create_audio_submix("BGM")
+		.expect("create music submix");
+	assert!(session.rename_audio_submix(music_bus, "Music"));
+	assert_eq!(session.audio_submix(music_bus).unwrap().name, "Music");
+	assert!(!session.set_audio_submix_gain(music_bus, 5.0));
+	assert!(!session.set_audio_submix_gain(music_bus, f64::NAN));
+	assert!(!session.set_audio_submix_pan(music_bus, -1.5));
+	assert!(session.set_audio_submix_gain(music_bus, 0.5));
+	assert!(session.set_audio_submix_pan(music_bus, -1.0)); // hard left
+
+	assert!(session.set_track_audio_submix(t_bgm1, Some(music_bus)));
+	assert!(session.set_track_audio_submix(t_bgm2, Some(music_bus)));
+	assert_eq!(session.track_audio_submix(t_bgm1), Some(music_bus));
+	assert_eq!(session.track_audio_submix(t_bgm2), Some(music_bus));
+	assert_eq!(session.track_audio_submix(t_voice), None);
+	if let Some(vt) = video_track {
+		assert!(!session.set_track_audio_submix(vt, Some(music_bus)));
+	}
+
+	// 3. Zero double-mixing + gain/pan + Preview/Export parity:
+	//    Track 0 (0.25) + Track 1 (0.25) = 0.5 in-phase sine -> submix gain 0.5 & pan -1.0
+	//    -> L RMS = 0.25 / sqrt(2) ~= 0.1768 (if double-mixed would be ~0.53).
+	//    Track 2 (0.5, pan +1.0) ungrouped -> R RMS = 0.5 / sqrt(2) ~= 0.3535.
+	let (s_start, s_end) = (12_000, 36_000);
+	let preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let export = export_and_decode_wav(
+		&session.project(),
+		sequence,
+		"submix_e2e_parity",
+		48_000,
+		0x3,
+	);
+	let prev_l = channel_rms(&preview.samples(), 2, 0, s_start, s_end);
+	let prev_r = channel_rms(&preview.samples(), 2, 1, s_start, s_end);
+	let exp_l = channel_rms(&export.samples(), 2, 0, s_start, s_end);
+	let exp_r = channel_rms(&export.samples(), 2, 1, s_start, s_end);
+	let want_l = 0.25f32 / std::f32::consts::SQRT_2;
+	let want_r = 0.5f32 / std::f32::consts::SQRT_2;
+	assert!(
+		(prev_l - want_l).abs() < 0.02,
+		"submix L RMS mismatch (check double-mix): got {prev_l}, want {want_l}"
+	);
+	assert!(
+		(prev_r - want_r).abs() < 0.02,
+		"ungrouped R RMS mismatch: got {prev_r}, want {want_r}"
+	);
+	assert!(
+		(prev_l - exp_l).abs() < 1e-3 && (prev_r - exp_r).abs() < 1e-3,
+		"preview/export parity mismatch: preview=({prev_l},{prev_r}) export=({exp_l},{exp_r})"
+	);
+
+	// 4. Mute/Solo truth table:
+	//    a) Submix solo silences ungrouped Track 2 (R=0), keeps grouped Music (L~=want_l).
+	assert!(session.set_audio_submix_solo(music_bus, true));
+	let solo_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	assert!(
+		(channel_rms(&solo_preview.samples(), 2, 0, s_start, s_end) - want_l).abs() < 0.02,
+		"submix solo must keep grouped tracks audible"
+	);
+	assert!(
+		channel_rms(&solo_preview.samples(), 2, 1, s_start, s_end) < 1e-4,
+		"submix solo must silence ungrouped track"
+	);
+	//    b) Submix mute overrides submix solo -> Music L becomes silent too.
+	assert!(session.set_audio_submix_muted(music_bus, true));
+	let muted_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	assert!(
+		channel_rms(&muted_preview.samples(), 2, 0, s_start, s_end) < 1e-4,
+		"submix mute must override submix solo"
+	);
+	//    Restore mute=false, solo=false.
+	assert!(session.set_audio_submix_state(music_bus, 0.5, -1.0, false, false));
+
+	// 5. Submix explicit sidechain Ducking keyed by ungrouped Track 2 (Dialogue):
+	assert!(session.add_audio_submix_effect(music_bus, AUDIO_DUCKING_ID, 0));
+	assert!(session.set_audio_submix_effect_param(music_bus, 0, "threshold_db", -12.0));
+	assert!(session.set_audio_submix_effect_param(music_bus, 0, "amount_db", -12.0));
+	assert!(session.set_audio_submix_effect_param(music_bus, 0, "attack_ms", 1.0));
+	assert!(session.set_audio_submix_effect_param(music_bus, 0, "release_ms", 10.0));
+	assert!(session.set_audio_submix_effect_sidechain_track(music_bus, 0, Some(t_voice)));
+	assert_eq!(
+		session.audio_submix_effect_sidechain_track(music_bus, 0),
+		Some(t_voice)
+	);
+
+	let ducked_preview = render_sequence_block(&session.project(), sequence, 48_000, 0x3);
+	let ducked_export = export_and_decode_wav(
+		&session.project(),
+		sequence,
+		"submix_e2e_ducking",
+		48_000,
+		0x3,
+	);
+	let ducked_l = channel_rms(&ducked_preview.samples(), 2, 0, s_start, s_end);
+	let ducked_exp_l = channel_rms(&ducked_export.samples(), 2, 0, s_start, s_end);
+	assert!(
+		ducked_l < want_l * 0.45,
+		"submix L must duck against Track 2 sidechain: got {ducked_l}, unducked={want_l}"
+	);
+	assert!(
+		(ducked_l - ducked_exp_l).abs() < 1e-3,
+		"ducked submix preview/export mismatch: preview={ducked_l} export={ducked_exp_l}"
+	);
+
+	// 6. Save .ove and reopen: submix, track routing, and remapped sidechain_track all survive!
+	let ove_path = std::env::temp_dir()
+		.join(format!("quercus_submix_e2e_{}.ove", std::process::id()))
+		.to_string_lossy()
+		.into_owned();
+	session.save(&ove_path).expect("save submix project");
+	let reopened = EditorSession::open(&ove_path).expect("reopen submix project");
+	let _ = std::fs::remove_file(&ove_path);
+
+	let r_snap = reopened.snapshot();
+	let r_seq = r_snap.sequences.first().expect("reopened seq");
+	let r_audio_tracks: Vec<NodeId> = r_seq
+		.tracks
+		.iter()
+		.filter(|t| t.kind == Some(TrackKind::Audio))
+		.map(|t| t.id)
+		.collect();
+	let r_submixes = reopened.audio_submixes();
+	assert_eq!(r_submixes.len(), 1);
+	assert_eq!(r_submixes[0].id, music_bus);
+	assert_eq!(r_submixes[0].name, "Music");
+	assert!((r_submixes[0].gain - 0.5).abs() < 1e-6);
+	assert!((r_submixes[0].pan - -1.0).abs() < 1e-6);
+	assert_eq!(r_submixes[0].effects.len(), 1);
+	assert_eq!(
+		r_submixes[0].effects[0].sidechain_track,
+		Some(r_audio_tracks[2])
+	);
+	assert_eq!(
+		reopened.track_audio_submix(r_audio_tracks[0]),
+		Some(music_bus)
+	);
+	assert_eq!(
+		reopened.track_audio_submix(r_audio_tracks[1]),
+		Some(music_bus)
+	);
+	assert_eq!(reopened.track_audio_submix(r_audio_tracks[2]), None);
+
+	let r_preview = render_sequence_block(&reopened.project(), r_seq.id, 48_000, 0x3);
+	let r_l = channel_rms(&r_preview.samples(), 2, 0, s_start, s_end);
+	assert!(
+		(r_l - ducked_l).abs() < 1e-3,
+		"reopened submix render mismatch: reopened={r_l} original={ducked_l}"
+	);
+
+	// 7. Atomic remove_audio_submix unassigns routed tracks; single undo restores bus + routing.
+	assert!(session.remove_audio_submix(music_bus));
+	assert!(session.audio_submixes().is_empty());
+	assert_eq!(session.track_audio_submix(t_bgm1), None);
+	assert_eq!(session.track_audio_submix(t_bgm2), None);
+	assert!(quercus_engine_rs::node::undo());
+	assert_eq!(session.audio_submixes().len(), 1);
+	assert_eq!(session.track_audio_submix(t_bgm1), Some(music_bus));
+	assert_eq!(session.track_audio_submix(t_bgm2), Some(music_bus));
+}

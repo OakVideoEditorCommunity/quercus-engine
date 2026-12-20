@@ -44,7 +44,7 @@ fn is_xml_incompatible_char(c: char) -> bool {
 /// Rejects XML-incompatible characters before trimming (so control whitespace
 /// such as `\t`, `\n`, and `\r` is never silently accepted), trims surrounding
 /// spaces, and rejects empty ids.
-fn validate_xml_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
+pub(crate) fn validate_xml_id<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
 	if raw.chars().any(is_xml_incompatible_char) {
 		return Err(format!(
 			"{label} must not contain XML-incompatible characters"
