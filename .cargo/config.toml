@@ -1,2 +1,5 @@
 [env]
 FFMPEG_DIR = { value = ".cache/ffmpeg", relative = true }
+
+[target.aarch64-unknown-linux-gnu]
+linker = "tooling/link-gnu-group.sh"
