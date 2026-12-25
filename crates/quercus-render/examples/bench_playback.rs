@@ -115,6 +115,8 @@ fn footage_params(media: &str, time: Rational, width: i32, height: i32) -> Video
 		footage: Some((media.to_string(), 0)),
 		montage: Vec::new(),
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	}
 }
 

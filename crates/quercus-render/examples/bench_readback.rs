@@ -47,6 +47,8 @@ fn params(path: &str, width: i32, height: i32) -> VideoTicketParams {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+		display_preview: false,
+		force_pq: false,
 	}
 }
 

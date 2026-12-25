@@ -6,7 +6,6 @@ use quercus_core::texture;
 use quercus_core::wgpu;
 use quercus_render::eval;
 use quercus_render::procpool;
-use std::env;
 use std::ffi;
 use std::ptr;
 pub(crate) mod montage;
@@ -41,6 +40,12 @@ use montage::{
 	video_montage_with_adjustments,
 };
 
+#[cfg(target_os = "linux")]
+struct ExternalAllocation {
+	fd: std::os::fd::OwnedFd,
+	metadata: [u64; 6],
+}
+
 /// Original producer of an owned frame's bytes.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +78,9 @@ pub struct VideoBufferData {
 	pub gpu_texture: Option<std::sync::Arc<wgpu::Texture>>,
 	gpu_context: Option<std::sync::Arc<backend::GpuContext>>,
 	cpu_bytes: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+	is_pq: bool,
+	#[cfg(target_os = "linux")]
+	external: std::sync::Arc<std::sync::Mutex<Option<ExternalAllocation>>>,
 }
 
 impl std::fmt::Debug for VideoBufferData {
@@ -252,6 +260,54 @@ pub unsafe extern "C" fn quercus_video_buffer_info(
 	true
 }
 
+/// Return whether the frame uses BT.2020 PQ rather than sRGB.
+///
+/// # Safety
+/// `frame` must be null or a live video-buffer handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_video_buffer_is_pq(frame: *const VideoBufferHandle) -> bool {
+	unsafe { frame.as_ref() }.is_some_and(|frame| frame.data.is_pq)
+}
+
+/// Transfer a one-use Linux Vulkan OPAQUE_FD image to the caller.
+///
+/// Returns false for a CPU-backed frame or when the allocation was already
+/// taken. On success `info[6]` is fd + 1 and the first six values contain the
+/// device metadata. The caller owns the descriptor.
+///
+/// # Safety
+/// `frame` must be null or a live handle. `info` must be null or writable for
+/// seven `u64` values.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_video_buffer_take_fd(
+	frame: *const VideoBufferHandle,
+	info: *mut u64,
+) -> bool {
+	if info.is_null() {
+		return false;
+	}
+	unsafe { std::ptr::write_bytes(info, 0, 7) };
+	let Some(frame) = (unsafe { frame.as_ref() }) else {
+		return false;
+	};
+	let Some(external) = frame
+		.data
+		.external
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.take()
+	else {
+		return false;
+	};
+	use std::os::fd::IntoRawFd;
+	unsafe {
+		std::ptr::copy_nonoverlapping(external.metadata.as_ptr(), info, 6);
+		info.add(6).write(external.fd.into_raw_fd() as u64 + 1);
+	}
+	true
+}
+
 /// Copy the frame's packed pixels into caller-provided storage.
 ///
 /// Returns the number of bytes copied, or `0` (leaving `dst` untouched) when
@@ -341,6 +397,44 @@ fn f32_to_bgra8(samples: &[f32]) -> Vec<u8> {
 		.collect()
 }
 
+fn video_from_f32_samples(
+	width: i32,
+	height: i32,
+	samples: &[f32],
+	origin: FrameOrigin,
+	pixel_format: VideoPixelFormat,
+	is_pq: bool,
+) -> Result<VideoBufferData, String> {
+	if width <= 0 || height <= 0 || samples.len() != width as usize * height as usize * 4 {
+		return Err("invalid RGBA F32 sample geometry".into());
+	}
+	let bytes = match pixel_format {
+		VideoPixelFormat::F32Rgba => samples
+			.iter()
+			.flat_map(|sample| sample.to_ne_bytes())
+			.collect(),
+		VideoPixelFormat::Bgra8 => f32_to_bgra8(samples),
+	};
+	Ok(VideoBufferData {
+		width,
+		height,
+		linesize: width
+			* match pixel_format {
+				VideoPixelFormat::F32Rgba => 16,
+				VideoPixelFormat::Bgra8 => 4,
+			},
+		origin,
+		pixel_format,
+		bytes,
+		gpu_texture: None,
+		gpu_context: None,
+		cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
+		is_pq,
+		#[cfg(target_os = "linux")]
+		external: std::sync::Arc::new(std::sync::Mutex::new(None)),
+	})
+}
+
 /// Repack F32 RGBA samples from a strided CPU buffer into an owned video
 /// buffer of the requested layout.
 ///
@@ -378,54 +472,92 @@ fn pack_f32_bytes(
 			));
 		}
 	}
-	let bytes = match pixel_format {
-		VideoPixelFormat::F32Rgba => samples
-			.iter()
-			.flat_map(|sample| sample.to_ne_bytes())
-			.collect(),
-		VideoPixelFormat::Bgra8 => f32_to_bgra8(&samples),
-	};
-	Ok(VideoBufferData {
-		width,
-		height,
-		linesize: width
-			* match pixel_format {
-				VideoPixelFormat::F32Rgba => 16,
-				VideoPixelFormat::Bgra8 => 4,
-			},
-		origin,
-		pixel_format,
-		bytes,
-		gpu_texture: None,
-		gpu_context: None,
-		cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
-	})
+	video_from_f32_samples(width, height, &samples, origin, pixel_format, false)
 }
 
-/// Convert an owned CPU [`quercus_core::texture::Frame`] into a video buffer.
-///
-/// Reads the frame's `video_params()` (width/height) plus its real line size
-/// and repacks through [`pack_f32_bytes`]; `origin` is reported as the
-/// provenance and `pixel_format` is the requested output layout.
-///
-/// # Errors
-///
-/// Propagates [`pack_f32_bytes`]'s message for invalid geometry or truncated
-/// data.
-fn frame_from_cpu(
-	frame: texture::Frame,
+fn display_frame(
+	texture: texture::Texture,
 	origin: FrameOrigin,
 	pixel_format: VideoPixelFormat,
+	is_pq: bool,
+	share: bool,
 ) -> Result<VideoBufferData, String> {
-	let params = frame.video_params();
-	pack_f32_bytes(
-		params.width,
-		params.height,
-		frame.linesize_bytes() as i32,
-		&frame.data,
-		origin,
-		pixel_format,
-	)
+	let working = quercus_core::color::pipeline_working_space();
+	if !share && !HOST_DISPLAY_TRANSFORM_REQUIRED.load(std::sync::atomic::Ordering::Acquire) {
+		if let texture::Texture::Gpu {
+			token,
+			width,
+			height,
+			ctx,
+			..
+		} = &texture
+		{
+			if let Some((gpu, handle)) = adopted_texture(ctx, *token) {
+				if let Ok(mut frame) = frame_from_gpu_texture(*width, *height, handle, gpu) {
+					frame.is_pq = is_pq;
+					return Ok(frame);
+				}
+			}
+		}
+	}
+	if let Some(display) = render::preview_gpu::display_texture(&texture, working, is_pq)
+		&& let texture::Texture::Gpu { ctx, token, .. } = &display
+		&& let Some(gpu) = ctx
+			.as_any()
+			.and_then(|any| any.downcast_ref::<backend::GpuContext>())
+	{
+		#[cfg(target_os = "linux")]
+		if share
+			&& pixel_format == VideoPixelFormat::F32Rgba
+			&& gpu.export_gl_memory(*token).is_ok()
+		{
+			if let Ok((fd, metadata)) = unsafe { gpu.release_display_fd(*token) } {
+				let (width, height) = display.size();
+				return Ok(VideoBufferData {
+					width,
+					height,
+					linesize: width * 16,
+					origin: FrameOrigin::Gpu,
+					pixel_format,
+					bytes: Vec::new(),
+					gpu_texture: None,
+					gpu_context: None,
+					cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
+					is_pq,
+					external: std::sync::Arc::new(std::sync::Mutex::new(Some(
+						ExternalAllocation { fd, metadata },
+					))),
+				});
+			}
+		}
+		let (width, height) = display.size();
+		let mut samples =
+			vec![std::mem::MaybeUninit::<f32>::new(0.0); width as usize * height as usize * 4];
+		if gpu
+			.read_display_f32(*token, (width, height), &mut samples)
+			.is_ok()
+		{
+			// SAFETY: successful readback initializes every output sample.
+			let samples = unsafe {
+				std::slice::from_raw_parts(samples.as_ptr().cast::<f32>(), samples.len())
+			};
+			return video_from_f32_samples(width, height, samples, origin, pixel_format, is_pq);
+		}
+	}
+	let mut frame = match texture {
+		texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
+		other => other.to_frame().map_err(|e| e.to_string())?,
+	};
+	let (width, height) = (frame.width, frame.height);
+	let mut packed;
+	let samples = if let Some(samples) = render::preview_samples(&mut frame, width, height) {
+		samples
+	} else {
+		packed = render::frame_to_f32_samples(&frame, width, height)?;
+		packed.as_mut_slice()
+	};
+	render::transform_display_samples(samples, working, is_pq);
+	video_from_f32_samples(width, height, samples, origin, pixel_format, is_pq)
 }
 
 /// Present `token` and hand out its texture when this device is the host's.
@@ -487,6 +619,9 @@ fn frame_from_gpu_texture(
 		gpu_texture: Some(texture),
 		gpu_context: Some(gpu_context),
 		cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
+		is_pq: false,
+		#[cfg(target_os = "linux")]
+		external: std::sync::Arc::new(std::sync::Mutex::new(None)),
 	})
 }
 
@@ -548,6 +683,9 @@ fn frame_from_shared(
 			gpu_texture: None,
 			gpu_context: None,
 			cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
+			is_pq: false,
+			#[cfg(target_os = "linux")]
+			external: std::sync::Arc::new(std::sync::Mutex::new(None)),
 		})
 	} else {
 		let mut converted = Vec::with_capacity(meta.width as usize * meta.height as usize * 16);
@@ -579,9 +717,17 @@ pub(crate) fn render_video(
 	width: i32,
 	height: i32,
 	pixel_format: VideoPixelFormat,
+	force_pq: bool,
+	share: bool,
 ) -> Result<VideoBufferData, String> {
 	if width <= 0 || height <= 0 {
 		return Err("invalid video dimensions".into());
+	}
+	if quercus_render::manager::RenderManager::global().is_none() {
+		quercus_render::manager::RenderManager::init_with_backend(
+			quercus_render::manager::RenderBackendChoice::Threads,
+		)
+		.map_err(|e| e.to_string())?;
 	}
 	let (width, height) = {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,52 +751,63 @@ pub(crate) fn render_video(
 		track,
 	);
 	if plan.contains(time) {
-		let step = plan.step();
-		let start = plan.start(time);
-		let distance = (time - start).to_f64() / step.to_f64();
-		if !distance.is_finite() || distance >= 240. {
-			return Err("Sequential OFX preview requires more than 240 frames. Export a range from its start.".into());
-		}
-		let run = quercus_ofx_plugin::ordered::Run::new(plan, time + step, cancel);
-		let mut last = None;
-		for i in (0..=(distance + 1e-8).floor() as i64).rev() {
-			let t = time - step * Rational::new(i, 1);
-			last = Some(
-				run.frame(t, || {
-					eval::with_render_intent(true, playback.is_some(), || match track {
-						Some(id) => {
-							eval::render_graph_track_frame(&project, viewer, id, t, (width, height))
-						}
-						None => eval::render_graph_frame_with_interactive(
-							&project,
-							viewer,
-							t,
-							(width, height),
-							PixelFormat::F32,
-							true,
-						),
+		let (texture, hdr) = eval::preview_light(|| -> Result<texture::Texture, String> {
+			let step = plan.step();
+			let start = plan.start(time);
+			let distance = (time - start).to_f64() / step.to_f64();
+			if !distance.is_finite() || distance >= 240. {
+				return Err("Sequential OFX preview requires more than 240 frames. Export a range from its start.".into());
+			}
+			let run = quercus_ofx_plugin::ordered::Run::new(plan, time + step, cancel);
+			let mut last = None;
+			for i in (0..=(distance + 1e-8).floor() as i64).rev() {
+				let t = time - step * Rational::new(i, 1);
+				last = Some(
+					run.frame(t, || {
+						eval::with_render_intent(true, playback.is_some(), || match track {
+							Some(id) => eval::render_graph_track_frame(
+								&project,
+								viewer,
+								id,
+								t,
+								(width, height),
+							),
+							None => eval::render_graph_frame_with_interactive(
+								&project,
+								viewer,
+								t,
+								(width, height),
+								PixelFormat::F32,
+								true,
+							),
+						})
 					})
-				})
-				.map_err(|e| e.to_string())?,
-			);
-		}
-		run.finish().map_err(|e| e.to_string())?;
-		let frame = last
-			.ok_or("No ordered preview frames")?
-			.to_frame()
-			.map_err(|e| e.to_string())?;
-		return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
+					.map_err(|e| e.to_string())?,
+				);
+			}
+			run.finish().map_err(|e| e.to_string())?;
+			last.ok_or_else(|| "No ordered preview frames".to_string())
+		});
+		let texture = texture?;
+		let is_pq = quercus_core::color::pipeline_working_space()
+			== quercus_core::colormath::WorkingColorSpace::AcesCg
+			&& (hdr || force_pq);
+		return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share);
 	}
 	if let Some(id) = track {
 		let temporal =
 			montage::temporal_angle(&project.lock().unwrap_or_else(|e| e.into_inner()), id, time);
 		if temporal {
-			let frame = eval::with_render_intent(true, playback.is_some(), || {
-				eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
-			})
-			.and_then(|texture| Ok(texture.to_frame()?))
-			.map_err(|e| e.to_string())?;
-			return frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format);
+			let (texture, hdr) = eval::preview_light(|| {
+				eval::with_render_intent(true, playback.is_some(), || {
+					eval::render_graph_track_frame(&project, viewer, id, time, (width, height))
+				})
+			});
+			let texture = texture.map_err(|e| e.to_string())?;
+			let is_pq = quercus_core::color::pipeline_working_space()
+				== quercus_core::colormath::WorkingColorSpace::AcesCg
+				&& (hdr || force_pq);
+			return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share);
 		}
 	}
 	if let Some(manager) = RenderManager::global() {
@@ -687,6 +844,9 @@ pub(crate) fn render_video(
 				}
 			}
 		};
+		if graph_project.is_some() {
+			manager.set_inline_project(project.clone());
+		}
 		let params = VideoTicketParams {
 			viewer: if track.is_some() {
 				0
@@ -706,6 +866,8 @@ pub(crate) fn render_video(
 			footage,
 			montage,
 			adjustments,
+			display_preview: pixel_format == VideoPixelFormat::F32Rgba,
+			force_pq,
 		};
 		let id = manager.tickets.next_id();
 		if let Some((frame, distance, generation)) = playback {
@@ -728,47 +890,17 @@ pub(crate) fn render_video(
 			.result(id)
 			.ok_or("video ticket produced no result")?;
 		return match result {
-			Ok(TicketPayload::Video(texture::Texture::Cpu(frame))) => frame_from_cpu(
-				std::sync::Arc::unwrap_or_clone(frame),
-				FrameOrigin::Cpu,
-				pixel_format,
-			),
+			Ok(TicketPayload::VideoPreview { texture, is_pq }) => {
+				display_frame(texture, FrameOrigin::Gpu, pixel_format, is_pq, share)
+			}
 			Ok(TicketPayload::Video(texture)) => {
-				if !HOST_DISPLAY_TRANSFORM_REQUIRED.load(Ordering::Acquire) {
-					if let texture::Texture::Gpu {
-						token,
-						width,
-						height,
-						ctx,
-						..
-					} = &texture
-					{
-						if let Some((gpu, handle)) = adopted_texture(ctx, *token) {
-							if let Ok(frame) = frame_from_gpu_texture(*width, *height, handle, gpu)
-							{
-								return Ok(frame);
-							}
-						}
-					}
-				}
-				// Async readback is opt-in until the shared-queue/CUDA
-				// serialization is validated for project-open/OFX clips.
-				let frame = if env::var_os("QUERCUS_ASYNC_READBACK").is_some() {
-					match &texture {
-						texture::Texture::Gpu { .. } => texture
-							.to_frame_async()
-							.map_err(|e| e.to_string())?
-							.wait()
-							.map_err(|e| e.to_string())?,
-						_ => texture.to_frame().map_err(|e| e.to_string())?,
-					}
-				} else {
-					texture.to_frame().map_err(|e| e.to_string())?
-				};
-				frame_from_cpu(frame, FrameOrigin::Gpu, pixel_format)
+				display_frame(texture, FrameOrigin::Gpu, pixel_format, force_pq, share)
 			}
 			Ok(TicketPayload::ShmFrame(frame)) => {
-				let converted = frame_from_shared(&frame, pixel_format);
+				let converted = frame_from_shared(&frame, pixel_format).map(|mut data| {
+					data.is_pq = frame.meta.colorspace == "pq";
+					data
+				});
 				manager.release_frame(&frame);
 				converted
 			}
@@ -776,83 +908,5 @@ pub(crate) fn render_video(
 			_ => Err("video render produced no frame".into()),
 		};
 	}
-	if track.is_some() {
-		let montage = {
-			let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-			single_track_video_montage(&guard, viewer, track.expect("checked track"), time)
-		};
-		let params = VideoTicketParams {
-			viewer: 0,
-			project: String::new(),
-			time,
-			force_size: Some((width, height)),
-			force_format: Some(PixelFormat::F32),
-			cache: None,
-			cache_dir: None,
-			cache_id: None,
-			cache_timebase: None,
-			footage: None,
-			montage,
-			adjustments: Vec::new(),
-		};
-		// GPU montage compositor: the normal F32 path keeps decode, scale
-		// and composition on the GPU; the owned-buffer ABI below is a CPU
-		// boundary, so only this final handoff reads back.
-		let rendered = eval::with_render_intent(true, playback.is_some(), || {
-			eval::render_montage_frame(time, &params, (width, height), PixelFormat::F32)
-		})
-		.map_err(|error| error.to_string())?;
-		if !HOST_DISPLAY_TRANSFORM_REQUIRED.load(Ordering::Acquire) {
-			if let texture::Texture::Gpu {
-				token,
-				width: tw,
-				height: th,
-				ctx,
-				..
-			} = &rendered
-			{
-				if let Some((gpu, handle)) = adopted_texture(ctx, *token) {
-					if let Ok(frame) = frame_from_gpu_texture(*tw, *th, handle, gpu) {
-						return Ok(frame);
-					}
-				}
-			}
-		}
-		let frame = match rendered {
-			texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
-			texture @ texture::Texture::Gpu { .. } => {
-				if env::var_os("QUERCUS_ASYNC_READBACK").is_some() {
-					match &texture {
-						texture::Texture::Gpu { .. } => texture
-							.to_frame_async()
-							.map_err(|error| error.to_string())?
-							.wait()
-							.map_err(|error| error.to_string())?,
-						_ => texture.to_frame().map_err(|error| error.to_string())?,
-					}
-				} else {
-					texture.to_frame().map_err(|error| error.to_string())?
-				}
-			}
-			texture::Texture::Planar(_) => {
-				return Err("unresolved planar montage texture".to_string());
-			}
-		};
-		return frame_from_cpu(frame, FrameOrigin::Gpu, pixel_format);
-	}
-	let samples = eval::with_render_intent(true, playback.is_some(), || {
-		render::render_frame_f32_data(project, viewer, time, width, height)
-	})?;
-	let bytes: Vec<u8> = samples
-		.iter()
-		.flat_map(|sample| sample.to_ne_bytes())
-		.collect();
-	pack_f32_bytes(
-		width,
-		height,
-		width * 16,
-		&bytes,
-		FrameOrigin::Cpu,
-		pixel_format,
-	)
+	Err("render manager unavailable".into())
 }

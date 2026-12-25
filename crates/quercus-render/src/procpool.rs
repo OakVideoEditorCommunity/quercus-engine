@@ -2849,6 +2849,8 @@ fn build_ticket_spec(
 		project_key: params.project.clone(),
 		interactive: false,
 		draft: false,
+		display_preview: params.display_preview,
+		force_pq: params.force_pq,
 	}
 }
 

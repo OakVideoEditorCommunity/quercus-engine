@@ -99,6 +99,8 @@ unsafe extern "C" {
 		width: i32,
 		height: i32,
 		pixel_format: i32,
+		force_pq: bool,
+		share: bool,
 	) -> u64;
 	fn quercus_task_video_render_playback(
 		project: *const c_void,
@@ -110,6 +112,8 @@ unsafe extern "C" {
 		frame: i64,
 		distance: i64,
 		generation: u64,
+		force_pq: bool,
+		share: bool,
 	) -> u64;
 	fn quercus_task_video_render_track(
 		project: *const c_void,
@@ -119,6 +123,8 @@ unsafe extern "C" {
 		width: i32,
 		height: i32,
 		pixel_format: i32,
+		force_pq: bool,
+		share: bool,
 	) -> u64;
 	fn quercus_task_take_video(id: u64) -> *const c_void;
 }
@@ -504,6 +510,8 @@ pub fn render_video(
 			size.0 as i32,
 			size.1 as i32,
 			pixel_format as i32,
+			false,
+			false,
 		)
 	})
 }
@@ -550,6 +558,8 @@ pub fn render_playback_video(
 			frame,
 			distance,
 			generation,
+			false,
+			false,
 		)
 	})
 }
@@ -587,6 +597,8 @@ pub fn render_track_video(
 			size.0 as i32,
 			size.1 as i32,
 			pixel_format as i32,
+			false,
+			false,
 		)
 	})
 }

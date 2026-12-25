@@ -941,6 +941,47 @@ impl WorkerSession {
 		}
 	}
 
+	fn display_slot(spec: &BatchTicketSpec, pool: &FrameSlotPool, hdr: bool) -> Result<(), String> {
+		if spec.format != PixelFormat::F32 as i32 {
+			return Ok(());
+		}
+		let working = quercus_core::color::pipeline_working_space();
+		let is_pq =
+			working == quercus_core::colormath::WorkingColorSpace::AcesCg && (hdr || spec.force_pq);
+		// SAFETY: the slot has been acquired but not published, so the consumer
+		// cannot observe the in-place transform or metadata update.
+		unsafe {
+			let meta = &mut *pool.meta(spec.slot as u32);
+			let row_bytes = spec.width.max(0) as usize * 16;
+			let stride = meta.linesize.max(0) as usize;
+			if spec.width <= 0
+				|| spec.height <= 0
+				|| meta.channel_count != 4
+				|| stride < row_bytes
+				|| meta.data_size < 0
+				|| (meta.data_size as usize) < stride * (spec.height as usize - 1) + row_bytes
+			{
+				return Err("display preview has invalid slot geometry".into());
+			}
+			for y in 0..spec.height as usize {
+				let row = std::slice::from_raw_parts_mut(
+					pool.slot_data(spec.slot as u32).add(y * stride),
+					row_bytes,
+				);
+				let ([], samples, []) = row.align_to_mut::<f32>() else {
+					return Err("display preview row is not F32 aligned".into());
+				};
+				crate::render::transform_display_samples(samples, working, is_pq);
+			}
+			meta.colorspace.fill(0);
+			let name: &[u8] = if is_pq { b"pq" } else { b"srgb" };
+			for (dst, src) in meta.colorspace.iter_mut().zip(name) {
+				*dst = *src as std::ffi::c_char;
+			}
+		}
+		Ok(())
+	}
+
 	/// Render one batch ticket into its main-assigned output slot.
 	///
 	/// Clones the pool view (cheap, shared mapping) so the render path can still
@@ -989,7 +1030,18 @@ impl WorkerSession {
 		}
 		let slot = acquired;
 
-		let result = self.render_spec_pixels(spec, &pool);
+		let (result, hdr) = if spec.display_preview {
+			eval::preview_light(|| self.render_spec_pixels(spec, &pool))
+		} else {
+			(self.render_spec_pixels(spec, &pool), false)
+		};
+		let result = result.and_then(|_| {
+			if spec.display_preview {
+				Self::display_slot(spec, &pool, hdr)
+			} else {
+				Ok(())
+			}
+		});
 		match result {
 			Ok(()) => {
 				// SAFETY: `slot` was acquired above and rendered into.
@@ -1425,6 +1477,8 @@ impl WorkerSession {
 			footage,
 			montage,
 			adjustments,
+			display_preview: spec.display_preview,
+			force_pq: spec.force_pq,
 		}
 	}
 }

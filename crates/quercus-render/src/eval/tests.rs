@@ -50,6 +50,8 @@ fn produced_frame_honors_ticket_params() {
 		footage: None,
 		montage: Vec::new(),
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	};
 	let tex = render_produced_frame(params.time, &params).unwrap();
 	assert_eq!(tex.size(), (16, 9));
@@ -828,6 +830,8 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	};
 	let out = render_montage_frame(Rational::new(0, 1), &params, (8, 8), PixelFormat::F32)
 		.expect("GPU montage");
@@ -4700,6 +4704,8 @@ fn montage_frame_into_rejects_bad_geometry_and_skips_uncovered_clips() {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	};
 
 	// A short destination is rejected before anything is decoded.
@@ -4885,6 +4891,8 @@ fn produced_frame_non_f32_uses_the_cpu_generator() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		};
 		let tex = render_produced_frame(Rational::new(1, 1), &params).unwrap();
 		assert!(
@@ -5876,6 +5884,8 @@ fn montage_params_with_effect(
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	}
 }
 
@@ -6594,6 +6604,8 @@ fn montage_params_for_clip(path: &str) -> crate::ticket::VideoTicketParams {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	}
 }
 

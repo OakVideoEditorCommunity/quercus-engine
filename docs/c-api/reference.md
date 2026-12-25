@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2bf1bdd364960c0da069051b2a4705d2340c42cbb3ef32e8fea2cd0f65534979` |
-| Header lines | 1703 |
-| Functions | 824 |
+| Header SHA-256 | `40d8a12a8e50310ec2d00e61820c9d8854b2cd00fbca339f783b9b3b110c9bf0` |
+| Header lines | 1709 |
+| Functions | 828 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 126 |
+| [`editor`](#module-editor) | 128 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 11 |
@@ -54,9 +54,9 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 105 |
+| [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 40 |
+| [`render`](#module-render) | 38 |
 | [`storage`](#module-storage) | 40 |
 | [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
@@ -65,8 +65,8 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
-| [`video`](#module-video) | 5 |
-| **Total** | **824** |
+| [`video`](#module-video) | 7 |
+| **Total** | **828** |
 
 ## Enums (16)
 
@@ -2034,7 +2034,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (126 functions)
+## Module: `editor` (128 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2404,6 +2404,10 @@ bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxy
 ```c
 void quercus_editor_release(const void* session);
 ```
+### `quercus_editor_relocate_path_prefix` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_relocate_path_prefix(const void* session, const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len);
+```
 ### `quercus_editor_remove_audio_bus_effect` — Removes one entry of the current sequence's master-bus chain.
 ```c
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
@@ -2471,6 +2475,10 @@ bool quercus_editor_set_clip_pan(const void* session, uint64_t clip, double pan)
 ### `quercus_editor_set_current_sequence` — Selects the target sequence; false means the ID is not a session sequence.
 ```c
 bool quercus_editor_set_current_sequence(void* session, uint64_t id);
+```
+### `quercus_editor_set_path_mappings` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_set_path_mappings(const uint8_t* json, size_t json_len);
 ```
 ### `quercus_editor_set_subtitle_style` — Applies `style` to the Text clip `clip` as one undoable edit.
 ```c
@@ -3932,7 +3940,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (105 functions)
+## Module: `ofx` (107 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4009,6 +4017,14 @@ int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_l
 ### `quercus_ofx_curveset_upsert_point` — Inserts or overwrites the control point at `key` (key order is maintained; slopes are recomputed).
 ```c
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+```
+### `quercus_ofx_dialog_bind` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_bind(void);
+```
+### `quercus_ofx_dialog_pump` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_pump(void);
 ```
 ### `quercus_ofx_get_plugin_message` — Reads one persistent message without taking ownership of the instance's registry handle. Returns `None` for an unknown instance or invalid index.
 ```c
@@ -4398,7 +4414,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (40 functions)
+## Module: `render` (38 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4511,14 +4527,6 @@ void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, ui
 ### `quercus_render_manager_shutdown` — Shuts the render manager down (drains pending work).
 ```c
 void quercus_render_manager_shutdown(void);
-```
-### `quercus_render_preview_f32` — Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
-```c
-int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
-```
-### `quercus_render_preview_f32_or_fd` — Render display-referred RGBA32F, optionally exporting Linux Vulkan OPAQUE_FD.
-```c
-int32_t quercus_render_preview_f32_or_fd(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity, uint64_t* info);
 ```
 ### `quercus_render_release_cached_decoders` — Releases cached inline decoders and decoded frames across the process. Active renders retain their own references. Stop scheduling and drain outstanding work first when replacing source files on platforms with mandatory file locks.
 ```c
@@ -4800,15 +4808,15 @@ int32_t quercus_task_title(uint64_t id, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_task_video_render` — Starts an asynchronous sequence or footage video render into an owned frame.
 ```c
-uint64_t quercus_task_video_render(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format);
+uint64_t quercus_task_video_render(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, bool force_pq, bool share);
 ```
 ### `quercus_task_video_render_playback` — Starts an asynchronous Playback-priority preview frame render.
 ```c
-uint64_t quercus_task_video_render_playback(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, int64_t frame, int64_t distance, uint64_t generation);
+uint64_t quercus_task_video_render_playback(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, int64_t frame, int64_t distance, uint64_t generation, bool force_pq, bool share);
 ```
 ### `quercus_task_video_render_track` — Starts an asynchronous render of one multicam-angle video track.
 ```c
-uint64_t quercus_task_video_render_track(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, int32_t pixel_format);
+uint64_t quercus_task_video_render_track(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, int32_t pixel_format, bool force_pq, bool share);
 ```
 ### `quercus_task_wait` — Blocks until the task finishes. True on success.
 ```c
@@ -4913,7 +4921,7 @@ int32_t quercus_folder_child_count(const void* project, uint64_t id);
 uint64_t quercus_folder_create(const void* project, uint64_t parent, const uint8_t* name, size_t name_len);
 ```
 <a id="module-video"></a>
-## Module: `video` (5 functions)
+## Module: `video` (7 functions)
 
 ### `quercus_video_buffer_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4927,9 +4935,17 @@ size_t quercus_video_buffer_copy_bytes(const void* frame, uint8_t* dst, size_t c
 ```c
 bool quercus_video_buffer_info(const void* frame, VideoFrameInfo* out);
 ```
+### `quercus_video_buffer_is_pq` — Returns whether the frame uses BT.2020 PQ rather than sRGB.
+```c
+bool quercus_video_buffer_is_pq(const void* frame);
+```
 ### `quercus_video_buffer_release` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
 void quercus_video_buffer_release(const void* frame);
+```
+### `quercus_video_buffer_take_fd` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_video_buffer_take_fd(const void* frame, uint64_t* info);
 ```
 ### `quercus_video_buffer_take_texture` — Clones the optional zero-copy presentation texture. The returned pointer is an `Arc<wgpu::Texture>` raw pointer; the caller owns it and must wrap it with `Arc::from_raw` (using the same wgpu 29 generation).
 ```c
@@ -4941,6 +4957,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 752 | 824 |
-| Functions (neutral fallback) | 72 | 824 |
+| Functions (Rust SDK summary) | 751 | 828 |
+| Functions (neutral fallback) | 77 | 828 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

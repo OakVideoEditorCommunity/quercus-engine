@@ -175,6 +175,8 @@ impl PreviewAutoCacher {
 				footage: None,
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+				display_preview: false,
+				force_pq: false,
 			},
 			Box::new(|_| {}),
 		);
@@ -220,6 +222,8 @@ impl PreviewAutoCacher {
 				footage: None,
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+				display_preview: false,
+				force_pq: false,
 			},
 			done,
 		);

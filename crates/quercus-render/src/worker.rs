@@ -34,7 +34,7 @@
 //!   shared with worker processes.
 
 use std::collections::{HashMap, VecDeque};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -556,6 +556,8 @@ mod tests {
 				footage: None,
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+				display_preview: false,
+				force_pq: false,
 			}),
 			audio: None,
 			produce,
@@ -630,6 +632,8 @@ mod tests {
 					footage: None,
 					montage: Vec::new(),
 					adjustments: Vec::new(),
+					display_preview: false,
+					force_pq: false,
 				}),
 				audio: None,
 				produce: p,
@@ -674,6 +678,8 @@ mod tests {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		});
 		d.post(Job {
 			node_identity: 0,

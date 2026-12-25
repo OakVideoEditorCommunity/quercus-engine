@@ -49,6 +49,8 @@ fn completion_fires_exactly_once_on_success() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		},
 		Box::new(move |r| {
 			let _ = tx.send(r.is_ok());
@@ -101,6 +103,8 @@ fn completion_fires_exactly_once_on_cancel() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		},
 		Box::new(move |r| {
 			let _ = tx.send(r);
@@ -190,6 +194,8 @@ fn ticket_ids_are_monotonic() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		},
 		Box::new(|_| {}),
 	);
@@ -207,6 +213,8 @@ fn ticket_ids_are_monotonic() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		},
 		Box::new(|_| {}),
 	);

@@ -355,6 +355,8 @@ fn dummy_job(priority: FramePriority, frame: i64) -> Job {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: None,
 		produce: Arc::new(|_, _| Ok(crate::ticket::TicketPayload::Video(Texture::dummy()))),
@@ -494,6 +496,8 @@ fn playback_decode_requests_mirror_montage_times() {
 			),
 		],
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	};
 	let requests = playback_decode_requests(&params, Rational::new(5, 10));
 	assert_eq!(requests.len(), 1, "only the covering clip is prefetched");

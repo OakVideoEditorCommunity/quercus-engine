@@ -48,6 +48,14 @@ unsafe extern "C" {
 		buf: *mut u8,
 		buf_len: usize,
 	) -> i32;
+	fn quercus_editor_relocate_path_prefix(
+		session: *const c_void,
+		source: *const u8,
+		source_len: usize,
+		target: *const u8,
+		target_len: usize,
+	) -> bool;
+	fn quercus_editor_set_path_mappings(json: *const u8, json_len: usize) -> bool;
 }
 
 #[repr(C)]

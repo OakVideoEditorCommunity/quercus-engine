@@ -642,6 +642,8 @@ fn native_preview_filters_use_graph_only_while_active() {
 				64,
 				64,
 				crate::preview_video::VideoPixelFormat::Bgra8,
+				false,
+				false,
 			)
 			.unwrap();
 			assert!(

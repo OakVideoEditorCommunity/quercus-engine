@@ -54,6 +54,8 @@ pub mod otio;
 pub mod plugin;
 #[cfg(not(feature = "docs-only"))]
 pub mod preview_audio;
+#[cfg(all(test, not(feature = "docs-only")))]
+mod preview_perf_test;
 #[cfg(not(feature = "docs-only"))]
 pub mod preview_video;
 #[cfg(not(feature = "docs-only"))]

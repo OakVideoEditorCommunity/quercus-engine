@@ -8,7 +8,7 @@ use quercus_render::eval::PREVIEW_WHITE;
 
 /// Final display boundary only. Never cache the encoded output as a graph
 /// image. On failure the caller retains the original linear RGBA32F texture.
-pub(super) fn display_texture(
+pub(crate) fn display_texture(
 	src: &Texture,
 	working: WorkingColorSpace,
 	pq: bool,
@@ -144,7 +144,10 @@ mod tests {
 		let size = output.size();
 		assert!(ctx.read_display_f32(dst_token, size, &mut out).is_err());
 		let (pixels_out, sentinel) = out.split_at_mut(actual.len());
-		assert!(ctx.read_display_f32(dst_token, (size.0 + 1, size.1), pixels_out).is_err());
+		assert!(
+			ctx.read_display_f32(dst_token, (size.0 + 1, size.1), pixels_out)
+				.is_err()
+		);
 		for _ in 0..2 {
 			ctx.read_display_f32(dst_token, size, pixels_out).unwrap();
 			for (value, reference) in pixels_out.iter().zip(&actual) {

@@ -581,6 +581,10 @@ pub struct VideoTicketParams {
 	/// graph path's adjustment sweep). Ordered bottom-up; empty means the
 	/// sequence has no enabled adjustment layer over the rendered time.
 	pub adjustments: Vec<AdjustmentSpan>,
+	/// Return display-preview metadata with the completed frame.
+	pub display_preview: bool,
+	/// Force BT.2020 PQ for a mixed HDR camera wall.
+	pub force_pq: bool,
 }
 
 impl VideoTicketParams {
@@ -611,6 +615,13 @@ pub struct AudioSamples {
 pub enum TicketPayload {
 	/// A rendered video texture.
 	Video(Texture),
+	/// A rendered display preview and its transfer function.
+	VideoPreview {
+		/// Display-referred RGBA texture.
+		texture: Texture,
+		/// True for BT.2020 PQ; false for sRGB.
+		is_pq: bool,
+	},
 	/// Rendered interleaved audio.
 	Audio(AudioSamples),
 	/// A rendered frame living in a worker's shared-memory slot (M15
@@ -1118,6 +1129,8 @@ impl TicketArena {
 					footage: None,
 					montage: Vec::new(),
 					adjustments: Vec::new(),
+					display_preview: false,
+					force_pq: false,
 				}),
 				audio: Some(ap_job),
 				produce: producer,

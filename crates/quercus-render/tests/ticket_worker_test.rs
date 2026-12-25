@@ -25,7 +25,7 @@ use std::collections;
 use std::path;
 mod common;
 
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use quercus_core::Rational;
@@ -76,6 +76,8 @@ fn params(time: Rational) -> VideoTicketParams {
 		footage: None,
 		montage: Vec::new(),
 		adjustments: Vec::new(),
+		display_preview: false,
+		force_pq: false,
 	}
 }
 

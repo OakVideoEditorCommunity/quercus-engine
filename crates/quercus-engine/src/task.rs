@@ -433,6 +433,8 @@ struct VideoRenderBehavior {
 	width: i32,
 	height: i32,
 	pixel_format: preview_video::VideoPixelFormat,
+	force_pq: bool,
+	share: bool,
 	slot: Arc<Mutex<Option<preview_video::VideoBufferData>>>,
 }
 
@@ -451,6 +453,8 @@ impl TaskBehavior for VideoRenderBehavior {
 			self.width,
 			self.height,
 			self.pixel_format,
+			self.force_pq,
+			self.share,
 		)
 		.map_err(error::Error::Failed)?;
 		if task.is_cancelled() {
@@ -664,6 +668,8 @@ pub(crate) fn spawn_video_render(
 	width: i32,
 	height: i32,
 	pixel_format: preview_video::VideoPixelFormat,
+	force_pq: bool,
+	share: bool,
 ) -> u64 {
 	if width <= 0 || height <= 0 {
 		return 0;
@@ -678,6 +684,8 @@ pub(crate) fn spawn_video_render(
 		width,
 		height,
 		pixel_format,
+		force_pq,
+		share,
 		slot: slot.clone(),
 	};
 	spawn_task(
@@ -1059,6 +1067,8 @@ pub unsafe extern "C" fn quercus_task_video_render(
 	width: i32,
 	height: i32,
 	pixel_format: i32,
+	force_pq: bool,
+	share: bool,
 ) -> u64 {
 	let (Some(project), Some(viewer)) =
 		(unsafe { project.as_ref() }, NodeId::from_identity(viewer))
@@ -1078,6 +1088,8 @@ pub unsafe extern "C" fn quercus_task_video_render(
 		width,
 		height,
 		pixel_format,
+		force_pq,
+		share,
 	)
 }
 
@@ -1106,6 +1118,8 @@ pub unsafe extern "C" fn quercus_task_video_render_playback(
 	frame: i64,
 	distance: i64,
 	generation: u64,
+	force_pq: bool,
+	share: bool,
 ) -> u64 {
 	let (Some(project), Some(viewer)) =
 		(unsafe { project.as_ref() }, NodeId::from_identity(viewer))
@@ -1125,6 +1139,8 @@ pub unsafe extern "C" fn quercus_task_video_render_playback(
 		width,
 		height,
 		pixel_format,
+		force_pq,
+		share,
 	)
 }
 
@@ -1151,6 +1167,8 @@ pub unsafe extern "C" fn quercus_task_video_render_track(
 	width: i32,
 	height: i32,
 	pixel_format: i32,
+	force_pq: bool,
+	share: bool,
 ) -> u64 {
 	let (Some(project), Some(viewer), Some(track)) = (
 		unsafe { project.as_ref() },
@@ -1172,6 +1190,8 @@ pub unsafe extern "C" fn quercus_task_video_render_track(
 		width,
 		height,
 		pixel_format,
+		force_pq,
+		share,
 	)
 }
 
@@ -1379,6 +1399,12 @@ pub extern "C" fn quercus_task_take_video(id: u64) -> *const preview_video::Vide
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(target_os = "linux")]
+	use crate::preview_video::quercus_video_buffer_take_fd;
+	use crate::preview_video::{
+		QuercusVideoBufferInfo, quercus_video_buffer_copy_bytes, quercus_video_buffer_info,
+		quercus_video_buffer_is_pq, quercus_video_buffer_release,
+	};
 
 	#[test]
 	fn wait_releases_task_behavior_before_completion() {
@@ -1454,6 +1480,106 @@ mod tests {
 		assert_eq!(quercus_task_state(id), QUERCUS_TASK_CANCELLED);
 		assert!(quercus_task_take_waveform(id).is_null());
 		quercus_task_release(id);
+	}
+
+	#[test]
+	fn playback_preview_uses_pipeline_and_returns_display_frame() {
+		let _guard = crate::editor_commands::test_lock();
+		quercus_render::manager::RenderManager::shutdown();
+		quercus_render::manager::RenderManager::init_with_backend(
+			quercus_render::manager::RenderBackendChoice::Pipeline,
+		)
+		.unwrap();
+		let manager = quercus_render::manager::RenderManager::global().unwrap();
+		let pipeline = manager.pipeline_backend().unwrap();
+		let before = pipeline.stats();
+		let decode_before = pipeline.decode_service().stats();
+		let (project, sequence, footage, media) = {
+			let project = crate::editor_commands::create_project();
+			let sequence =
+				crate::editor_commands::create_sequence(&project, "Playback manager preview");
+			let media = std::env::temp_dir().join("quercus_playback_manager_preview.mp4");
+			quercus_codec::testmedia::write_test_clip(&media, 64, 64, 10, 10).unwrap();
+			let footage = crate::editor_commands::import_footage(&project, &media).unwrap();
+			(project, sequence, footage, media)
+		};
+		crate::editor_commands::place_footage_clip(
+			&project,
+			sequence,
+			footage,
+			quercus_node::track::TrackType::Video,
+			0,
+			0,
+			10,
+			0,
+		)
+		.unwrap();
+		let handle = crate::node::ProjectHandle::from_arc(project.clone());
+		unsafe {
+			let task = quercus_task_video_render_playback(
+				handle,
+				sequence.identity(),
+				crate::coretypes::QuercusRational { num: 0, den: 10 },
+				64,
+				64,
+				0,
+				0,
+				0,
+				1,
+				false,
+				false,
+			);
+			assert_ne!(task, 0);
+			assert!(quercus_task_wait(task));
+			let frame = quercus_task_take_video(task);
+			assert!(!frame.is_null());
+			assert!(!quercus_video_buffer_is_pq(frame));
+			#[cfg(target_os = "linux")]
+			{
+				let mut external = [u64::MAX; 7];
+				assert!(!quercus_video_buffer_take_fd(frame, external.as_mut_ptr()));
+				assert_eq!(external, [0; 7]);
+			}
+			let mut info = QuercusVideoBufferInfo::default();
+			assert!(quercus_video_buffer_info(frame, &mut info));
+			assert_eq!((info.width, info.height), (64, 64));
+			assert_eq!(info.byte_count, 64 * 64 * 16);
+			let mut pixels = vec![0u8; info.byte_count];
+			assert_eq!(
+				quercus_video_buffer_copy_bytes(frame, pixels.as_mut_ptr(), pixels.len()),
+				pixels.len()
+			);
+			assert!(pixels.iter().any(|&value| value != 0));
+			let after = pipeline.stats();
+			let decode_after = pipeline.decode_service().stats();
+			assert!(after.posted > before.posted);
+			assert!(after.executed > before.executed);
+			assert!(decode_after.prefetches > decode_before.prefetches);
+			quercus_video_buffer_release(frame);
+			quercus_task_release(task);
+			let pq_task = quercus_task_video_render_playback(
+				handle,
+				sequence.identity(),
+				crate::coretypes::QuercusRational { num: 0, den: 10 },
+				64,
+				64,
+				0,
+				0,
+				0,
+				1,
+				true,
+				false,
+			);
+			assert!(quercus_task_wait(pq_task));
+			let pq_frame = quercus_task_take_video(pq_task);
+			assert!(!pq_frame.is_null());
+			assert!(quercus_video_buffer_is_pq(pq_frame));
+			quercus_video_buffer_release(pq_frame);
+			quercus_task_release(pq_task);
+			crate::node::quercus_project_release(handle);
+		}
+		quercus_render::manager::RenderManager::shutdown();
+		let _ = std::fs::remove_file(media);
 	}
 
 	/// Save → load round-trip through the OTIO task path: the produced

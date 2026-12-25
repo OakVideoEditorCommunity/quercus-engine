@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 824 functions. */
+/* 63 POD structs, 16 enums, 828 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1232,6 +1232,7 @@ uint64_t quercus_editor_proxy_generate(const void* session, uint64_t footage, co
 int32_t quercus_editor_proxy_path(const void* session, uint64_t footage, uint8_t* buf, size_t buf_len);
 bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxyStatus* out);
 void quercus_editor_release(const void* session);
+bool quercus_editor_relocate_path_prefix(const void* session, const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len);
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
 bool quercus_editor_remove_clip_audio_effect(const void* session, uint64_t clip, int32_t index);
 bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den);
@@ -1249,6 +1250,7 @@ bool quercus_editor_set_clip_fade(const void* session, uint64_t clip, int64_t fa
 bool quercus_editor_set_clip_gain(const void* session, uint64_t clip, double gain);
 bool quercus_editor_set_clip_pan(const void* session, uint64_t clip, double pan);
 bool quercus_editor_set_current_sequence(void* session, uint64_t id);
+bool quercus_editor_set_path_mappings(const uint8_t* json, size_t json_len);
 bool quercus_editor_set_subtitle_style(const void* session, uint64_t clip, const QuercusSubtitleStyle* style);
 bool quercus_editor_set_track_audio_effect_enabled(const void* session, uint64_t track, int32_t index, bool enabled);
 bool quercus_editor_set_track_audio_effect_param(const void* session, uint64_t track, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
@@ -1336,6 +1338,8 @@ bool quercus_ofx_curveset_push_point(const void* set, int32_t curve, QuercusOfxC
 void quercus_ofx_curveset_release(const void* set);
 int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+bool quercus_ofx_dialog_bind(void);
+bool quercus_ofx_dialog_pump(void);
 int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, QuercusMessage* buf);
 int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 bool quercus_ofx_gl_acquire(void);
@@ -1544,8 +1548,6 @@ bool quercus_render_manager_set_graph_snapshot(const void* project, uint64_t rev
 bool quercus_render_manager_set_inline_project(const void* project);
 void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, uint32_t fps);
 void quercus_render_manager_shutdown(void);
-int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
-int32_t quercus_render_preview_f32_or_fd(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity, uint64_t* info);
 void quercus_render_release_cached_decoders(void);
 bool quercus_render_swizzle_bgra8_to_rgba8(const uint8_t* src, uint8_t* dst, size_t pixel_count);
 bool quercus_render_textengine_add_font_data(const uint8_t* bytes, size_t len);
@@ -1625,9 +1627,9 @@ const void* quercus_task_take_video(uint64_t id);
 const void* quercus_task_take_waveform(uint64_t id);
 uint64_t quercus_task_thumbnail_render(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height);
 int32_t quercus_task_title(uint64_t id, uint8_t* buf, size_t buf_len);
-uint64_t quercus_task_video_render(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format);
-uint64_t quercus_task_video_render_playback(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, int64_t frame, int64_t distance, uint64_t generation);
-uint64_t quercus_task_video_render_track(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, int32_t pixel_format);
+uint64_t quercus_task_video_render(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, bool force_pq, bool share);
+uint64_t quercus_task_video_render_playback(const void* project, uint64_t viewer, Rational time, int32_t width, int32_t height, int32_t pixel_format, int64_t frame, int64_t distance, uint64_t generation, bool force_pq, bool share);
+uint64_t quercus_task_video_render_track(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, int32_t pixel_format, bool force_pq, bool share);
 bool quercus_task_wait(uint64_t id);
 uint64_t quercus_task_waveform_extract(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point);
 uint64_t quercus_task_waveform_prefix(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point, int32_t max_seconds);
@@ -1687,7 +1689,11 @@ bool quercus_undo_undo(void);
 void quercus_video_buffer_add_ref(const void* frame);
 size_t quercus_video_buffer_copy_bytes(const void* frame, uint8_t* dst, size_t capacity);
 bool quercus_video_buffer_info(const void* frame, VideoFrameInfo* out);
+bool quercus_video_buffer_is_pq(const void* frame);
 void quercus_video_buffer_release(const void* frame);
+#if defined(__linux__)
+bool quercus_video_buffer_take_fd(const void* frame, uint64_t* info);
+#endif
 const void* quercus_video_buffer_take_texture(void* frame, int32_t* width, int32_t* height);
 void quercus_waveform_add_ref(const void* waveform);
 bool quercus_waveform_info(const void* waveform, WaveformInfo* out);

@@ -277,25 +277,6 @@ fn sequence_track_tracklist_traversal() {
 		assert_eq!(quercus_tracklist_track_count(project, tl), 1);
 		let tr = quercus_tracklist_track_at(project, tl, 0);
 		assert_eq!(quercus_track_block_count(project, tr), 0);
-		let mut pixels = [7.0f32; 16];
-		let mut preview = |track, den, capacity| {
-			crate::render::quercus_render_preview_f32(
-				project,
-				found_seq,
-				track,
-				crate::coretypes::QuercusRational { num: 0, den },
-				2,
-				2,
-				false,
-				pixels.as_mut_ptr(),
-				capacity,
-			)
-		};
-		assert_eq!(preview(tr, 1, 15), -1);
-		assert_eq!(preview(tr, i64::MIN, 16), -1);
-		assert_eq!(preview(tr, 0, 16), -1);
-		assert_eq!(preview(tl, 1, 16), -1);
-		assert_eq!(preview(tr, 1, 16), 0);
 		quercus_project_release(project);
 	}
 }

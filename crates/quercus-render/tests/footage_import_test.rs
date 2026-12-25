@@ -435,6 +435,8 @@ fn montage_native_size_with_host_gpu_composites_the_clip() {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+		display_preview: false,
+		force_pq: false,
 	};
 
 	let texture =
@@ -520,6 +522,8 @@ fn c0024_4k_10bit_422_gpu_montage_benchmark() {
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
+		display_preview: false,
+		force_pq: false,
 	};
 	let mut total = time::Duration::ZERO;
 	let mut worst = time::Duration::ZERO;

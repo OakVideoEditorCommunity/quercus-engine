@@ -93,7 +93,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// `"handshake"`.
 pub const TYPE_HANDSHAKE: &str = "handshake";
@@ -876,6 +876,10 @@ pub struct BatchTicketSpec {
 	pub interactive: bool,
 	/// Playback may trade quality for latency.
 	pub draft: bool,
+	/// Transform an F32 result for display and record its transfer function.
+	pub display_preview: bool,
+	/// Force BT.2020 PQ for a mixed HDR camera wall.
+	pub force_pq: bool,
 	/// Ticket id (correlates with frame_ready / frame_failed).
 	pub ticket: i64,
 	/// Destination slot index in the worker->main output pool.

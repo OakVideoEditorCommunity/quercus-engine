@@ -323,6 +323,8 @@ fn video_params(frame: i64) -> VideoTicketParams {
 		footage: None,
 		montage: Vec::new(),
 		adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 	}
 }
 

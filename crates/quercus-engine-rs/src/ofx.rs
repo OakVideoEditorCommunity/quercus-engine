@@ -275,6 +275,8 @@ unsafe extern "C" {
 		point: QuercusOfxCurvePoint,
 	) -> bool;
 	fn quercus_ofx_curveset_delete_point(set: *const c_void, curve: i32, index: i32) -> bool;
+	fn quercus_ofx_dialog_bind() -> bool;
+	fn quercus_ofx_dialog_pump() -> bool;
 	fn quercus_ofx_curveset_clear_curve(set: *const c_void, curve: i32) -> bool;
 	fn quercus_ofx_curveset_evaluate(set: *const c_void, curve: i32, x: f64) -> f64;
 

@@ -19,6 +19,9 @@ unsafe extern "C" {
 	fn quercus_video_buffer_add_ref(frame: *const c_void);
 	fn quercus_video_buffer_release(frame: *const c_void);
 	fn quercus_video_buffer_info(frame: *const c_void, out: *mut VideoFrameInfo) -> bool;
+	fn quercus_video_buffer_is_pq(frame: *const c_void) -> bool;
+	#[cfg(target_os = "linux")]
+	fn quercus_video_buffer_take_fd(frame: *const c_void, info: *mut u64) -> bool;
 	fn quercus_video_buffer_copy_bytes(
 		frame: *const c_void,
 		dst: *mut u8,
@@ -113,6 +116,28 @@ impl VideoFrame {
 		unsafe { quercus_video_buffer_info(self.ptr, &mut info) }
 			.then_some(info)
 			.unwrap_or_default()
+	}
+
+	/// Returns whether the frame uses BT.2020 PQ rather than sRGB.
+	pub fn is_pq(&self) -> bool {
+		unsafe { quercus_video_buffer_is_pq(self.ptr) }
+	}
+
+	/// Takes the one-use Linux Vulkan OPAQUE_FD allocation, if present.
+	///
+	/// The caller owns the returned descriptor and its six metadata words.
+	/// Returns `None` for a CPU-backed frame or after a successful take.
+	#[cfg(target_os = "linux")]
+	pub fn take_fd(&self) -> Option<(std::os::fd::OwnedFd, [u64; 6])> {
+		use std::os::fd::{FromRawFd, OwnedFd};
+		let mut info = [0u64; 7];
+		if !unsafe { quercus_video_buffer_take_fd(self.ptr, info.as_mut_ptr()) } || info[6] == 0 {
+			return None;
+		}
+		let fd = unsafe { OwnedFd::from_raw_fd((info[6] - 1) as i32) };
+		let mut metadata = [0u64; 6];
+		metadata.copy_from_slice(&info[..6]);
+		Some((fd, metadata))
 	}
 
 	/// Copies the source bytes. F32 frames are native-endian RGBA; BGRA8 frames
@@ -225,7 +250,7 @@ mod tests {
 	}
 
 	#[test]
-	fn inline_video_frames_preserve_format_and_non_black_pixels() {
+	fn manager_video_frames_preserve_format_and_non_black_pixels() {
 		let _guard = crate::node::UNDO_SERIAL
 			.lock()
 			.unwrap_or_else(|e| e.into_inner());
@@ -249,21 +274,23 @@ mod tests {
 			.expect("video task");
 			assert!(task.wait(), "video render failed: {}", task.error());
 			let frame = task.take_video().expect("video frame");
-			assert_eq!(frame.info().origin, FrameOrigin::Cpu);
+			assert_eq!(frame.info().origin, FrameOrigin::Gpu);
 			assert_eq!(frame.info().pixel_format, pixel_format);
 			let expected_bytes = 16
-				* 12 * 4 * if pixel_format == VideoPixelFormat::F32Rgba {
-				4
-			} else {
-				1
-			};
+				* 12
+				* 4
+				* if pixel_format == VideoPixelFormat::F32Rgba {
+					4
+				} else {
+					1
+				};
 			assert_eq!(frame.bytes().len(), expected_bytes);
 			assert!(frame.f32_samples().iter().any(|sample| *sample > 0.01));
 		}
 		if was_initialized {
-			assert!(crate::render::manager_init(
-				crate::render::RenderBackend::Threads
-			));
+			assert!(crate::render::manager_is_initialized());
+		} else {
+			crate::render::manager_shutdown();
 		}
 		let _ = std::fs::remove_file(media);
 	}

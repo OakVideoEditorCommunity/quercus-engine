@@ -281,6 +281,8 @@ fn render_batch_wire_roundtrip() {
 			BatchTicketSpec {
 				interactive: true,
 				draft: false,
+				display_preview: false,
+				force_pq: false,
 				ticket: 41,
 				slot: 0,
 				time_num: 3,
@@ -299,6 +301,8 @@ fn render_batch_wire_roundtrip() {
 			BatchTicketSpec {
 				interactive: false,
 				draft: false,
+				display_preview: false,
+				force_pq: false,
 				ticket: 42,
 				slot: 1,
 				time_num: 4,

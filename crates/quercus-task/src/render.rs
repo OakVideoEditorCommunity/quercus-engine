@@ -824,6 +824,8 @@ impl RenderTask {
 				footage: Some((filename, 0)),
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 			}),
 			// Sequence viewer: the montage is resolved without the lock.
 			None => {
@@ -841,6 +843,8 @@ impl RenderTask {
 					footage: None,
 					montage,
 					adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 				})
 			}
 		}

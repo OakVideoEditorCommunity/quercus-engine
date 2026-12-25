@@ -121,6 +121,8 @@ fn main() {
 				footage: None,
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+				display_preview: false,
+				force_pq: false,
 			}),
 			audio: None,
 			// Never invoked on the process backend (workers render from the

@@ -132,6 +132,8 @@ fn params(time: Rational, footage: Option<(String, i32)>) -> Arc<VideoTicketPara
 		footage,
 		montage: Vec::new(),
 		adjustments: Vec::new(),
+		display_preview: false,
+		force_pq: false,
 	})
 }
 
@@ -624,6 +626,8 @@ fn submit_audio(
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: Some(audio),
 		// Never invoked on the process backend (the worker renders audio
@@ -879,6 +883,8 @@ fn oversized_audio_ticket_is_refused_by_process_backend() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: Some(audio),
 		produce: Arc::new(|_, _| {
@@ -951,6 +957,8 @@ fn f32_ticket_gets_f32_slot_and_bgra8_stays_bgra8() {
 				footage: None,
 				montage: Vec::new(),
 				adjustments: Vec::new(),
+				display_preview: false,
+				force_pq: false,
 			}),
 			audio: None,
 			produce: Arc::new(|_, _| {
@@ -1117,6 +1125,8 @@ fn post_graph_job(
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: None,
 		produce: Arc::new(|_, _| {
@@ -1412,6 +1422,8 @@ fn audio_tickets_with_track_buses_match_inline_rendering() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: Some(Arc::new(audio_params)),
 		produce: Arc::new(|_, _| {
@@ -1619,6 +1631,8 @@ fn real_worker_renders_explicit_sidechain_ducking_matching_inline() {
 			footage: None,
 			montage: Vec::new(),
 			adjustments: Vec::new(),
+			display_preview: false,
+			force_pq: false,
 		}),
 		audio: Some(Arc::new(audio_params)),
 		produce: Arc::new(|_, _| {

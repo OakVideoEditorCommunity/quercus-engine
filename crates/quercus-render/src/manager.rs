@@ -169,32 +169,47 @@ impl RenderManager {
 		}
 		let backend = BackendKind::from_user_config();
 		let producer: crate::ticket::Producer = Arc::new(|time, params| {
-			// M16 S1 graph mode on the INLINE (test) backend: when the
-			// ticket names a viewer of the snapshotted project, evaluate
-			// the node graph (the same path the quercus-worker pool runs in
-			// the process backend) instead of the montage shortcut — the
-			// preview must show the node graph, not the decoded-only
-			// montage.
-			if params.viewer != 0 && !params.project.is_empty() {
-				if let Some(m) = manager::RenderManager::global() {
-					if let Some((uuid, project)) = m.inline_graph() {
-						if uuid == params.project {
-							if let Some(viewer_id) = id::NodeId::from_identity(params.viewer) {
-								if let Ok(texture) = eval::render_graph_ticket(
-									&project,
-									viewer_id,
-									time,
-									params.render_size(),
-									eval::interactive_intent(),
-								)? {
-									return Ok(crate::ticket::TicketPayload::Video(texture));
+			let produce = || {
+				// M16 S1 graph mode on the INLINE (test) backend: when the
+				// ticket names a viewer of the snapshotted project, evaluate
+				// the node graph (the same path the quercus-worker pool runs in
+				// the process backend) instead of the montage shortcut — the
+				// preview must show the node graph, not the decoded-only
+				// montage.
+				if params.viewer != 0 && !params.project.is_empty() {
+					if let Some(m) = manager::RenderManager::global() {
+						if let Some((uuid, project)) = m.inline_graph() {
+							if uuid == params.project {
+								if let Some(viewer_id) = id::NodeId::from_identity(params.viewer) {
+									if let Ok(texture) = eval::render_graph_ticket(
+										&project,
+										viewer_id,
+										time,
+										params.render_size(),
+										eval::interactive_intent(),
+									)? {
+										return Ok(crate::ticket::TicketPayload::Video(texture));
+									}
 								}
 							}
 						}
 					}
 				}
+				eval::render_produced_frame(time, params).map(crate::ticket::TicketPayload::Video)
+			};
+			if !params.display_preview {
+				return produce();
 			}
-			eval::render_produced_frame(time, params).map(crate::ticket::TicketPayload::Video)
+			let (result, hdr) = eval::preview_light(produce);
+			let is_pq = quercus_core::color::pipeline_working_space()
+				== quercus_core::colormath::WorkingColorSpace::AcesCg
+				&& (hdr || params.force_pq);
+			result.map(|payload| match payload {
+				crate::ticket::TicketPayload::Video(texture) => {
+					crate::ticket::TicketPayload::VideoPreview { texture, is_pq }
+				}
+				other => other,
+			})
 		});
 		let (dispatch, audio_dispatch, audio_fallback, process_pool, pipeline, ofx_host): (
 			Arc<dyn JobDispatch>,
