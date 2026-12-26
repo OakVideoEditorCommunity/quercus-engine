@@ -155,6 +155,17 @@ mod tests {
 				assert_eq!(unsafe { value.assume_init() }, *reference);
 			}
 		}
+		if !pq {
+			let mut bgra = vec![std::mem::MaybeUninit::new(0u8); actual.len()];
+			ctx.read_display_bgra8(dst_token, size, &mut bgra).unwrap();
+			for (packed, rgba) in bgra.chunks_exact(4).zip(actual.chunks_exact(4)) {
+				for (byte, value) in packed.iter().zip([rgba[2], rgba[1], rgba[0], 1.0]) {
+					let expected = (value.clamp(0., 1.) * 255.).round() as u8;
+					// SAFETY: initialized above and the readback succeeded.
+					assert!(unsafe { byte.assume_init() }.abs_diff(expected) <= 1);
+				}
+			}
+		}
 		// SAFETY: initialized sentry lies outside the destination slice.
 		assert_eq!(unsafe { sentinel[0].assume_init() }, -42.0);
 		assert_eq!(actual.len(), expected.len());

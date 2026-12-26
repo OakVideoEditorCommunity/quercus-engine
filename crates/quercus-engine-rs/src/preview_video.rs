@@ -22,6 +22,12 @@ unsafe extern "C" {
 	fn quercus_video_buffer_is_pq(frame: *const c_void) -> bool;
 	#[cfg(target_os = "linux")]
 	fn quercus_video_buffer_take_fd(frame: *const c_void, info: *mut u64) -> bool;
+	#[allow(dead_code)]
+	fn quercus_video_buffer_copy_sdr_bgra(
+		frame: *const c_void,
+		dst: *mut u8,
+		capacity: usize,
+	) -> usize;
 	fn quercus_video_buffer_copy_bytes(
 		frame: *const c_void,
 		dst: *mut u8,

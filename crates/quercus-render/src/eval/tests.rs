@@ -5510,6 +5510,39 @@ fn quercus_perf_footage_decode_logs_and_reuses_sessions() {
 }
 
 #[test]
+fn audio_cache_pressure_preserves_video_sessions_and_release_clears_both() {
+	let _guard = ENV_TEST_LOCK.lock().unwrap();
+	let dir = std::env::temp_dir().join(format!("quercus_av_pool_{}", std::process::id()));
+	std::fs::create_dir_all(&dir).unwrap();
+	let video = dir.join("video.mp4");
+	quercus_codec::testmedia::write_test_clip_solid(&video, 64, 64, 10, 10, [0.9, 0.1, 0.1, 1.0])
+		.unwrap();
+	let first = open_decoder(&video.to_string_lossy(), 0).unwrap();
+	for index in 0..=MAX_CACHED_DECODERS {
+		let path = dir.join(format!("{index}.wav"));
+		write_pcm_f32_wav(&path, 48_000, 2, &[0.0; 4096]);
+		let name = path.to_string_lossy();
+		let audio = open_cached_decoder(&AUDIO_DECODERS, &name, 0).unwrap();
+		assert!(Arc::ptr_eq(
+			&audio,
+			&open_cached_decoder(&AUDIO_DECODERS, &name, 0).unwrap()
+		));
+	}
+	assert!(Arc::ptr_eq(
+		&first,
+		&open_decoder(&video.to_string_lossy(), 0).unwrap()
+	));
+	drop(first);
+	release_cached_decoders();
+	assert!(
+		lock_decoders(&AUDIO_DECODERS)
+			.keys()
+			.all(|(path, _)| !std::path::Path::new(path).starts_with(&dir))
+	);
+	std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn release_cached_decoders_reopens_media_and_preserves_active_references() {
 	let _guard = ENV_TEST_LOCK.lock().unwrap();
 	let path = std::env::temp_dir().join(format!("quercus_release_{}.mp4", std::process::id()));

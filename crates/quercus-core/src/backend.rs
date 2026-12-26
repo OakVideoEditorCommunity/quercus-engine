@@ -2944,20 +2944,73 @@ impl GpuContext {
 		size: (i32, i32),
 		dst: &mut [std::mem::MaybeUninit<f32>],
 	) -> Result<()> {
+		// SAFETY: identical writable storage, with no initialization requirement.
+		let bytes = unsafe {
+			std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), std::mem::size_of_val(dst))
+		};
+		self.read_display_bytes(token, size, bytes, TextureFormat::Rgba32Float, 16)
+	}
+
+	/// Quantize an already display-encoded SDR texture for an opaque desktop
+	/// surface. Swizzle before transfer, so only four bytes per pixel cross
+	/// the device boundary. This pass does not apply another transfer curve.
+	pub fn read_display_bgra8(
+		&self,
+		token: u64,
+		size: (i32, i32),
+		dst: &mut [std::mem::MaybeUninit<u8>],
+	) -> Result<()> {
+		let (w, h) = size;
+		{
+			let textures = lock(&self.textures);
+			let src = textures.get(&token).ok_or(Error::NotFound)?;
+			if src.format != TextureFormat::Rgba32Float || (src.width as i32, src.height as i32) != size {
+				return Err(Error::Invalid);
+			}
+		}
+		let format = TextureFormat::Rgba8Unorm;
+		let program = self.compile_shader_pass_format(
+			"quercus-preview-bgra8",
+			r#"
+@group(0) @binding(1) var src: texture_2d<f32>;
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(src, vec2<i32>(position.xy), 0).bgr, 1.0);
+}
+"#,
+			1, false, false, format,
+		)?;
+		let packed = self.create_texture_format(
+			w, h, 1, format, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+		)?;
+		let result = self.run_shader_pass(&program, &[], &[token], packed)
+			.and_then(|()| self.read_display_bytes(packed, size, dst, format, 4));
+		self.destroy_texture(packed);
+		result
+	}
+
+	fn read_display_bytes(
+		&self,
+		token: u64,
+		size: (i32, i32),
+		dst: &mut [std::mem::MaybeUninit<u8>],
+		format: TextureFormat,
+		pixel_bytes: usize,
+	) -> Result<()> {
 		let entry = lock(&self.textures)
 			.get(&token)
 			.cloned()
 			.ok_or(Error::NotFound)?;
 		let (w, h) = (entry.width as usize, entry.height as usize);
 		if self.device_lost()
-			|| entry.format != TextureFormat::Rgba32Float
+			|| entry.format != format
 			|| size != (w as i32, h as i32)
-			|| dst.len() != w * h * 4
+			|| dst.len() != w * h * pixel_bytes
 		{
 			return Err(Error::Failed("incompatible display readback".into()));
 		}
 		let _external = self.external_lock.lock().unwrap_or_else(|e| e.into_inner());
-		let stride = w * 16;
+		let stride = w * pixel_bytes;
 		let padded = (stride + 255) & !255;
 		let bytes = (padded * h) as u64;
 		let mut slot = lock(&self.preview_readback);
@@ -2980,7 +3033,7 @@ impl GpuContext {
 		let row = if padded == stride { stride * h } else { stride };
 		for (src, out) in mapped
 			.chunks_exact(chunk)
-			.zip(dst.chunks_exact_mut(row / 4))
+			.zip(dst.chunks_exact_mut(row))
 		{
 			// SAFETY: mapped storage is disjoint from the caller's exclusive slice.
 			// Each output segment holds row bytes, with row <= chunk.

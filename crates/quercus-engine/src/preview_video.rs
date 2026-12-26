@@ -72,6 +72,9 @@ pub struct VideoBufferData {
 	pub origin: FrameOrigin,
 	pub pixel_format: VideoPixelFormat,
 	pub bytes: Vec<u8>,
+	// Keep the display texture leased until the playback client supplies its
+	// output buffer. Avoid staging two additional full-frame CPU allocations.
+	playback_display: Option<texture::Texture>,
 	/// Optional zero-copy presentation texture. When present the bytes are
 	/// empty and the host should sample this texture directly instead of
 	/// copying pixels.
@@ -127,7 +130,7 @@ impl VideoBufferData {
 	}
 
 	fn cpu_byte_count(&self) -> usize {
-		if self.bytes.is_empty() && self.gpu_texture.is_some() {
+		if self.bytes.is_empty() && (self.gpu_texture.is_some() || self.playback_display.is_some()) {
 			return self.width.max(0) as usize * self.height.max(0) as usize * 16;
 		}
 		self.bytes.len()
@@ -332,6 +335,29 @@ pub unsafe extern "C" fn quercus_video_buffer_copy_bytes(
 	if dst.is_null() || dst_capacity < required {
 		return 0;
 	}
+	if let Some(texture::Texture::Gpu { ctx, token, .. }) = &frame.data.playback_display {
+		let Some(gpu) = ctx.as_any().and_then(|any| any.downcast_ref::<backend::GpuContext>()) else {
+			return 0;
+		};
+		let size = (frame.data.width, frame.data.height);
+		let count = required / 4;
+		if dst.cast::<f32>().is_aligned() {
+			// SAFETY: the caller provides required writable bytes. No initialized
+			// float values are assumed, and the alignment was checked above.
+			let out = unsafe {
+				std::slice::from_raw_parts_mut(dst.cast::<std::mem::MaybeUninit<f32>>(), count)
+			};
+			return if gpu.read_display_f32(*token, size, out).is_ok() { required } else { 0 };
+		}
+		// The byte-oriented ABI also accepts unaligned destinations.
+		let mut tmp = vec![std::mem::MaybeUninit::<f32>::uninit(); count];
+		if gpu.read_display_f32(*token, size, &mut tmp).is_err() {
+			return 0;
+		}
+		// SAFETY: the successful read initialized all required bytes.
+		unsafe { ptr::copy_nonoverlapping(tmp.as_ptr().cast::<u8>(), dst, required) };
+		return required;
+	}
 	frame
 		.data
 		.with_cpu_bytes(|bytes| unsafe {
@@ -339,6 +365,38 @@ pub unsafe extern "C" fn quercus_video_buffer_copy_bytes(
 			bytes.len()
 		})
 		.unwrap_or(0)
+}
+
+/// Copy an SDR GPU playback frame as opaque BGRA8. Returns zero if the
+/// caller should use the normal float path (including HDR and CPU frames).
+///
+/// # Safety
+/// The frame must be live, and dst writable for capacity bytes or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_video_buffer_copy_sdr_bgra(
+	frame: *const VideoBufferHandle,
+	dst: *mut u8,
+	capacity: usize,
+) -> usize {
+	let Some(frame) = (unsafe { frame.as_ref() }) else { return 0 };
+	let data = &frame.data;
+	let Some(texture::Texture::Gpu { ctx, token, .. }) = &data.playback_display else {
+		return 0;
+	};
+	let Some(gpu) = ctx.as_any().and_then(|any| any.downcast_ref::<backend::GpuContext>()) else {
+		return 0;
+	};
+	let required = data.cpu_byte_count() / 4;
+	if data.is_pq || dst.is_null() || capacity < required {
+		return 0;
+	}
+	// SAFETY: validated capacity; the output need not be initialized.
+	let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), required) };
+	if gpu.read_display_bgra8(*token, (data.width, data.height), out).is_ok() {
+		required
+	} else {
+		0
+	}
 }
 
 /// Clone the frame's optional zero-copy presentation texture and return it as
@@ -426,6 +484,7 @@ fn video_from_f32_samples(
 		origin,
 		pixel_format,
 		bytes,
+		playback_display: None,
 		gpu_texture: None,
 		gpu_context: None,
 		cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -481,6 +540,7 @@ fn display_frame(
 	pixel_format: VideoPixelFormat,
 	is_pq: bool,
 	share: bool,
+	playback: bool,
 ) -> Result<VideoBufferData, String> {
 	let working = quercus_core::color::pipeline_working_space();
 	if !share && !HOST_DISPLAY_TRANSFORM_REQUIRED.load(std::sync::atomic::Ordering::Acquire) {
@@ -520,6 +580,7 @@ fn display_frame(
 					origin: FrameOrigin::Gpu,
 					pixel_format,
 					bytes: Vec::new(),
+					playback_display: None,
 					gpu_texture: None,
 					gpu_context: None,
 					cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -531,6 +592,23 @@ fn display_frame(
 			}
 		}
 		let (width, height) = display.size();
+		if playback && pixel_format == VideoPixelFormat::F32Rgba {
+			return Ok(VideoBufferData {
+				width,
+				height,
+				linesize: width * 16,
+				origin,
+				pixel_format,
+				bytes: Vec::new(),
+				playback_display: Some(display),
+				gpu_texture: None,
+				gpu_context: None,
+				cpu_bytes: Default::default(),
+				is_pq,
+				#[cfg(target_os = "linux")]
+				external: Default::default(),
+			});
+		}
 		let mut samples =
 			vec![std::mem::MaybeUninit::<f32>::new(0.0); width as usize * height as usize * 4];
 		if gpu
@@ -616,6 +694,7 @@ fn frame_from_gpu_texture(
 		origin: FrameOrigin::Gpu,
 		pixel_format: VideoPixelFormat::F32Rgba,
 		bytes: Vec::new(),
+		playback_display: None,
 		gpu_texture: Some(texture),
 		gpu_context: Some(gpu_context),
 		cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -680,6 +759,7 @@ fn frame_from_shared(
 			origin: FrameOrigin::SharedMemory,
 			pixel_format,
 			bytes: packed,
+			playback_display: None,
 			gpu_texture: None,
 			gpu_context: None,
 			cpu_bytes: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -792,7 +872,7 @@ pub(crate) fn render_video(
 		let is_pq = quercus_core::color::pipeline_working_space()
 			== quercus_core::colormath::WorkingColorSpace::AcesCg
 			&& (hdr || force_pq);
-		return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share);
+		return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share, playback.is_some());
 	}
 	if let Some(id) = track {
 		let temporal =
@@ -807,7 +887,7 @@ pub(crate) fn render_video(
 			let is_pq = quercus_core::color::pipeline_working_space()
 				== quercus_core::colormath::WorkingColorSpace::AcesCg
 				&& (hdr || force_pq);
-			return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share);
+			return display_frame(texture, FrameOrigin::Cpu, pixel_format, is_pq, share, playback.is_some());
 		}
 	}
 	if let Some(manager) = RenderManager::global() {
@@ -891,10 +971,10 @@ pub(crate) fn render_video(
 			.ok_or("video ticket produced no result")?;
 		return match result {
 			Ok(TicketPayload::VideoPreview { texture, is_pq }) => {
-				display_frame(texture, FrameOrigin::Gpu, pixel_format, is_pq, share)
+				display_frame(texture, FrameOrigin::Gpu, pixel_format, is_pq, share, playback.is_some())
 			}
 			Ok(TicketPayload::Video(texture)) => {
-				display_frame(texture, FrameOrigin::Gpu, pixel_format, force_pq, share)
+				display_frame(texture, FrameOrigin::Gpu, pixel_format, force_pq, share, playback.is_some())
 			}
 			Ok(TicketPayload::ShmFrame(frame)) => {
 				let converted = frame_from_shared(&frame, pixel_format).map(|mut data| {

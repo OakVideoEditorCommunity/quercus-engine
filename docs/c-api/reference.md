@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `40d8a12a8e50310ec2d00e61820c9d8854b2cd00fbca339f783b9b3b110c9bf0` |
-| Header lines | 1709 |
-| Functions | 828 |
+| Header SHA-256 | `b2ba275d65a5f13e6f48b9044a723562d11c2149fe11d9823a4f9a677fdbcc29` |
+| Header lines | 1710 |
+| Functions | 829 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -65,8 +65,8 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
-| [`video`](#module-video) | 7 |
-| **Total** | **828** |
+| [`video`](#module-video) | 8 |
+| **Total** | **829** |
 
 ## Enums (16)
 
@@ -4921,7 +4921,7 @@ int32_t quercus_folder_child_count(const void* project, uint64_t id);
 uint64_t quercus_folder_create(const void* project, uint64_t parent, const uint8_t* name, size_t name_len);
 ```
 <a id="module-video"></a>
-## Module: `video` (7 functions)
+## Module: `video` (8 functions)
 
 ### `quercus_video_buffer_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4930,6 +4930,10 @@ void quercus_video_buffer_add_ref(const void* frame);
 ### `quercus_video_buffer_copy_bytes` — Copies the source bytes. F32 frames are native-endian RGBA; BGRA8 frames are packed blue/green/red/alpha bytes with `linesize` bytes per row.
 ```c
 size_t quercus_video_buffer_copy_bytes(const void* frame, uint8_t* dst, size_t capacity);
+```
+### `quercus_video_buffer_copy_sdr_bgra` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_video_buffer_copy_sdr_bgra(const void* frame, uint8_t* dst, size_t capacity);
 ```
 ### `quercus_video_buffer_info` — Returns geometry, origin and pixel layout.
 ```c
@@ -4957,6 +4961,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 751 | 828 |
-| Functions (neutral fallback) | 77 | 828 |
+| Functions (Rust SDK summary) | 751 | 829 |
+| Functions (neutral fallback) | 78 | 829 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

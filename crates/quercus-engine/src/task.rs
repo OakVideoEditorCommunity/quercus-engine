@@ -1554,7 +1554,14 @@ mod tests {
 			let decode_after = pipeline.decode_service().stats();
 			assert!(after.posted > before.posted);
 			assert!(after.executed > before.executed);
-			assert!(decode_after.prefetches > decode_before.prefetches);
+			// Display previews decode inline to preserve source HDR metadata.
+			assert_eq!(decode_after.prefetches, decode_before.prefetches);
+			let mut unaligned = vec![0u8; info.byte_count + 1];
+			assert_eq!(
+				quercus_video_buffer_copy_bytes(frame, unaligned[1..].as_mut_ptr(), info.byte_count),
+				info.byte_count
+			);
+			assert_eq!(&unaligned[1..], pixels.as_slice());
 			quercus_video_buffer_release(frame);
 			quercus_task_release(task);
 			let pq_task = quercus_task_video_render_playback(

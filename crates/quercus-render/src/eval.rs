@@ -923,11 +923,14 @@ pub fn render_produced_frame(
 /// session pins an FFmpeg context plus up to two native decoded frames
 /// (~50 MB at 4K) — before the cap, scrubbing a footage bin grew the
 /// map without bound.
-static DECODERS: std::sync::OnceLock<
-	std::sync::Mutex<
-		std::collections::HashMap<(String, i32), (Arc<dyn quercus_codec::decoder::Decoder>, u64)>,
-	>,
-> = std::sync::OnceLock::new();
+static DECODERS: DecoderCache = std::sync::OnceLock::new();
+
+// A/V playback interleaves audio chunks with video frames. Audio streams
+// must not evict hardware sessions (four linked clips need eight streams).
+static AUDIO_DECODERS: DecoderCache = std::sync::OnceLock::new();
+type DecoderMap =
+	std::collections::HashMap<(String, i32), (Arc<dyn quercus_codec::decoder::Decoder>, u64)>;
+type DecoderCache = std::sync::OnceLock<std::sync::Mutex<DecoderMap>>;
 
 // Scoped to synchronous graph traversal, including nested effect samples.
 // None keeps existing exports and non-preview callers byte-compatible.
@@ -1124,11 +1127,12 @@ fn time_key(t: &Rational) -> (i64, i64) {
 	(t.numerator(), t.denominator())
 }
 
-fn decoders() -> std::sync::MutexGuard<
-	'static,
-	std::collections::HashMap<(String, i32), (Arc<dyn quercus_codec::decoder::Decoder>, u64)>,
-> {
-	DECODERS
+fn decoders() -> std::sync::MutexGuard<'static, DecoderMap> {
+	lock_decoders(&DECODERS)
+}
+
+fn lock_decoders(cache: &DecoderCache) -> std::sync::MutexGuard<'_, DecoderMap> {
+	cache
 		.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
@@ -1143,8 +1147,10 @@ pub fn release_cached_decoders() {
 	// Close FFmpeg handles outside the cache mutex.
 	let frames = std::mem::take(&mut *decoded_frames());
 	let retired = std::mem::take(&mut *decoders());
+	let audio = std::mem::take(&mut *lock_decoders(&AUDIO_DECODERS));
 	drop(frames);
 	drop(retired);
+	drop(audio);
 }
 
 /// Pick the victim to evict under the LRU cap: the least-recently-used
@@ -1190,13 +1196,21 @@ fn open_decoder(
 	filename: &str,
 	stream_index: i32,
 ) -> Result<Arc<dyn quercus_codec::decoder::Decoder>> {
+	open_cached_decoder(&DECODERS, filename, stream_index)
+}
+
+fn open_cached_decoder(
+	pool: &DecoderCache,
+	filename: &str,
+	stream_index: i32,
+) -> Result<Arc<dyn quercus_codec::decoder::Decoder>> {
 	let key = (filename.to_string(), stream_index);
 	let tick = DECODER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	if std::env::var_os("QUERCUS_PERF").is_some() {
 		eprintln!("[open] {:?} s{} (request)", filename, stream_index);
 	}
 	{
-		let mut cache = decoders();
+		let mut cache = lock_decoders(pool);
 		if let Some((d, t)) = cache.get_mut(&key) {
 			*t = tick;
 			if std::env::var_os("QUERCUS_PERF").is_some() {
@@ -1222,7 +1236,7 @@ fn open_decoder(
 			.map_err(|e| Error::Failed(format!("footage decode open: {e:?}")))?;
 		decoder
 	};
-	let mut cache = decoders();
+	let mut cache = lock_decoders(pool);
 	// LRU eviction: hardware-first (free the GPU memory a full cache of
 	// hardware sessions pins — the scarcity that breaks the next open);
 	// the victim is dropped here, but an in-flight render holds its own

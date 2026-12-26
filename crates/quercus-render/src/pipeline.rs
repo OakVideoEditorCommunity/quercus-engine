@@ -143,6 +143,12 @@ fn playback_decode_requests(
 	params: &ticket::VideoTicketParams,
 	time: Rational,
 ) -> Vec<DecodeRequest> {
+	// preview_light tracks HDR provenance on the render thread. Its footage
+	// reads bypass DecodeService, so speculative service requests would
+	// decode every camera twice and retain unused 4K surfaces.
+	if params.display_preview {
+		return Vec::new();
+	}
 	let size = params.render_size();
 	if size.0 <= 0 || size.1 <= 0 {
 		return Vec::new();

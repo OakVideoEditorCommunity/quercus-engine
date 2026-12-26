@@ -499,6 +499,9 @@ fn playback_decode_requests_mirror_montage_times() {
 			display_preview: false,
 			force_pq: false,
 	};
+	let mut preview = params.clone();
+	preview.display_preview = true;
+	assert!(playback_decode_requests(&preview, Rational::new(5, 10)).is_empty());
 	let requests = playback_decode_requests(&params, Rational::new(5, 10));
 	assert_eq!(requests.len(), 1, "only the covering clip is prefetched");
 	assert_eq!(requests[0].filename, "covered.mp4");

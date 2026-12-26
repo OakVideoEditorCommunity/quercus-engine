@@ -775,7 +775,7 @@ fn mix_clip_into(
 	);
 	let channels_usize = channels;
 	let mut buf = vec![0.0f32; frames * channels_usize];
-	let decoder = open_decoder(&clip.filename, clip.stream_index)?;
+	let decoder = open_cached_decoder(&AUDIO_DECODERS, &clip.filename, clip.stream_index)?;
 	let range = TimeRange::new(media_start, media_end);
 	let decode_slice = &mut buf[leading_silence_frames * channels_usize..];
 	// Decode the native layout first. Asking the decoder for stereo here
