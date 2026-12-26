@@ -2204,3 +2204,252 @@ fn audio_frame_position_rejects_extreme_timestamp_arithmetic() {
 	assert!(audio_frame_position(i64::MAX, 100, 50).is_err());
 	assert!(audio_frame_position(0, i64::MIN, 1).is_err());
 }
+
+/// Encode a single solid `width`x`height` PNG image into raw encoded packet bytes.
+fn encode_png_bytes(width: u32, height: u32) -> Vec<u8> {
+	let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PNG).expect("png encoder");
+	let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+		.encoder()
+		.video()
+		.expect("png video encoder");
+	enc.set_width(width);
+	enc.set_height(height);
+	enc.set_format(Pixel::RGB24);
+	enc.set_time_base(FfRational(1, 1));
+	let mut opened = enc.open_as(codec).expect("open png encoder");
+
+	let mut frame = ffmpeg::frame::Video::new(Pixel::RGB24, width, height);
+	frame.set_pts(Some(0));
+	frame.data_mut(0).fill(128);
+	opened.send_frame(&frame).expect("send png frame");
+	opened.send_eof().expect("png eof");
+
+	let mut pkt = ffmpeg::Packet::empty();
+	opened.receive_packet(&mut pkt).expect("receive png packet");
+	pkt.data().expect("png packet bytes").to_vec()
+}
+
+/// Mux an MP4 container with optional audio (`PCM_S16LE`), optional real video
+/// (`MPEG2VIDEO` 64x64), and an embedded `AV_DISPOSITION_ATTACHED_PIC` PNG
+/// stream (32x32) added either first or last.
+fn write_mp4_with_attached_pic(
+	path: &std::path::Path,
+	include_audio: bool,
+	include_video: bool,
+	attached_pic_first: bool,
+	png_bytes: &[u8],
+) {
+	let mut output = ffmpeg::format::output(path).expect("output mp4");
+
+	let add_pic = |output: &mut ffmpeg::format::context::Output| -> usize {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PNG).expect("png codec");
+		let mut stream = output.add_stream(codec).expect("add pic stream");
+		let idx = stream.index();
+		unsafe {
+			let s = stream.as_mut_ptr();
+			(*s).disposition |= sys::AV_DISPOSITION_ATTACHED_PIC as i32;
+			let par = (*s).codecpar;
+			(*par).codec_type = sys::AVMediaType::AVMEDIA_TYPE_VIDEO;
+			(*par).codec_id = sys::AVCodecID::AV_CODEC_ID_PNG;
+			(*par).width = 32;
+			(*par).height = 32;
+			(*par).format = sys::AVPixelFormat::AV_PIX_FMT_RGB24 as i32;
+		}
+		stream.set_time_base(FfRational(1, 90_000));
+		idx
+	};
+
+	let mut pic_idx = None;
+	if attached_pic_first {
+		pic_idx = Some(add_pic(&mut output));
+	}
+
+	let audio_stream_idx = if include_audio {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PCM_S16LE).expect("pcm_s16le");
+		let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+			.encoder()
+			.audio()
+			.expect("pcm encoder");
+		enc.set_rate(48_000);
+		enc.set_format(ffmpeg::format::Sample::I16(
+			ffmpeg::format::sample::Type::Packed,
+		));
+		enc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
+		enc.set_time_base(FfRational(1, 48_000));
+		let opened = enc.open_as(codec).expect("open pcm");
+		let mut stream = output.add_stream(codec).expect("add audio stream");
+		stream.set_parameters(&opened);
+		stream.set_time_base(FfRational(1, 48_000));
+		Some((stream.index(), opened))
+	} else {
+		None
+	};
+
+	let video_stream_idx = if include_video {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MPEG2VIDEO).expect("mpeg2video");
+		let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+			.encoder()
+			.video()
+			.expect("mpeg2 encoder");
+		enc.set_width(64);
+		enc.set_height(64);
+		enc.set_format(Pixel::YUV420P);
+		enc.set_time_base(FfRational(1, 10));
+		enc.set_frame_rate(Some(FfRational(10, 1)));
+		let opened = enc.open_as(codec).expect("open mpeg2");
+		let mut stream = output.add_stream(codec).expect("add video stream");
+		stream.set_parameters(&opened);
+		stream.set_time_base(FfRational(1, 10));
+		Some((stream.index(), opened))
+	} else {
+		None
+	};
+
+	if !attached_pic_first {
+		pic_idx = Some(add_pic(&mut output));
+	}
+
+	output.write_header().expect("write mp4 header");
+
+	if let Some(idx) = pic_idx {
+		let mut pkt = ffmpeg::Packet::copy(png_bytes);
+		pkt.set_stream(idx);
+		pkt.set_pts(Some(0));
+		pkt.set_dts(Some(0));
+		pkt.set_flags(ffmpeg::packet::Flags::KEY);
+		pkt.write_interleaved(&mut output)
+			.expect("write attached pic packet");
+	}
+
+	if let Some((idx, mut opened)) = video_stream_idx {
+		let dst_tb = stream_time_base_after_header(&output, idx).expect("video tb");
+		for i in 0..4i64 {
+			let mut frame = ffmpeg::frame::Video::new(Pixel::YUV420P, 64, 64);
+			frame.set_pts(Some(i));
+			frame.data_mut(0).fill(80);
+			frame.data_mut(1).fill(128);
+			frame.data_mut(2).fill(128);
+			opened.send_frame(&frame).expect("send video frame");
+			let mut pkt = ffmpeg::Packet::empty();
+			while opened.receive_packet(&mut pkt).is_ok() {
+				pkt.set_stream(idx);
+				pkt.rescale_ts(FfRational(1, 10), dst_tb);
+				pkt.write_interleaved(&mut output)
+					.expect("write video packet");
+			}
+		}
+		opened.send_eof().expect("video eof");
+		let mut pkt = ffmpeg::Packet::empty();
+		while opened.receive_packet(&mut pkt).is_ok() {
+			pkt.set_stream(idx);
+			pkt.rescale_ts(FfRational(1, 10), dst_tb);
+			pkt.write_interleaved(&mut output)
+				.expect("write flushed video packet");
+		}
+	}
+
+	if let Some((idx, mut opened)) = audio_stream_idx {
+		let dst_tb = stream_time_base_after_header(&output, idx).expect("audio tb");
+		let mut frame = ffmpeg::frame::Audio::new(
+			ffmpeg::format::Sample::I16(ffmpeg::format::sample::Type::Packed),
+			1024,
+			ffmpeg::ChannelLayout::STEREO,
+		);
+		frame.set_rate(48_000);
+		frame.set_pts(Some(0));
+		frame.data_mut(0).fill(0);
+		opened.send_frame(&frame).expect("send audio frame");
+		opened.send_eof().expect("audio eof");
+		let mut pkt = ffmpeg::Packet::empty();
+		while opened.receive_packet(&mut pkt).is_ok() {
+			pkt.set_stream(idx);
+			pkt.rescale_ts(FfRational(1, 48_000), dst_tb);
+			pkt.write_interleaved(&mut output)
+				.expect("write audio packet");
+		}
+	}
+
+	output.write_trailer().expect("write mp4 trailer");
+}
+
+#[test]
+fn probe_skips_attached_pic_preserves_video_stream_index_and_keeps_standalone_images() {
+	let _guard = crate::lock_tests();
+	let png_bytes = encode_png_bytes(32, 32);
+	let d = FFmpegDecoder::new();
+
+	// 1. Audio (stream 0) + real video 64x64 (stream 1) + attached_pic 32x32:
+	//    probe must ignore the attached picture, expose only the 64x64 video
+	//    with its non-zero container stream_index, and decode it cleanly.
+	let av_pic = temp_file("attached_pic_av", "mp4");
+	write_mp4_with_attached_pic(&av_pic, true, true, true, &png_bytes);
+	{
+		let input = mediaio::open_input(&av_pic.to_string_lossy(), None).expect("open av_pic");
+		let has_attached = (0..input.nb_streams()).any(|i| {
+			input.stream(i as usize).is_some_and(|s| unsafe {
+				((*s.as_ptr()).disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0
+			})
+		});
+		assert!(
+			has_attached,
+			"test fixture must contain an AV_DISPOSITION_ATTACHED_PIC stream"
+		);
+	}
+	let desc = d
+		.probe(&av_pic.to_string_lossy(), None)
+		.expect("probe av_pic");
+	assert_eq!(desc.video_stream_count(), 1);
+	assert_eq!(desc.audio_stream_count(), 1);
+	let video = desc.get_video_stream(0).expect("real video stream");
+	assert_eq!((video.width, video.height), (64, 64));
+	assert!(
+		video.stream_index > 0,
+		"expected non-zero container stream_index for real video, got {}",
+		video.stream_index
+	);
+	d.open(&clip_stream(&av_pic, video.stream_index))
+		.expect("open real video stream by container index");
+	let mut rp = video_params();
+	rp.time = Rational::new(0, 1);
+	let decoded = d
+		.retrieve_video_frame(&rp)
+		.expect("decode real video frame");
+	assert_eq!((decoded.width(), decoded.height()), (64, 64));
+	d.close().expect("close");
+	let _ = std::fs::remove_file(&av_pic);
+
+	// 2. Audio + attached_pic cover art only: must report 0 video streams.
+	let audio_cover = temp_file("attached_pic_audio_cover", "mp4");
+	write_mp4_with_attached_pic(&audio_cover, true, false, false, &png_bytes);
+	{
+		let input =
+			mediaio::open_input(&audio_cover.to_string_lossy(), None).expect("open audio_cover");
+		let has_attached = (0..input.nb_streams()).any(|i| {
+			input.stream(i as usize).is_some_and(|s| unsafe {
+				((*s.as_ptr()).disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0
+			})
+		});
+		assert!(
+			has_attached,
+			"audio cover fixture must contain an AV_DISPOSITION_ATTACHED_PIC stream"
+		);
+	}
+	let desc = d
+		.probe(&audio_cover.to_string_lossy(), None)
+		.expect("probe audio_cover");
+	assert_eq!(desc.video_stream_count(), 0);
+	assert_eq!(desc.audio_stream_count(), 1);
+	let _ = std::fs::remove_file(&audio_cover);
+
+	// 3. Standalone PNG image (no AV_DISPOSITION_ATTACHED_PIC flag): must still
+	//    probe as a 1-video-stream image.
+	let standalone_png = temp_file("standalone_still", "png");
+	std::fs::write(&standalone_png, &png_bytes).expect("write standalone png");
+	let desc = d
+		.probe(&standalone_png.to_string_lossy(), None)
+		.expect("probe standalone png");
+	assert_eq!(desc.video_stream_count(), 1);
+	let img = desc.get_video_stream(0).expect("standalone image stream");
+	assert_eq!((img.width, img.height), (32, 32));
+	let _ = std::fs::remove_file(&standalone_png);
+}

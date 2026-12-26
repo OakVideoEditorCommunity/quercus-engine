@@ -2915,6 +2915,14 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 		let raw = unsafe { params.as_ptr() };
 		match medium {
 			MediaType::Video => {
+				// Skip embedded cover art / thumbnail stills (e.g. camera
+				// thumbnails or audio album art) so they are not exposed as
+				// playable video streams.
+				// SAFETY: `stream` borrows a live `AVStream` from `input`.
+				let disposition = unsafe { (*stream.as_ptr()).disposition };
+				if (disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0 {
+					continue;
+				}
 				let pixel = pixel_from_raw(unsafe { (*raw).format });
 				let native = native_pixel_format(pixel);
 				let frame_rate = stream.avg_frame_rate();
