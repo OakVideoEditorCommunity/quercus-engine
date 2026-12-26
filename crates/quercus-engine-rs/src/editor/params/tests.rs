@@ -15,6 +15,50 @@ fn float(value: f64) -> NodeValue {
 }
 
 #[test]
+fn audio_keyframe_rejects_malformed_records_and_unknown_interpolation() {
+	use super::{KeyframeRaw, ValueRaw, audio_keyframe};
+
+	let key = KeyframeRaw {
+		time: Rational { num: 0, den: 1 },
+		value: ValueRaw {
+			has_pod: true,
+			pod: float(1.0),
+			..Default::default()
+		},
+		..Default::default()
+	};
+	assert!(audio_keyframe(key).is_some());
+	assert!(
+		audio_keyframe(KeyframeRaw {
+			interpolation: 3,
+			..key
+		})
+		.is_none()
+	);
+	assert!(
+		audio_keyframe(KeyframeRaw {
+			value: ValueRaw::default(),
+			..key
+		})
+		.is_none()
+	);
+	assert!(
+		audio_keyframe(KeyframeRaw {
+			time: Rational::NULL,
+			..key
+		})
+		.is_none()
+	);
+	assert!(
+		audio_keyframe(KeyframeRaw {
+			bezier_in_y: f64::NAN,
+			..key
+		})
+		.is_none()
+	);
+}
+
+#[test]
 fn metadata_and_keyframe_commands_roundtrip_through_native_snapshots() {
 	let _guard = crate::node::UNDO_SERIAL
 		.lock()

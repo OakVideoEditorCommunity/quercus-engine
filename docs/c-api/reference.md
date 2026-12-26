@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `6d99707426a33bea6298a5a4471069fb222a25e0848717c6da6cce59022fc5b8` |
-| Header lines | 1663 |
-| Functions | 787 |
+| Header SHA-256 | `38c43ffbac68852cf6e9be4d4d9f52964c91d7dbd6995e89267eb0092d4c709e` |
+| Header lines | 1664 |
+| Functions | 788 |
 | Modules | 26 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 118 |
+| [`editor`](#module-editor) | 119 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 13 |
 | [`sequence`](#module-sequence) | 11 |
@@ -65,7 +65,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`generator`](#module-generator) | 1 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **787** |
+| **Total** | **788** |
 
 ## Enums (16)
 
@@ -2030,7 +2030,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (118 functions)
+## Module: `editor` (119 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2091,6 +2091,10 @@ bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, 
 ### `quercus_editor_clip_audio_effect_sidechain_track` — Reads the explicit sidechain source track id of one clip audio effect entry.
 ```c
 bool quercus_editor_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t* out_track);
+```
+### `quercus_editor_clip_audio_keyframes_snapshot` — Snapshot base `audio_gain` (-1) or indexed Volume `volume_in` / Pan `panning_in`, including disabled effects. Invalid targets return null. Read parameter 0, element -1 (possibly empty), then release with `quercus_editor_params_release`.
+```c
+void* quercus_editor_clip_audio_keyframes_snapshot(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len);
 ```
 ### `quercus_editor_clip_audio_state` — Read the audio mix state and effect chain of one clip.
 ```c
@@ -4786,6 +4790,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 718 | 787 |
-| Functions (neutral fallback) | 69 | 787 |
+| Functions (Rust SDK summary) | 719 | 788 |
+| Functions (neutral fallback) | 69 | 788 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

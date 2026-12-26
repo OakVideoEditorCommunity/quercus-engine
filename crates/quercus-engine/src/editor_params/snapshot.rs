@@ -67,6 +67,51 @@ fn value(declared: ValueType, value: &NodeValue) -> ParamValue {
 	}
 }
 
+fn capture_key(declared: ValueType, key: &keyframe::Keyframe) -> ParamKeyframe {
+	ParamKeyframe {
+		time: QuercusRational::from_native(&key.time),
+		value: value(declared, &key.value),
+		interpolation: match key.interpolation {
+			keyframe::Interpolation::Hold => 0,
+			keyframe::Interpolation::Linear => 1,
+			keyframe::Interpolation::Bezier => 2,
+		},
+		bezier_in: key.bezier_in,
+		bezier_out: key.bezier_out,
+	}
+}
+
+/// Capture only the requested scalar track, including an empty track for a
+/// valid static target. No static or evaluated value is synthesized.
+pub(super) fn build_clip_audio_keyframes(
+	project: &ProjectRef,
+	clip: NodeId,
+	effect_index: Option<usize>,
+	input_id: &str,
+) -> Option<ParamSnapshot> {
+	let input_id = input_id.trim();
+	let revision = global::index().unwrap_or(0);
+	let guard = crate::editor_commands::lock(project);
+	let keys =
+		crate::editor_commands::clip_audio_keyframes(&guard.graph, clip, effect_index, input_id)?;
+	let keys = keys
+		.iter()
+		.map(|key| capture_key(ValueType::Float, key))
+		.collect();
+	Some(ParamSnapshot {
+		revision,
+		params: vec![Param {
+			input_id: input_id.into(),
+			label: input_id.into(),
+			value_type: ValueType::Float.to_cpp_discriminant(),
+			flags: 0,
+			properties: Vec::new(),
+			values: Vec::new(),
+			tracks: vec![(-1, keys)],
+		}],
+	})
+}
+
 /// Captures visible parameters, excluding stream inputs, hidden inputs and the
 /// structural enabled toggle. Behavior labels and combo strings are preserved;
 /// application language-pack substitution remains an app concern.
@@ -180,17 +225,7 @@ pub(crate) fn build(project: &ProjectRef, node: NodeId) -> Option<ParamSnapshot>
 					let keys = track
 						.keys()
 						.iter()
-						.map(|key| ParamKeyframe {
-							time: QuercusRational::from_native(&key.time),
-							value: self::value(input.value_type, &key.value),
-							interpolation: match key.interpolation {
-								keyframe::Interpolation::Hold => 0,
-								keyframe::Interpolation::Linear => 1,
-								keyframe::Interpolation::Bezier => 2,
-							},
-							bezier_in: key.bezier_in,
-							bezier_out: key.bezier_out,
-						})
+						.map(|key| capture_key(input.value_type, key))
 						.collect();
 					(*element, keys)
 				})
