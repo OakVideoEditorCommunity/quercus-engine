@@ -28,13 +28,13 @@ jobs:
       matrix:
         include:
           - name: Linux
-            runner: warp-ubuntu-latest-x64-8x
+            runner: ubuntu-24.04
             platform: linux
           - name: macOS
-            runner: warp-macos-26-arm64-12x
+            runner: macos-26
             platform: macos
           - name: Windows
-            runner: warp-windows-2025-vs2026-x64-8x
+            runner: windows-2025-vs2026
             platform: windows
 
     steps:
