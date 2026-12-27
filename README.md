@@ -5,17 +5,14 @@ timeline model, codecs, audio, effects/OpenFX, rendering, storage, export, and
 the render-worker runtime. It exposes a stable C ABI (`libquercus_engine`) and
 the safe Rust SDK [`quercus-engine-rs`](crates/quercus-engine-rs).
 
-This repository is the publishable engine workspace. The Quercus editor
-application and its CLI/worker live in a separate application repository and
-consume this engine through the SDK.
+[Read the source](docs/internals/README.md) · [源码阅读手册](docs/zh/internals/README.md)
 
 ## Relationship to Oak Video Editor
 
-Quercus is the headless engine and Rust SDK extracted from
-[Oak Video Editor](https://github.com/OakVideoEditorCommunity/oak). Oak Video
-Editor is the reference application and the primary consumer: the editor, its
-CLI and its render worker depend on the published `quercus-engine-rs` crate
-instead of carrying engine sources.
+[Oak Video Editor](https://github.com/OakVideoEditorCommunity/oak-editor) is
+the reference application. Its C# frontend calls the C ABI through Quercus.NET.
+Rust frontends use the safe SDK. When debugging Oak, check the engine commit
+pinned by the application before selecting a header or native library.
 
 The split keeps the engine reusable by other frontends (C/C++ through the C
 ABI, Rust through the SDK) while Oak Video Editor remains the place where the
