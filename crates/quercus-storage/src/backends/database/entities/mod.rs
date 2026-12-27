@@ -27,3 +27,5 @@ pub mod journal;
 pub mod project;
 pub mod settings;
 pub mod snapshot;
+
+pub mod lease;

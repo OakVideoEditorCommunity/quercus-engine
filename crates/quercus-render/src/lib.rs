@@ -53,6 +53,7 @@ pub mod audio;
 pub mod autocacher;
 pub mod cache;
 pub mod cancelatom;
+pub mod composition;
 pub mod copier;
 pub mod error;
 pub mod eval;

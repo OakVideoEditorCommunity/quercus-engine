@@ -13,6 +13,7 @@ pub mod audio;
 pub mod audio_analysis;
 pub mod codec;
 pub mod color;
+pub mod composition;
 pub mod core;
 pub mod edit;
 pub mod editor;

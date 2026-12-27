@@ -21,6 +21,7 @@ mod captions;
 pub mod multicam;
 pub mod notify;
 pub mod proxy;
+pub mod snapshot;
 pub mod subtitles;
 pub mod sync;
 

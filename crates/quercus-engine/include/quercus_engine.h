@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 788 functions. */
+/* 63 POD structs, 16 enums, 814 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1005,6 +1005,19 @@ void quercus_codec_retrieve_params_set_time(void* p, Rational time);
 void quercus_codec_task_set_submit_cb(TaskSubmitFn cb, void* userdata);
 int32_t quercus_codec_task_submit(const QuercusCodecTaskRequest* req);
 bool quercus_codec_task_submit_is_registered(void);
+void quercus_composition_add_ref(const void* handle);
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+size_t quercus_composition_import_aep(const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+void quercus_composition_player_add_ref(const void* handle);
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
+size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size_t capacity);
+size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
+int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
+const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+void quercus_composition_player_release(const void* handle);
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+void quercus_composition_release(const void* handle);
 void quercus_core_cancelatom_add_ref(const void* this_);
 void quercus_core_cancelatom_cancel(const void* this_);
 bool quercus_core_cancelatom_heard_cancel(const void* this_);
@@ -1224,6 +1237,7 @@ bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t cli
 bool quercus_editor_remove_track_audio_effect(const void* session, uint64_t track, int32_t index);
 bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, const uint8_t* old, size_t old_len, const uint8_t* new_doc, size_t new_len);
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
+int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
 bool quercus_editor_set_audio_bus_effect_enabled(const void* session, int32_t index, bool enabled);
 bool quercus_editor_set_audio_bus_effect_param(const void* session, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
 bool quercus_editor_set_clip_audio_effect_enabled(const void* session, uint64_t clip, int32_t index, bool enabled);
@@ -1545,6 +1559,7 @@ int32_t quercus_storage_backend_count(void);
 int32_t quercus_storage_backend_for_uri(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
 int32_t quercus_storage_backend_name_at(int32_t index, uint8_t* buf, size_t buf_len);
 int32_t quercus_storage_backend_scheme_at(int32_t index, uint8_t* buf, size_t buf_len);
+int32_t quercus_storage_close_sqlite_copy(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_default_library_uri(uint8_t* buf, size_t buf_len);
 void quercus_storage_flush(void);
 bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
@@ -1553,14 +1568,25 @@ int32_t quercus_storage_library_count(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_library_create(const uint8_t* uri, size_t uri_len, const uint8_t* name, size_t name_len, uint8_t* uuid_buf, size_t uuid_buf_len);
 int64_t quercus_storage_library_created_at(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_delete(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len);
+int32_t quercus_storage_library_delete_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, int64_t row, int64_t sequence);
+int32_t quercus_storage_library_delete_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len);
+int32_t quercus_storage_library_details_json(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* buf, size_t buf_len);
 int32_t quercus_storage_library_duplicate(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
 int64_t quercus_storage_library_duration_ms(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_export(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* file_uri, size_t file_uri_len);
 int32_t quercus_storage_library_footage_count(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const uint8_t* file_uri, size_t file_uri_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
+int64_t quercus_storage_library_lease(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len, const uint8_t* owner, size_t owner_len, int32_t operation, uint8_t* buf, size_t buf_len);
+int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
 int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_name_at(const uint8_t* uri, size_t uri_len, int32_t index, uint8_t* buf, size_t buf_len);
+void* quercus_storage_library_open_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected_head, int64_t seq);
 int32_t quercus_storage_library_rename(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* new_name, size_t new_name_len);
+int32_t quercus_storage_library_rename_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len);
+int32_t quercus_storage_library_rename_leased(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len, int64_t row, int64_t sequence, const uint8_t* session, size_t session_len);
+int64_t quercus_storage_library_revision(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t* row_id);
+int64_t quercus_storage_library_save_at(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected);
+int64_t quercus_storage_library_save_leased(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len);
 bool quercus_storage_library_supported(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_library_track_count(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_uuid_at(const uint8_t* uri, size_t uri_len, int32_t index, uint8_t* buf, size_t buf_len);

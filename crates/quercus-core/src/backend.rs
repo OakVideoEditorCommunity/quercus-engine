@@ -1084,6 +1084,14 @@ impl GpuContext {
 		self._adapter.as_ref().map(|a| a.get_info().name)
 	}
 
+	/// Software Vulkan and GL devices can expose compute features without
+	/// hardware acceleration. Adopted devices have no adapter to query.
+	pub fn is_software_adapter(&self) -> bool {
+		self._adapter
+			.as_ref()
+			.is_some_and(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
+	}
+
 	/// True once the context has created a GPU resource (texture or
 	/// pipeline). An unused context is replaceable by
 	/// [`GpuContext::install_shared`].

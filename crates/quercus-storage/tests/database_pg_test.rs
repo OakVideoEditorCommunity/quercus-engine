@@ -24,8 +24,9 @@
 //! that server and runs for real; when it is absent the tests skip with
 //! a note on stderr, so `cargo test -p quercusstorage` is green without a
 //! PostgreSQL server (CI included). The URL should point at a dedicated
-//! test database: each test resets the four schema tables (DROP + the
-//! migration recreates them on connect), and the tests run serialized
+//! test database: each test resets the five schema tables (DROP + the
+//! explicit `migration::init_postgres` re-apply — client connections
+//! never create or migrate tables), and the tests run serialized
 //! against the shared database.
 
 mod common;
@@ -36,12 +37,13 @@ use quercus_node::id::NodeId;
 use quercus_node::value::NodeValue;
 use quercus_storage::backend::StorageBackend;
 use quercus_storage::backends::database::entities::{journal, project, snapshot};
+use quercus_storage::backends::database::migration;
 use quercus_storage::backends::database::{
 	derive_stats, DatabaseBackend, ProjectStats, KIND_IMPORT, KIND_REDO, SNAPSHOT_KEEP,
 };
 use quercus_storage::error::{
 	QUERCUSSTORAGE_E_FORMAT, QUERCUSSTORAGE_E_INVALID, QUERCUSSTORAGE_E_NOT_FOUND,
-	QUERCUSSTORAGE_OK,
+	QUERCUSSTORAGE_E_SCHEMA, QUERCUSSTORAGE_OK,
 };
 use quercus_storage::nodeutil::project_arc;
 use quercus_storage::registry::Registry;
@@ -54,6 +56,9 @@ use common::*;
 // ---------------------------------------------------------------------------
 // Gating and isolation
 // ---------------------------------------------------------------------------
+
+/// Serializes the PG tests: they share one server and one schema.
+static PG_LOCK: Mutex<()> = Mutex::new(());
 
 /// The `QUERCUS_TEST_PG_URL` connection string (None when not configured).
 fn pg_url() -> Option<String> {
@@ -70,11 +75,16 @@ fn pg_body(url: &str) -> &str {
 		.unwrap_or(url)
 }
 
-/// Reset the four schema tables (the migration recreates them on the
-/// next connection). Serialized with the other PG tests.
-fn reset_tables(url: &str) {
+/// Drop the five schema tables.
+fn drop_tables(url: &str) {
 	inspect_pg(url, |conn| async move {
-		for table in ["journal", "snapshots", "settings", "projects"] {
+		for table in [
+			"project_leases",
+			"journal",
+			"snapshots",
+			"settings",
+			"projects",
+		] {
 			conn.execute_raw(sea_orm::Statement::from_string(
 				sea_orm::DatabaseBackend::Postgres,
 				format!("DROP TABLE IF EXISTS {table} CASCADE"),
@@ -82,6 +92,17 @@ fn reset_tables(url: &str) {
 			.await
 			.unwrap();
 		}
+	});
+}
+
+/// Reset the schema tables: drop, then re-apply the PostgreSQL DDL
+/// explicitly. The client never migrates — the fixture initializes
+/// (`migration::init_postgres`, the same entry point a server-side
+/// initializer uses).
+fn reset_tables(url: &str) {
+	drop_tables(url);
+	inspect_pg(url, |conn| async move {
+		migration::init_postgres(&conn).await.unwrap();
 	});
 }
 
@@ -94,11 +115,85 @@ fn with_pg_uri(tag: &str, f: impl FnOnce(&str, &str)) {
 		eprintln!("QUERCUS_TEST_PG_URL is not set — skipping the PostgreSQL variant of '{tag}'");
 		return;
 	};
-	static PG_LOCK: Mutex<()> = Mutex::new(());
 	let _g = PG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	reset_tables(&url);
 	let uri = format!("quercusdb+pg://{}", pg_body(&url));
 	f(&url, &uri);
+}
+
+#[test]
+fn pg_client_reports_incompatible_schema_without_repairing_it() {
+	with_pg_uri("incompatible_schema", |url, uri| {
+		inspect_pg(url, |conn| async move {
+			conn.execute_unprepared(
+				"ALTER TABLE journal ALTER COLUMN new_xml TYPE integer USING NULL::integer",
+			)
+			.await
+			.unwrap();
+		});
+		let target = StorageUri::parse(uri).unwrap();
+		for _ in 0..2 {
+			let err = DatabaseBackend::new().list_projects(&target).err().unwrap();
+			assert_eq!(err.code(), QUERCUSSTORAGE_E_SCHEMA);
+		}
+		inspect_pg(url, |conn| async move {
+			conn.execute_unprepared("ALTER TABLE journal DROP COLUMN new_xml")
+				.await
+				.unwrap();
+		});
+		let err = DatabaseBackend::new().list_projects(&target).err().unwrap();
+		assert_eq!(err.code(), QUERCUSSTORAGE_E_SCHEMA);
+	});
+}
+
+/// Regression: a PostgreSQL client connection must never create or
+/// migrate tables. With the schema dropped, the first client operation
+/// fails cleanly and the server still has none of the five tables —
+/// the database is initialized explicitly (server-side / fixture), not
+/// by the client.
+#[test]
+fn pg_client_never_creates_tables() {
+	let Some(url) = pg_url() else {
+		eprintln!(
+			"QUERCUS_TEST_PG_URL is not set — skipping the PostgreSQL variant of 'client_never_creates_tables'"
+		);
+		return;
+	};
+	let _g = PG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	drop_tables(&url);
+	let uri = format!("quercusdb+pg://{}", pg_body(&url));
+	let backend = DatabaseBackend::new();
+
+	// First client contact with an uninitialized schema fails (relation
+	// does not exist) instead of bootstrapping it.
+	assert_eq!(
+		backend
+			.list_projects(&StorageUri::parse(&uri).unwrap())
+			.err()
+			.unwrap()
+			.code(),
+		QUERCUSSTORAGE_E_SCHEMA
+	);
+	// The save path fails the same way.
+	let project = build_named_project("nope");
+	assert!(save_project(&backend, &project, &uri).is_err());
+
+	// And nothing was created behind the client's back.
+	let tables: Vec<String> = inspect_pg(&url, |conn| async move {
+		let rows = conn
+			.query_all_raw(sea_orm::Statement::from_string(
+				sea_orm::DatabaseBackend::Postgres,
+				"SELECT tablename FROM pg_tables WHERE schemaname = current_schema() \
+				 AND tablename IN ('projects','project_leases','settings','snapshots','journal')"
+					.to_string(),
+			))
+			.await
+			.unwrap();
+		rows.iter()
+			.map(|r| r.try_get::<String>("", "tablename").unwrap())
+			.collect()
+	});
+	assert!(tables.is_empty(), "the client created tables: {tables:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +444,8 @@ fn pg_no_op_save_is_a_touch_only() {
 			(proj.command_seq, n)
 		});
 		assert_eq!(head, 1, "no-op save keeps the head seq");
-		// The import wrote 12 nodes + 1 settings row; the no-op added none.
-		assert_eq!(count, 13, "only the import rows remain");
+		// The import wrote 12 content nodes + 2 endpoints + 1 settings row; the no-op added none.
+		assert_eq!(count, 15, "only the import rows remain");
 	});
 }
 
@@ -536,7 +631,7 @@ fn pg_undo_to_any_point() {
 		let at1 = load_at(&session, uri, &uuid, 1);
 		{
 			let l = at1.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 12, "fixture node count");
+			assert_eq!(l.graph.node_count(), 14, "fixture node count");
 			let id = l
 				.graph
 				.node_ids()
@@ -558,7 +653,13 @@ fn pg_undo_to_any_point() {
 		let at0 = load_at(&session, uri, &uuid, 0);
 		{
 			let l = at0.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 0, "empty project at seq 0");
+			// Loading recreates the two graph endpoints even before the import.
+			assert!(l.graph.endpoints().is_some());
+			assert!(l
+				.graph
+				.node_ids()
+				.into_iter()
+				.all(|id| l.graph.is_endpoint(id)));
 		}
 
 		// Out of range -> E_INVALID.
@@ -723,7 +824,7 @@ fn pg_journal_retention_truncation() {
 					.standard_value("param_a_in", -1),
 				NodeValue::Float(4.5)
 			);
-			assert_eq!(l.graph.node_count(), 12);
+			assert_eq!(l.graph.node_count(), 14);
 		}
 	});
 }
@@ -987,7 +1088,7 @@ fn pg_export_and_import_round_trip() {
 		assert_eq!(imported_uuid, imported);
 		{
 			let l = imported_proj.lock().unwrap();
-			assert_eq!(l.graph.node_count(), 12);
+			assert_eq!(l.graph.node_count(), 14);
 			assert_eq!(
 				l.settings.get("projectname").cloned(),
 				Some("full-fixture".to_string())

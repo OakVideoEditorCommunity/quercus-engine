@@ -15,9 +15,15 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 //! The database backend (plan M13 §1/§2): SQLite and PostgreSQL share
-//! one code path — the same sea-orm entities, diff/save/replay logic and
-//! migrations, with the dialect differences (BIGSERIAL vs AUTOINCREMENT,
-//! `IF NOT EXISTS` DDL) converged in the connection and migration layer.
+//! one code path — the same sea-orm entities, diff/save/replay logic
+//! and schema, with the dialect differences (BIGSERIAL vs
+//! AUTOINCREMENT, `IF NOT EXISTS` DDL) converged in the connection and
+//! migration layer. One deliberate split: a SQLite connection
+//! bootstraps its schema on first open, while a PostgreSQL connection
+//! never creates or migrates tables — the schema is applied explicitly
+//! (server-side or in tests) via `migration::init_postgres`, and a
+//! client connecting to an uninitialized PostgreSQL database fails
+//! instead of self-initializing.
 //!
 //! URI forms:
 //! - `quercusdb+sqlite:///absolute/path.db[?project=<uuid>]` — local file
@@ -59,7 +65,9 @@
 //! already covers them, so the head state always stays reconstructible.
 
 pub mod entities;
+pub mod leases;
 pub mod migration;
+mod pg_schema;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -143,6 +151,18 @@ enum DbKey {
 	Pg(String),
 }
 
+impl DbKey {
+	/// Whether opening this target bootstraps its schema. SQLite
+	/// self-initializes (a fresh file is a valid empty library);
+	/// PostgreSQL never does — its schema is applied explicitly by the
+	/// server-side initializer (`migration::init_postgres`) before
+	/// clients connect, and a client connecting to an uninitialized
+	/// database fails instead of creating tables.
+	fn bootstrap_on_connect(&self) -> bool {
+		matches!(self, DbKey::Sqlite(_))
+	}
+}
+
 /// Parse a storage URI into a [`DbTarget`].
 ///
 /// `quercusdb+sqlite://` requires an absolute path (E_INVALID otherwise);
@@ -164,19 +184,25 @@ pub(crate) fn parse_target(uri: &StorageUri) -> Result<DbTarget> {
 		}
 		"quercusdb+pg" => {
 			let (base, query) = split_query(&uri.body);
-			// A `?…` part is the `?project=` selector only when it carries
-			// a `project=` key; otherwise (e.g. `?sslmode=disable`) it
-			// belongs to the connection string and the whole body passes
-			// through.
-			let project = match query {
-				Some(q) if query_param(Some(q), "project").is_some() => {
-					query_param(Some(q), "project")
+			// Strip only the project selector. Dropping other options can
+			// change the server, socket or TLS policy when opening a row.
+			let mut project = None;
+			let mut options = Vec::new();
+			if let Some(query) = query {
+				for part in query.split('&') {
+					if let Some(id) = part.strip_prefix("project=") {
+						if id.is_empty() || project.replace(id.to_owned()).is_some() {
+							return Err(Error::Invalid);
+						}
+					} else {
+						options.push(part);
+					}
 				}
-				_ => None,
-			};
-			let conn = match &project {
-				Some(_) => base.to_string(),
-				None => uri.body.clone(),
+			}
+			let conn = if options.is_empty() {
+				base.to_string()
+			} else {
+				format!("{base}?{}", options.join("&"))
 			};
 			if conn.is_empty() || !valid_pg_conn(&conn) {
 				return Err(Error::Invalid);
@@ -356,6 +382,32 @@ impl DatabaseBackend {
 		SHARED.get_or_init(|| Arc::new(DatabaseBackend::new()))
 	}
 
+	/// Close a private SQLite copy after all its projects have been released.
+	/// The caller must own the path exclusively. This does not flush pending
+	/// project edits or delete files. Unopened paths are a no-op.
+	pub fn close_sqlite_copy(&self, uri: &StorageUri) -> Result<()> {
+		let DbTarget::Sqlite {
+			path,
+			project: None,
+		} = parse_target(uri)?
+		else {
+			return Err(Error::Invalid);
+		};
+		let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+		let cached = self
+			.connections
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.remove(&DbKey::Sqlite(path));
+		if let Some(cached) = cached {
+			let runtime = self.runtime.get_or_init(Self::build_runtime);
+			runtime
+				.block_on(cached.connection.close())
+				.map_err(db_err)?;
+		}
+		Ok(())
+	}
+
 	/// Construct (no connection is opened until first use).
 	pub fn new() -> Self {
 		DatabaseBackend {
@@ -375,8 +427,9 @@ impl DatabaseBackend {
 
 	/// Run `f` against the database at `key` (an absolute SQLite path or a
 	/// PostgreSQL connection string). The op lock is held for the whole
-	/// call; the connection is opened and migrated on first use, then
-	/// cached.
+	/// call; the connection is opened on first use, then cached. Opening
+	/// bootstraps the schema only when [`DbKey::bootstrap_on_connect`]
+	/// says so — always for SQLite, never for PostgreSQL.
 	fn run<T, F, Fut>(&self, key: DbKey, f: F) -> Result<T>
 	where
 		F: FnOnce(DatabaseConnection) -> Fut,
@@ -390,7 +443,7 @@ impl DatabaseBackend {
 		})
 	}
 
-	/// Open (and migrate) the database at `key`, caching the connection.
+	/// Open the database at `key`, caching the connection.
 	///
 	/// Two writers racing on a fresh SQLite file surface `database is
 	/// locked` (SQLITE_BUSY) — most often when a fresh connection's WAL
@@ -398,7 +451,9 @@ impl DatabaseBackend {
 	/// wait out — so the SQLite connect + migrate are retried a few times
 	/// (plan §6: single-writer is the contract; a clean error beats a
 	/// silent failure). PostgreSQL connections are never retried (their
-	/// errors are not retryable by [`retryable`]).
+	/// errors are not retryable by [`retryable`]) and never migrated
+	/// ([`DbKey::bootstrap_on_connect`]: the schema is initialized
+	/// explicitly before clients connect).
 	async fn connect_cached(&self, key: &DbKey) -> Result<DatabaseConnection> {
 		if let Some(conn) = self
 			.connections
@@ -421,7 +476,9 @@ impl DatabaseBackend {
 					DbKey::Sqlite(path) => connect_sqlite(path).await?,
 					DbKey::Pg(conn) => connect_pg(conn).await?,
 				};
-				migration::migrate(&conn).await?;
+				if key.bootstrap_on_connect() {
+					migration::migrate(&conn).await?;
+				}
 				Ok::<_, Error>(conn)
 			}
 			.await;
@@ -479,16 +536,37 @@ impl DatabaseBackend {
 	/// Delete a library row by uuid (cascades settings/snapshots/journal;
 	/// the project's data is gone — the manager confirms before calling).
 	pub fn delete_project(&self, uri: &StorageUri, uuid: &str) -> Result<()> {
+		self.delete_matching(uri, uuid, None, None)
+	}
+
+	fn delete_matching(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: Option<&str>,
+		revision: Option<(i64, i64)>,
+	) -> Result<()> {
+		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		let uuid = uuid.to_string();
 		self.run(key, move |conn| async move {
 			let tx = conn.begin().await.map_err(db_err)?;
-			let res = project::Entity::delete_many()
-				.filter(project::Column::Uuid.eq(&uuid))
-				.exec(&tx)
-				.await
-				.map_err(db_err)?;
+			leases::guard(&tx, &uuid, None)
+				.await?
+				.ok_or(Error::NotFound)?;
+			let query = project::Entity::delete_many().filter(project::Column::Uuid.eq(&uuid));
+			let query = match expected {
+				Some(name) => query.filter(project::Column::Name.eq(name)),
+				None => query,
+			};
+			let query = match revision {
+				Some((row, seq)) => query
+					.filter(project::Column::Id.eq(row))
+					.filter(project::Column::CommandSeq.eq(seq)),
+				None => query,
+			};
+			let res = query.exec(&tx).await.map_err(db_err)?;
 			tx.commit().await.map_err(db_err)?;
 			if res.rows_affected == 0 {
 				return Err(Error::NotFound);
@@ -613,6 +691,40 @@ impl DatabaseBackend {
 	/// A rename is library metadata (the manager's list name); the
 	/// in-app project name (`settings["projectname"]`) is untouched.
 	pub fn rename_project(&self, uri: &StorageUri, uuid: &str, new_name: &str) -> Result<()> {
+		self.rename_matching(uri, uuid, None, new_name, None)
+	}
+
+	/// Rename metadata without releasing a live writer lease or advancing the journal.
+	pub fn rename_leased(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		new_name: &str,
+		revision: (i64, i64),
+		session: &str,
+	) -> Result<()> {
+		if session.is_empty() || new_name.trim().is_empty() || new_name.contains('\0') {
+			return Err(Error::Invalid);
+		}
+		self.rename_matching(
+			uri,
+			uuid,
+			Some(expected),
+			new_name,
+			Some((revision, session.to_owned())),
+		)
+	}
+
+	fn rename_matching(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: Option<&str>,
+		new_name: &str,
+		lease: Option<((i64, i64), String)>,
+	) -> Result<()> {
+		let expected = expected.map(str::to_owned);
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		let uuid = uuid.to_string();
@@ -620,13 +732,24 @@ impl DatabaseBackend {
 		self.run(key, move |conn| async move {
 			let now = chrono::Utc::now().naive_utc();
 			let tx = conn.begin().await.map_err(db_err)?;
-			let res = project::Entity::update_many()
+			let token = lease.as_ref().map(|(_, session)| session.as_str());
+			let row = leases::guard(&tx, &uuid, token)
+				.await?
+				.ok_or(Error::NotFound)?;
+			if let Some((revision, _)) = lease {
+				if (row.id, row.command_seq) != revision {
+					return Err(Error::State);
+				}
+			}
+			let query = project::Entity::update_many()
 				.col_expr(project::Column::Name, Expr::value(new_name))
 				.col_expr(project::Column::ModifiedAt, Expr::value(now))
-				.filter(project::Column::Uuid.eq(&uuid))
-				.exec(&tx)
-				.await
-				.map_err(db_err)?;
+				.filter(project::Column::Uuid.eq(&uuid));
+			let query = match expected {
+				Some(name) => query.filter(project::Column::Name.eq(name)),
+				None => query,
+			};
+			let res = query.exec(&tx).await.map_err(db_err)?;
 			tx.commit().await.map_err(db_err)?;
 			if res.rows_affected == 0 {
 				return Err(Error::NotFound);
@@ -855,6 +978,16 @@ impl DatabaseBackend {
 		uri: &StorageUri,
 		_options: u32,
 	) -> Result<()> {
+		self.save_checked(project, uri, None, None).map(|_| ())
+	}
+
+	fn save_checked(
+		&self,
+		project: &ProjectArc,
+		uri: &StorageUri,
+		expected: Option<(&str, (i64, i64))>,
+		session: Option<String>,
+	) -> Result<i64> {
 		let target = parse_target(uri)?;
 		let key = db_key_of(&target);
 		// Serialize under the project lock (the same per-node writer the
@@ -866,10 +999,22 @@ impl DatabaseBackend {
 			let (nodes, settings_xml, settings_map) = serialize_project_state(&guard)?;
 			(uuid, name, nodes, settings_xml, settings_map)
 		};
+		if expected.is_some_and(|(id, (row, seq))| id != uuid || row <= 0 || seq < 0) {
+			return Err(Error::Invalid);
+		}
+		let revision = expected.map(|(_, seq)| seq);
 		self.run(key, move |conn| async move {
-			save_tx(&conn, &uuid, &name, &nodes, &settings_xml, &settings_map).await
-		})?;
-		Ok(())
+			save_tx(
+				&conn,
+				&uuid,
+				&name,
+				&nodes,
+				&settings_xml,
+				&settings_map,
+				(revision, session.as_deref()),
+			)
+			.await
+		})
 	}
 }
 
@@ -929,6 +1074,103 @@ impl StorageBackend for DatabaseBackend {
 
 	fn library_rename(&self, uri: &StorageUri, uuid: &str, name: &str) -> Result<()> {
 		self.rename_project(uri, uuid, name)
+	}
+
+	fn library_delete_if_named(&self, uri: &StorageUri, uuid: &str, expected: &str) -> Result<()> {
+		self.delete_matching(uri, uuid, Some(expected), None)
+	}
+
+	fn library_delete_at(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		revision: (i64, i64),
+	) -> Result<()> {
+		self.delete_matching(uri, uuid, Some(expected), Some(revision))
+	}
+
+	fn library_rename_if_named(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: &str,
+		new_name: &str,
+	) -> Result<()> {
+		self.rename_matching(uri, uuid, Some(expected), new_name, None)
+	}
+
+	fn library_revision(&self, uri: &StorageUri, uuid: &str) -> Result<(i64, i64)> {
+		let key = db_key_of(&parse_target(uri)?);
+		let uuid = uuid.to_owned();
+		self.run(key, move |conn| async move {
+			let row = project::Entity::find()
+				.filter(project::Column::Uuid.eq(uuid))
+				.one(&conn)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::NotFound)?;
+			if row.command_seq < 0 || row.id <= 0 {
+				return Err(Error::State);
+			}
+			Ok((row.id, row.command_seq))
+		})
+	}
+
+	fn library_open_at(
+		&self,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: (i64, i64),
+		seq: i64,
+	) -> Result<CHandle> {
+		let (row_id, expected_head) = expected;
+		if uuid.is_empty() || row_id <= 0 || expected_head < 0 || seq < 0 || seq > expected_head {
+			return Err(Error::Invalid);
+		}
+		let target = parse_target(uri)?;
+		let key = db_key_of(&target);
+		let uuid = uuid.to_owned();
+		let project = self.run(key, move |conn| async move {
+			let tx = conn.begin().await.map_err(db_err)?;
+			let model = project::Entity::find()
+				.filter(project::Column::Uuid.eq(&uuid))
+				.one(&tx)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::NotFound)?;
+			if (model.id, model.command_seq) != expected {
+				return Err(Error::State);
+			}
+			let (nodes, settings) =
+				replay_state_impl(&tx, model.id, seq, Some(&model.uuid)).await?;
+			let current = project::Entity::find_by_id(model.id)
+				.one(&tx)
+				.await
+				.map_err(db_err)?
+				.ok_or(Error::State)?;
+			if current.uuid != model.uuid
+				|| current.command_seq != expected_head
+				|| current.schema_ver != model.schema_ver
+			{
+				return Err(Error::State);
+			}
+			let xml = assemble_xml(&model.uuid, &nodes, &settings);
+			let loaded = crate::nodeutil::serializer_load(&xml)?;
+			tx.commit().await.map_err(db_err)?;
+			Ok(loaded)
+		})?;
+		Ok(crate::nodeutil::make_project_owned(project))
+	}
+
+	fn library_save_at(
+		&self,
+		project: &ProjectArc,
+		uri: &StorageUri,
+		uuid: &str,
+		expected: (i64, i64),
+	) -> Result<i64> {
+		self.save_checked(project, uri, Some((uuid, expected)), None)
 	}
 
 	fn library_stats(&self, uri: &StorageUri, uuid: &str) -> Result<LibraryProjectStats> {
@@ -994,7 +1236,7 @@ pub fn is_sqlite_library(path: &str) -> bool {
 					// and foreign keys, without maintaining a second column list.
 					let definitions = sqlx::query_scalar::<_, String>(
 						"SELECT sql FROM sqlite_master WHERE (type='table' AND name IN
-                     ('projects','settings','snapshots','journal')) OR type='trigger'",
+                     ('projects','settings','snapshots','journal','project_leases')) OR type='trigger'",
 					)
 					.fetch_all(&mut connection)
 					.await;
@@ -1007,8 +1249,12 @@ pub fn is_sqlite_library(path: &str) -> bool {
 							.join(" ")
 							.to_ascii_lowercase()
 					};
-					definitions.len() == migration::SQLITE_DDL.len()
+					// Pre-lease libraries are valid. If the extra table is
+					// present it must have exactly the expected schema.
+					let legacy = definitions.len() + 1 == migration::SQLITE_DDL.len();
+					(legacy || definitions.len() == migration::SQLITE_DDL.len())
 						&& migration::SQLITE_DDL.iter().all(|ddl| {
+							if legacy && ddl.contains("project_leases") { return true; }
 							let expected = normalize(ddl).replacen(" if not exists", "", 1);
 							definitions.iter().any(|sql| normalize(sql) == expected)
 						})
@@ -1038,6 +1284,24 @@ async fn connect_sqlite(path: &str) -> Result<DatabaseConnection> {
 	Ok(DatabaseConnection::from(pool))
 }
 
+// SQLx retains URL brackets around IPv6 literals. Tokio receives a
+// (host, port) tuple and expects the address without those delimiters.
+fn pg_options(conn: &str) -> Result<sea_orm::sqlx::postgres::PgConnectOptions> {
+	use sea_orm::sqlx::postgres::PgConnectOptions;
+	use std::str::FromStr;
+	let options = PgConnectOptions::from_str(&format!("postgres://{conn}"))
+		.map_err(|e| Error::Io(format!("invalid postgres connection string: {e}")))?;
+	if let Some(ip) = options
+		.get_host()
+		.strip_prefix('[')
+		.and_then(|s| s.strip_suffix(']'))
+		.and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+	{
+		return Ok(options.host(&ip.to_string()));
+	}
+	Ok(options)
+}
+
 /// Open the PostgreSQL database at `conn` (a connection string body,
 /// e.g. `user:pass@host:5432/db`; a scheme is prepended for sqlx).
 ///
@@ -1046,13 +1310,15 @@ async fn connect_sqlite(path: &str) -> Result<DatabaseConnection> {
 /// whole acquire timeout, which would hold a dead server for seconds.
 /// A single `connect()` surfaces the refusal immediately, so a dead /
 /// unreachable host fails fast with a clean E_IO.
+///
+/// The connection never creates or migrates tables: an uninitialized
+/// database surfaces its query errors as-is
+/// ([`DbKey::bootstrap_on_connect`]); the schema is applied explicitly
+/// by `migration::init_postgres` before clients connect.
 async fn connect_pg(conn: &str) -> Result<DatabaseConnection> {
-	use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+	use sea_orm::sqlx::postgres::PgPoolOptions;
 	use sea_orm::sqlx::ConnectOptions;
-	use std::str::FromStr;
-	let url = format!("postgres://{conn}");
-	let options = PgConnectOptions::from_str(&url)
-		.map_err(|e| Error::Io(format!("invalid postgres connection string: {e}")))?;
+	let options = pg_options(conn)?;
 	options
 		.connect()
 		.await
@@ -1063,7 +1329,9 @@ async fn connect_pg(conn: &str) -> Result<DatabaseConnection> {
 		.connect_with(options)
 		.await
 		.map_err(|e| Error::Io(format!("cannot connect to postgres database: {e}")))?;
-	Ok(DatabaseConnection::from(pool))
+	let conn = DatabaseConnection::from(pool);
+	pg_schema::check_schema(&conn).await?;
+	Ok(conn)
 }
 
 /// Whether an error is worth retrying (SQLite BUSY — plan §6 note in
@@ -1148,7 +1416,21 @@ fn serialize_project_state(
 	for id in p.graph.node_ids() {
 		nodes.insert(id.identity(), serialize_node_xml(p, id)?);
 	}
-	let settings_map = p.settings.clone();
+	// As in the OVE serializer, live cache fields supersede stale keys
+	// retained in the settings map after loading an existing project.
+	use quercus_node::project::{SETTING_CACHE_LOCATION, SETTING_CACHE_PATH};
+	let mut settings_map = p.settings.clone();
+	settings_map.remove(SETTING_CACHE_LOCATION);
+	settings_map.remove(SETTING_CACHE_PATH);
+	if p.cache_location_setting != 0 {
+		settings_map.insert(
+			SETTING_CACHE_LOCATION.to_owned(),
+			p.cache_location_setting.to_string(),
+		);
+	}
+	if !p.custom_cache_path.is_empty() {
+		settings_map.insert(SETTING_CACHE_PATH.to_owned(), p.custom_cache_path.clone());
+	}
 	let settings = settings_xml_from_map(&settings_map);
 	Ok((nodes, settings, settings_map))
 }
@@ -1275,6 +1557,17 @@ async fn replay_state<C: ConnectionTrait>(
 	project_id: i64,
 	target_seq: i64,
 ) -> Result<(HashMap<u64, String>, String)> {
+	replay_state_impl(conn, project_id, target_seq, None).await
+}
+
+/// Replay a historical state only when every command after its snapshot base
+/// is present. Unlike head replay, an incomplete history is an error.
+async fn replay_state_impl<C: ConnectionTrait>(
+	conn: &C,
+	project_id: i64,
+	target_seq: i64,
+	checked_uuid: Option<&str>,
+) -> Result<(HashMap<u64, String>, String)> {
 	let snap = snapshot::Entity::find()
 		.filter(snapshot::Column::ProjectId.eq(project_id))
 		.filter(snapshot::Column::CommandSeq.lte(target_seq))
@@ -1299,6 +1592,41 @@ async fn replay_state<C: ConnectionTrait>(
 		.all(conn)
 		.await
 		.map_err(db_err)?;
+	if checked_uuid.is_some() {
+		// Snapshot extraction tolerates partial XML for legacy head loads.
+		// Never turn lossy extraction into an undoable replacement project.
+		// Duplicates inherit snapshots containing the original UUID. Validate
+		// the serialized snapshot with its own identity, then let the caller
+		// materialize the current row under its independently checked UUID.
+		if let Some(s) = &snap {
+			let (id, _) = s
+				.payload
+				.strip_prefix("<project version=\"1\"><uuid>")
+				.and_then(|xml| xml.split_once("</uuid>"))
+				.ok_or(Error::State)?;
+			if id.is_empty() || assemble_xml(id, &nodes, &settings) != s.payload {
+				return Err(Error::State);
+			}
+		}
+		if base_seq < 0 {
+			return Err(Error::State);
+		}
+		let mut reached = base_seq;
+		for row in &rows {
+			if row.node_identity < 0 {
+				return Err(Error::State);
+			}
+			if row.seq != reached {
+				reached = reached.checked_add(1).ok_or(Error::State)?;
+				if row.seq != reached {
+					return Err(Error::State);
+				}
+			}
+		}
+		if reached != target_seq {
+			return Err(Error::State);
+		}
+	}
 	for r in rows {
 		if r.node_identity == SETTINGS_NODE {
 			settings = r
@@ -1416,10 +1744,21 @@ async fn save_tx(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
+	expected: (Option<(i64, i64)>, Option<&str>),
 ) -> Result<i64> {
 	let mut attempt = 0;
 	loop {
-		match save_tx_once(conn, uuid, name, nodes, settings_xml, settings_map).await {
+		match save_tx_once(
+			conn,
+			uuid,
+			name,
+			nodes,
+			settings_xml,
+			settings_map,
+			expected,
+		)
+		.await
+		{
 			Ok(seq) => return Ok(seq),
 			Err(e) if retryable(&e) && attempt < 3 => {
 				attempt += 1;
@@ -1466,18 +1805,29 @@ async fn save_tx_once(
 	nodes: &HashMap<u64, String>,
 	settings_xml: &str,
 	settings_map: &HashMap<String, String>,
+	expected: (Option<(i64, i64)>, Option<&str>),
 ) -> Result<i64> {
 	let now = chrono::Utc::now().naive_utc();
 	let schema_ver = quercus_node::serializer::CURRENT_VERSION.0 as i32;
 
 	let tx = conn.begin().await.map_err(db_err)?;
 
-	let existing = project::Entity::find()
-		.filter(project::Column::Uuid.eq(uuid))
-		.one(&tx)
-		.await
-		.map_err(db_err)?;
-	let (project_id, head_seq) = match existing {
+	let (expected, session) = expected;
+	// Reuse the locked row. Never re-query after observing an absent row:
+	// a concurrent PostgreSQL insert could have acquired a new lease since.
+	let existing = leases::guard(&tx, uuid, session).await?;
+	if let Some(revision) = expected {
+		if existing.as_ref().map(|row| (row.id, row.command_seq)) != Some(revision) {
+			return Err(Error::State);
+		}
+	}
+	// Manager renames are independent of the embedded project title.
+	let name = match (expected, &existing) {
+		(Some(_), Some(row)) => row.name.as_str(),
+		(Some(_), None) => return Err(Error::State),
+		_ => name,
+	};
+	let (project_id, head_seq) = match &existing {
 		Some(m) => (m.id, m.command_seq),
 		None => {
 			let res = project::Entity::insert(project::ActiveModel {
@@ -1533,7 +1883,7 @@ async fn save_tx_once(
 			tx.commit().await.map_err(db_err)?;
 			return Ok(head_seq);
 		}
-		seq = head_seq + 1;
+		seq = head_seq.checked_add(1).ok_or(Error::State)?;
 		write_journal_rows(&tx, project_id, seq, KIND_REDO, &rows, now).await?;
 	}
 

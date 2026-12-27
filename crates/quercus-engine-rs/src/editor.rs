@@ -60,6 +60,7 @@ unsafe extern "C" {
 		error: *mut i32,
 	) -> *mut c_void;
 	fn quercus_editor_project(session: *const c_void) -> *mut c_void;
+	fn quercus_editor_save_to_bytes(session: *const c_void, buf: *mut u8, cap: usize) -> i32;
 	fn quercus_editor_save(
 		session: *const c_void,
 		path: *const u8,
@@ -291,6 +292,29 @@ impl EditorSession {
 	/// A new safe handle to the same live project used by storage binding.
 	pub fn project(&self) -> Project {
 		Project::from_raw(unsafe { quercus_editor_project(self.ptr) })
+	}
+
+	/// Captures OVE bytes for a recovery file or a copy, including editor
+	/// markers and work area. Leaves the save target and dirty flag intact.
+	///
+	/// # Safety
+	///
+	/// Serialize access across all aliases of the session and project until
+	/// this method returns. Do not run edits, undo, redo or other saves between
+	/// the size query and the final copy.
+	pub unsafe fn to_xml_bytes(&self) -> Option<Vec<u8>> {
+		let size = unsafe { quercus_editor_save_to_bytes(self.ptr, std::ptr::null_mut(), 0) };
+		if size < 0 {
+			return None;
+		}
+		let mut bytes = vec![0; size as usize + 1];
+		let actual =
+			unsafe { quercus_editor_save_to_bytes(self.ptr, bytes.as_mut_ptr(), bytes.len()) };
+		if actual != size {
+			return None;
+		}
+		bytes.truncate(size as usize);
+		Some(bytes)
 	}
 
 	/// Saves through the storage backend selected by the path extension.

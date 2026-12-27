@@ -892,6 +892,8 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Rational::new(0, 1),
 	);
 	assert_eq!(first_pixel(&out), [0.25, 0.25, 0.25, 1.0]);
+	let doc=crate::composition::Project::load(br#"{"version":1,"root":{"size":[1,1],"duration":[1,1],"layers":[{"id":1,"source":{"solid":{"size":[1,1],"rgba":[0,0,0,255]}},"effects":[{"type_id":"com.example.darken","params":{"gain":0.25}}]}]}}"#).unwrap();
+	assert_eq!(doc.render([0, 1], &[]).unwrap(), [64, 64, 64, 255]);
 	set_plugin_executor(None);
 	set_plugin_instance_factory(None);
 }
