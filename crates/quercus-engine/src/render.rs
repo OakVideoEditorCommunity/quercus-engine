@@ -759,24 +759,7 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 					.as_any()
 					.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 				{
-					use quercus_core::backend::{
-						PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-						PACK_TRANSFER_SRGB, PackParams,
-					};
-					let params = PackParams {
-						matrix: quercus_core::colormath::rgb_to_rgb_matrix(
-							quercus_core::colormath::PRIMARIES_AP1,
-							spec.gamut.primaries(),
-						),
-						transfer: match spec.transfer {
-							quercus_core::colormath::OutputTransfer::Srgb => PACK_TRANSFER_SRGB,
-							quercus_core::colormath::OutputTransfer::Gamma22 => {
-								PACK_TRANSFER_GAMMA22
-							}
-							quercus_core::colormath::OutputTransfer::Pq => PACK_TRANSFER_PQ,
-							quercus_core::colormath::OutputTransfer::Hlg => PACK_TRANSFER_HLG,
-						},
-					};
+					let params = quercus_render::eval::display::pack_params(spec);
 					if let Ok(frame) = gpu.pack_output_cpu(*token, width, height, 8, &params) {
 						let tight = width as usize * 4;
 						let row = frame.linesize_bytes().max(tight);
@@ -795,18 +778,15 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 	}
 
 	// Fallback: CPU readback + the reference row-wise display transform.
-	let Ok(frame) = texture.to_frame() else {
+	let Ok(mut frame) = texture.to_frame() else {
 		return -1;
 	};
-	let Ok(mut samples) = frame_to_f32_samples(&frame, width, height) else {
+	if frame.width != width || frame.height != height {
 		return -1;
-	};
-	quercus_core::colormath::working_to_display_target(&mut samples, working, spec);
+	}
 	let out = unsafe { std::slice::from_raw_parts_mut(dst, needed) };
-	for (dst_px, px) in out.chunks_exact_mut(4).zip(samples.chunks_exact(4)) {
-		for c in 0..4 {
-			dst_px[c] = (px[c].clamp(0.0, 1.0) * 255.0).round() as u8;
-		}
+	if quercus_render::eval::display::write_rgba8(&mut frame, working, spec, out).is_err() {
+		return -1;
 	}
 	needed as i32
 }

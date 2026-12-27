@@ -4909,3 +4909,45 @@ pub unsafe extern "C" fn quercus_block_edit_transition(
 	)
 	.is_ok()
 }
+
+/// Records a composition snapshot in the active project's undo journal.
+/// An empty string clears the snapshot.
+///
+/// # Safety
+/// The project and UTF-8 buffer must remain valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_project_edit_composition(
+	project: *const ProjectHandle,
+	value: *const u8,
+	len: usize,
+) -> bool {
+	const KEY: &str = "oakeffects_v1";
+	let (Some(handle), Some(text)) = (unsafe { project.as_ref() }, unsafe { str_arg(value, len) })
+	else {
+		return false;
+	};
+	let old = with_project_mut(project, |p| p.settings.get(KEY).cloned()).flatten();
+	let new = (!text.is_empty()).then(|| text.to_owned());
+	if old == new {
+		return true;
+	}
+	let apply = |snapshot: Option<String>| {
+		let target = Arc::downgrade(&handle.inner);
+		move || {
+			let Some(inner) = target.upgrade() else {
+				return;
+			};
+			let mut p = inner.lock().unwrap_or_else(|e| e.into_inner());
+			if let Some(ref data) = snapshot {
+				p.settings.insert(KEY.into(), data.clone());
+			} else {
+				p.settings.remove(KEY);
+			}
+			p.modified = true;
+		}
+	};
+	push_undo(
+		UndoCommand::from_closures(apply(new), apply(old)),
+		"Edit Oak Effects",
+	)
+}

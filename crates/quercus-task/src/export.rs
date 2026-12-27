@@ -42,11 +42,7 @@ use std::sync::Arc;
 
 use quercus_codec::encoder::{create_from_params, Encoder};
 use quercus_codec::encodingparams::EncodingParams as CodecEncodingParams;
-use quercus_core::backend::{
-	GpuContext, PackParams, PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-	PACK_TRANSFER_SRGB,
-};
-use quercus_core::colormath::PRIMARIES_AP1;
+use quercus_core::backend::{GpuContext, PackParams};
 use quercus_core::texture::Texture;
 use quercus_core::videoparams::VideoParams as CommonVideoParams;
 
@@ -333,16 +329,8 @@ impl ExportTask {
 			DeliveryFormat::U10 | DeliveryFormat::U16 => 16u8,
 			_ => return None,
 		};
-		let matrix =
-			quercus_core::colormath::rgb_to_rgb_matrix(PRIMARIES_AP1, spec.gamut.primaries());
-		let transfer = match spec.transfer {
-			quercus_core::colormath::OutputTransfer::Srgb => PACK_TRANSFER_SRGB,
-			quercus_core::colormath::OutputTransfer::Gamma22 => PACK_TRANSFER_GAMMA22,
-			quercus_core::colormath::OutputTransfer::Pq => PACK_TRANSFER_PQ,
-			quercus_core::colormath::OutputTransfer::Hlg => PACK_TRANSFER_HLG,
-		};
 		Some(OutputPack {
-			params: PackParams { matrix, transfer },
+			params: quercus_render::eval::display::pack_params(spec),
 			bit_depth,
 		})
 	}

@@ -60,6 +60,29 @@ unsafe extern "C" {
 		error: *mut i32,
 	) -> *mut c_void;
 	fn quercus_editor_project(session: *const c_void) -> *mut c_void;
+	// ABI declarations for the desktop SDK. The temporary source is consumed.
+	#[allow(dead_code)]
+	fn quercus_editor_import_sequences(
+		session: *const c_void,
+		source: *const c_void,
+		parent: u64,
+		name: *const u8,
+		name_len: usize,
+	) -> u64;
+	#[allow(dead_code)]
+	fn quercus_editor_set_path_mappings(json: *const u8, json_len: usize) -> bool;
+	#[allow(dead_code)]
+	fn quercus_editor_relocate_path_prefix(
+		session: *const c_void,
+		source: *const u8,
+		source_len: usize,
+		target: *const u8,
+		target_len: usize,
+	) -> bool;
+	#[allow(dead_code)]
+	fn quercus_ofx_dialog_bind() -> bool;
+	#[allow(dead_code)]
+	fn quercus_ofx_dialog_pump() -> bool;
 	fn quercus_editor_save_to_bytes(session: *const c_void, buf: *mut u8, cap: usize) -> i32;
 	fn quercus_editor_save(
 		session: *const c_void,

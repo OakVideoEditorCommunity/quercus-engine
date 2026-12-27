@@ -5,10 +5,10 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `2bf1bdd364960c0da069051b2a4705d2340c42cbb3ef32e8fea2cd0f65534979` |
-| Header lines | 1703 |
-| Functions | 824 |
-| Modules | 27 |
+| Header SHA-256 | `da9d57c8fe4d200584b574bbade5dccf437642daebd8a841cc83f6b2a07654a1` |
+| Header lines | 1721 |
+| Functions | 842 |
+| Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
@@ -40,7 +40,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 126 |
+| [`editor`](#module-editor) | 129 |
 | [`project`](#module-project) | 28 |
 | [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 11 |
@@ -54,7 +54,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 105 |
+| [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
 | [`render`](#module-render) | 40 |
 | [`storage`](#module-storage) | 40 |
@@ -64,9 +64,10 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
+| [`composition`](#module-composition) | 13 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **824** |
+| **Total** | **842** |
 
 ## Enums (16)
 
@@ -2034,7 +2035,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (126 functions)
+## Module: `editor` (129 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2203,6 +2204,10 @@ int64_t quercus_editor_graph_revision(const void* graph);
 ### `quercus_editor_graph_snapshot` — Captures a full sequence graph, or only a clip's `footage → effects → clip` context when `clip` is `Some`. Invalid IDs return `None`.
 ```c
 void* quercus_editor_graph_snapshot(void* session, uint64_t sequence, uint64_t clip);
+```
+### `quercus_editor_import_sequences` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+uint64_t quercus_editor_import_sequences(const void* session, const void* source, uint64_t parent, const uint8_t* name, size_t name_len);
 ```
 ### `quercus_editor_import_subtitles` — Imports an SRT file as Text clips on the current sequence and track.
 ```c
@@ -2404,6 +2409,10 @@ bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxy
 ```c
 void quercus_editor_release(const void* session);
 ```
+### `quercus_editor_relocate_path_prefix` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_relocate_path_prefix(const void* session, const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len);
+```
 ### `quercus_editor_remove_audio_bus_effect` — Removes one entry of the current sequence's master-bus chain.
 ```c
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
@@ -2471,6 +2480,10 @@ bool quercus_editor_set_clip_pan(const void* session, uint64_t clip, double pan)
 ### `quercus_editor_set_current_sequence` — Selects the target sequence; false means the ID is not a session sequence.
 ```c
 bool quercus_editor_set_current_sequence(void* session, uint64_t id);
+```
+### `quercus_editor_set_path_mappings` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_set_path_mappings(const uint8_t* json, size_t json_len);
 ```
 ### `quercus_editor_set_subtitle_style` — Applies `style` to the Text clip `clip` as one undoable edit.
 ```c
@@ -3932,7 +3945,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (105 functions)
+## Module: `ofx` (107 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -4009,6 +4022,14 @@ int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_l
 ### `quercus_ofx_curveset_upsert_point` — Inserts or overwrites the control point at `key` (key order is maintained; slopes are recomputed).
 ```c
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+```
+### `quercus_ofx_dialog_bind` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_bind(void);
+```
+### `quercus_ofx_dialog_pump` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_pump(void);
 ```
 ### `quercus_ofx_get_plugin_message` — Reads one persistent message without taking ownership of the instance's registry handle. Returns `None` for an unknown instance or invalid index.
 ```c
@@ -4897,6 +4918,61 @@ void quercus_capture_release(void* handle);
 ```c
 void quercus_capture_stop(void* handle);
 ```
+<a id="module-composition"></a>
+## Module: `composition` (13 functions)
+
+### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_add_ref(const void* handle);
+```
+### `quercus_composition_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_import_aep` — Convert an AEP into UTF-8 JSON with compositions, assets and import warnings.
+```c
+size_t quercus_composition_import_aep(const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_load` — Load a v1 UTF-8 composition document. Invalid documents return None.
+```c
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+```
+### `quercus_composition_player_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_add_ref(const void* handle);
+```
+### `quercus_composition_player_audio` — Mix interleaved stereo at 48 kHz starting at the given sample frame.
+```c
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
+```
+### `quercus_composition_player_backend` — Active compositor name, including CPU fallback.
+```c
+size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_export` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
+```
+### `quercus_composition_player_new` — Bind approved local files by name using UTF-8 JSON and a cache budget up to 1024 MiB.
+```c
+const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_player_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_release(const void* handle);
+```
+### `quercus_composition_player_replace` — Swap preview content and reset the frame cache while retaining GPU pipelines.
+```c
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_release(const void* handle);
+```
 <a id="module-folder"></a>
 ## Module: `folder` (3 functions)
 
@@ -4941,6 +5017,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 752 | 824 |
-| Functions (neutral fallback) | 72 | 824 |
+| Functions (Rust SDK summary) | 758 | 842 |
+| Functions (neutral fallback) | 84 | 842 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

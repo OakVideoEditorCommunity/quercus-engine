@@ -258,9 +258,13 @@ pub struct MontageClip {
 	/// right). Applied to the first two output channels; mono output and
 	/// extra channels are unaffected.
 	pub pan: f32,
-	/// Linear fade-in duration, anchored at [`Self::in_time`].
+	/// Starts a local-clock submix in the retimed suffix of the montage.
+	pub nested_clock: Option<NestedClock>,
+	/// Uncropped clip endpoints on the outer clock for nested fades.
+	pub fade_span: Option<TimeRange>,
+	/// Linear fade-in duration, anchored at the original clip start.
 	pub fade_in: Rational,
-	/// Linear fade-out duration, anchored at [`Self::out_time`].
+	/// Linear fade-out duration, anchored at the original clip end.
 	pub fade_out: Rational,
 	/// Animated clip gain keyframe track (empty when static).
 	pub gain_keyframes: keyframe::KeyframeTrack,
@@ -1288,3 +1292,216 @@ impl TicketArena {
 
 #[cfg(test)]
 mod tests;
+
+/// Mapping from the parent output clock to an independently mixed child.
+/// Clip and sidechain indices within this group are local to the child.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NestedClock {
+	pub(crate) scale: f64,
+	pub(crate) origin: f64,
+	pub(crate) start: f64,
+	pub(crate) end: f64,
+	pub(crate) first_bus: usize,
+}
+
+/// Build one audio montage for playback and export. A nested video block owns
+/// its source mix; multicam blocks already have a separately linked recording.
+/// Keep the actual source clip boundaries across successive audio tickets.
+pub fn sequence_mix(
+	graph: &quercus_node::graph::Graph,
+	viewer: quercus_node::id::NodeId,
+	range: TimeRange,
+	direct: impl Fn(quercus_node::id::NodeId, TimeRange) -> (Vec<MontageClip>, Vec<AudioTrackBus>),
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	use quercus_node::{
+		block::ClipBlockBehavior,
+		nodes::multicamnode::MultiCamNode,
+		sequence::SequenceBehavior,
+		track::{TrackBehavior, TrackListBehavior, TrackType},
+	};
+	let behavior = |id| graph.get(id)?.behavior.as_any();
+	let mut clips = Vec::new();
+	let mut buses = Vec::new();
+	// Local time = (outer - offset) * scale. Unit-speed branches retain
+	// the allocation-free translation path. Retimed groups follow those clips.
+	let mut retimed = Vec::new();
+	let mut jobs = vec![(
+		viewer,
+		Rational::new(0, 1),
+		Rational::new(1, 1),
+		None::<TimeRange>,
+		vec![viewer],
+	)];
+	while let Some((id, offset, scale, bounds, path)) = jobs.pop() {
+		let Some(seq) = behavior(id).and_then(|b| b.downcast_ref::<SequenceBehavior>()) else {
+			continue;
+		};
+		let mut begin = range.in_();
+		let mut end = range.out();
+		if let Some(span) = &bounds {
+			if begin < span.in_() {
+				begin = span.in_();
+			}
+			if end > span.out() {
+				end = span.out();
+			}
+		}
+		let (mut local, mut tracks) = direct(
+			id,
+			TimeRange::new((begin - offset) * scale, (end - offset) * scale),
+		);
+		if scale == Rational::new(1, 1) {
+			rebase_audio(
+				&mut local,
+				&mut tracks,
+				offset,
+				bounds,
+				clips.len(),
+				buses.len(),
+			);
+			clips.extend(local);
+			buses.extend(tracks);
+		} else if let Some(span) = bounds.filter(|_| !local.is_empty()) {
+			retimed.push((
+				local,
+				tracks,
+				NestedClock {
+					scale: scale.to_f64(),
+					origin: offset.to_f64(),
+					start: span.in_().to_f64(),
+					end: span.out().to_f64(),
+					first_bus: 0,
+				},
+			));
+		}
+		for list in seq
+			.track_lists
+			.iter()
+			.filter_map(|&n| behavior(n)?.downcast_ref::<TrackListBehavior>())
+			.filter(|l| l.kind == TrackType::Video)
+		{
+			for track in list
+				.tracks
+				.iter()
+				.filter_map(|&n| behavior(n)?.downcast_ref::<TrackBehavior>())
+				.filter(|t| !t.muted)
+			{
+				for &block in &track.blocks {
+					let Some(clip) =
+						behavior(block).and_then(|b| b.downcast_ref::<ClipBlockBehavior>())
+					else {
+						continue;
+					};
+					let core = &clip.core;
+					let start = core.in_() / scale + offset;
+					let stop = core.out() / scale + offset;
+					let mut left = start.min(stop);
+					let mut right = start.max(stop);
+					if let Some(span) = &bounds {
+						if left < span.in_() {
+							left = span.in_();
+						}
+						if right > span.out() {
+							right = span.out();
+						}
+					}
+					if clip.footage.is_some()
+						|| !core.enabled
+						|| right <= left
+						|| right <= range.in_()
+						|| left >= range.out()
+					{
+						continue;
+					}
+					let Some(head) =
+						graph.connected_output(block, block::clip_input::TEXTURE_INPUT, -1)
+					else {
+						continue;
+					};
+					let mut pending = vec![head];
+					let mut visited = std::collections::HashSet::new();
+					while let Some(node) = pending.pop() {
+						if !visited.insert(node) {
+							continue;
+						}
+						let Some(b) = behavior(node) else { continue };
+						if b.is::<MultiCamNode>() {
+							continue;
+						}
+						if b.is::<SequenceBehavior>() {
+							if !path.contains(&node) && path.len() <= 16 {
+								let mut next = path.clone();
+								next.push(node);
+								let speed = if core.reversed {
+									-core.speed
+								} else {
+									core.speed
+								};
+								let child_scale = scale * Rational::from_double(speed);
+								if child_scale.is_null() {
+									break;
+								}
+								jobs.push((
+									node,
+									start - core.media_time(core.in_()) / child_scale,
+									child_scale,
+									Some(TimeRange::new(left, right)),
+									next,
+								));
+							}
+							break;
+						}
+						pending.extend(graph.upstream(node));
+					}
+				}
+			}
+		}
+	}
+	for (mut local, tracks, mut clock) in retimed {
+		clock.first_bus = buses.len();
+		local[0].nested_clock = Some(clock);
+		clips.extend(local);
+		buses.extend(tracks);
+	}
+	(clips, buses)
+}
+
+/// Place child audio on the outer clock without moving fades to crop edges.
+pub(crate) fn rebase_audio(
+	local: &mut [MontageClip],
+	tracks: &mut [AudioTrackBus],
+	offset: Rational,
+	bounds: Option<TimeRange>,
+	clip_base: usize,
+	bus_base: usize,
+) {
+	let rebase = |effect: &mut MontageAudioEffect| {
+		for (_, track) in &mut effect.keyframes {
+			track.translate_time(offset);
+		}
+		if let Some(AudioSidechainSource::Track(index)) = &mut effect.sidechain {
+			*index += bus_base;
+		}
+	};
+	for clip in local {
+		clip.in_time = clip.in_time + offset;
+		clip.out_time = clip.out_time + offset;
+		clip.gain_keyframes.translate_time(offset);
+		if let Some(span) = &bounds {
+			clip.fade_span = Some(TimeRange::new(clip.in_time, clip.out_time));
+			if clip.in_time < span.in_() {
+				clip.media_in = clip.media_in + (span.in_() - clip.in_time);
+				clip.in_time = span.in_();
+			}
+			if clip.out_time > span.out() {
+				clip.out_time = span.out();
+			}
+		}
+		clip.audio_effects.iter_mut().for_each(&rebase);
+	}
+	for bus in tracks {
+		bus.clip_start += clip_base;
+		bus.clip_end += clip_base;
+		bus.effects.iter_mut().for_each(&rebase);
+	}
+}

@@ -276,10 +276,21 @@ pub fn create_sequence_edit(
 	project: &ProjectRef,
 	create: impl FnOnce() -> Result<NodeId, String>,
 ) -> Result<NodeId, String> {
+	let root = lock(project).root;
+	create_bin_edit(project, root, "New Sequence", create)
+}
+
+/// Record a new subtree as one edit, including clip links stripped on detach.
+pub(crate) fn create_bin_edit(
+	project: &ProjectRef,
+	root: NodeId,
+	label: &str,
+	create: impl FnOnce() -> Result<NodeId, String>,
+) -> Result<NodeId, String> {
 	let before: std::collections::HashSet<_> = lock(project).graph.node_ids().into_iter().collect();
 	let id = create()?;
 	let guard = lock(project);
-	let root = guard.root;
+
 	let nodes: Vec<_> = guard
 		.graph
 		.node_ids()
@@ -294,6 +305,16 @@ pub fn create_sequence_edit(
 				.input_connections(to)
 				.into_iter()
 				.map(move |(from, key, index)| (from, to, key, index))
+		})
+		.collect();
+	let links: Vec<_> = nodes
+		.iter()
+		.flat_map(|&id| {
+			guard
+				.graph
+				.links_of(id)
+				.into_iter()
+				.map(move |other| (id, other))
 		})
 		.collect();
 	drop(guard);
@@ -324,6 +345,9 @@ pub fn create_sequence_edit(
 		for (node, entry) in parked.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
 			guard.graph.add_entry(entry, node);
 		}
+		for &(a, b) in &links {
+			guard.graph.link(a, b);
+		}
 		for (from, to, key, index) in &edges {
 			let _ = guard.graph.connect(*from, *to, key, *index);
 		}
@@ -337,7 +361,7 @@ pub fn create_sequence_edit(
 		}
 	};
 	let command = quercus_undo::undocommand::UndoCommand::from_closures(redo, undo);
-	quercus_undo::global::push_pre_executed(command, "New Sequence").map_err(|e| e.to_string())?;
+	quercus_undo::global::push_pre_executed(command, label).map_err(|e| e.to_string())?;
 	Ok(id)
 }
 

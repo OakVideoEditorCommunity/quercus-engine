@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 824 functions. */
+/* 63 POD structs, 16 enums, 842 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1016,6 +1016,19 @@ void quercus_codec_retrieve_params_set_time(void* p, Rational time);
 void quercus_codec_task_set_submit_cb(TaskSubmitFn cb, void* userdata);
 int32_t quercus_codec_task_submit(const QuercusCodecTaskRequest* req);
 bool quercus_codec_task_submit_is_registered(void);
+void quercus_composition_add_ref(const void* handle);
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+size_t quercus_composition_import_aep(const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+void quercus_composition_player_add_ref(const void* handle);
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
+size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size_t capacity);
+size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
+int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
+const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+void quercus_composition_player_release(const void* handle);
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+void quercus_composition_release(const void* handle);
 void quercus_core_cancelatom_add_ref(const void* this_);
 void quercus_core_cancelatom_cancel(const void* this_);
 bool quercus_core_cancelatom_heard_cancel(const void* this_);
@@ -1182,6 +1195,7 @@ int32_t quercus_editor_graph_port_label_at(const void* graph, int32_t node, int3
 void quercus_editor_graph_release(const void* graph);
 int64_t quercus_editor_graph_revision(const void* graph);
 void* quercus_editor_graph_snapshot(void* session, uint64_t sequence, uint64_t clip);
+uint64_t quercus_editor_import_sequences(const void* session, const void* source, uint64_t parent, const uint8_t* name, size_t name_len);
 int32_t quercus_editor_import_subtitles(const void* session, const uint8_t* path, size_t path_len, int32_t track_index);
 int32_t quercus_editor_import_subtitles_styled(const void* session, const uint8_t* path, size_t path_len, int32_t track_index, const QuercusSubtitleStyle* style);
 int32_t quercus_editor_legacy_text_v1(const void* session, uint64_t sequence, uint64_t clip, uint8_t* buf, size_t buf_len);
@@ -1232,6 +1246,7 @@ uint64_t quercus_editor_proxy_generate(const void* session, uint64_t footage, co
 int32_t quercus_editor_proxy_path(const void* session, uint64_t footage, uint8_t* buf, size_t buf_len);
 bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxyStatus* out);
 void quercus_editor_release(const void* session);
+bool quercus_editor_relocate_path_prefix(const void* session, const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len);
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
 bool quercus_editor_remove_clip_audio_effect(const void* session, uint64_t clip, int32_t index);
 bool quercus_editor_remove_clip_audio_keyframe(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len, int64_t time_num, int64_t time_den);
@@ -1249,6 +1264,7 @@ bool quercus_editor_set_clip_fade(const void* session, uint64_t clip, int64_t fa
 bool quercus_editor_set_clip_gain(const void* session, uint64_t clip, double gain);
 bool quercus_editor_set_clip_pan(const void* session, uint64_t clip, double pan);
 bool quercus_editor_set_current_sequence(void* session, uint64_t id);
+bool quercus_editor_set_path_mappings(const uint8_t* json, size_t json_len);
 bool quercus_editor_set_subtitle_style(const void* session, uint64_t clip, const QuercusSubtitleStyle* style);
 bool quercus_editor_set_track_audio_effect_enabled(const void* session, uint64_t track, int32_t index, bool enabled);
 bool quercus_editor_set_track_audio_effect_param(const void* session, uint64_t track, int32_t index, const uint8_t* input_id, size_t input_id_len, double value);
@@ -1336,6 +1352,8 @@ bool quercus_ofx_curveset_push_point(const void* set, int32_t curve, QuercusOfxC
 void quercus_ofx_curveset_release(const void* set);
 int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_len);
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+bool quercus_ofx_dialog_bind(void);
+bool quercus_ofx_dialog_pump(void);
 int32_t quercus_ofx_get_plugin_message(uint64_t id, int32_t index, QuercusMessage* buf);
 int32_t quercus_ofx_get_plugin_message_count(uint64_t id, int32_t* count);
 bool quercus_ofx_gl_acquire(void);

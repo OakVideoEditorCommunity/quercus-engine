@@ -248,6 +248,16 @@ fn audio_montage(
 	sequence: NodeId,
 	range: TimeRange,
 ) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	quercus_render::ticket::sequence_mix(&project.graph, sequence, range, |id, span| {
+		direct_audio(project, id, span)
+	})
+}
+
+fn direct_audio(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 	let Some(sequence) = project
 		.graph
 		.get(sequence)
@@ -307,6 +317,8 @@ fn audio_montage(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
 				routing: footage.routing.clone(),
@@ -379,6 +391,8 @@ fn render_audio_with_clamp(
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						nested_clock: None,
+						fade_span: None,
 						gain_keyframes: audio.gain_keyframes,
 						effects: Vec::new(),
 						routing: footage.routing.clone(),
@@ -558,6 +572,8 @@ pub(crate) fn render_clip_audio(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
 				routing: footage.routing.clone(),

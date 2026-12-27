@@ -15,6 +15,8 @@ impl RenderEvalHooks {
 			layer_progress: None,
 			adjustment: None,
 			stack: None,
+			sequence_stack: None,
+			nested_frame: None,
 		}
 	}
 

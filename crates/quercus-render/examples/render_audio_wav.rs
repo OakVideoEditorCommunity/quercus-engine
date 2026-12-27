@@ -49,6 +49,8 @@ fn main() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
 		routing: None,

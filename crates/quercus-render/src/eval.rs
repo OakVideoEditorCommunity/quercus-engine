@@ -93,6 +93,7 @@ mod audio;
 mod clip_metadata;
 pub(crate) mod static_layers;
 pub(crate) mod preroll;
+pub mod display;
 mod job_hooks;
 
 struct FrameDiagnostics {
@@ -140,7 +141,7 @@ pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
 	checked_plugins(true, render)
 }
 
-fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
 	if PLUGIN_FAILURE.with_borrow(Option::is_some) {
 		return render();
 	}
@@ -197,10 +198,9 @@ fn plugin_failure(type_id: &str, message: impl std::fmt::Display) {
 }
 pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
+pub(crate) use audio::apply_audio_effect;
 #[cfg(test)]
-pub(crate) use audio::{
-	apply_audio_effect, apply_bus_effects, mix_audio_montage, process_clip_audio,
-};
+pub(crate) use audio::{apply_bus_effects, mix_audio_montage, process_clip_audio};
 pub use audio::{audio_samples_byte_len, render_audio_samples, render_audio_samples_into};
 
 pub fn ocio_stub_for(type_id: &str) -> Option<String> {
@@ -487,6 +487,8 @@ pub struct RenderEvalHooks {
 	pub layer_progress: Option<f64>,
 	adjustment: Option<AdjustmentInput>,
 	stack: Option<StackSample>,
+	sequence_stack: Option<StackSample>,
+	nested_frame: Option<Texture>,
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +753,33 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		time: Rational,
 		row: &mut NodeValueRow,
 	) -> quercus_node::error::Result<()> {
+		// ClipBlock already mapped the outer time through its trim and speed.
+		// A sequence is a composite source, so evaluate its tracks before
+		// running any effects attached to the outer clip.
+		if let Some(parent) = &self.sequence_stack {
+			if graph
+				.get(node)
+				.and_then(|e| e.behavior.as_any())
+				.is_some_and(|b| b.is::<quercus_node::sequence::SequenceBehavior>())
+			{
+				if parent.depth >= 16 || parent.viewer == node {
+					return Err(quercus_node::error::Error::Failed(
+						"Recursive sequence".into(),
+					));
+				}
+				let nested = StackSample {
+					viewer: node,
+					only_track: None,
+					stop_before: None,
+					captions: None,
+					depth: parent.depth + 1,
+					..parent.clone()
+				};
+				let texture = render_graph_stack(graph, time, self.frame_size.unwrap(), nested)
+					.map_err(|e| quercus_node::error::Error::Failed(e.to_string()))?;
+				self.nested_frame = Some(texture);
+			}
+		}
 		if let Some(input) = self.adjustment.as_mut().filter(|input| input.head == node) {
 			let texture = input
 				.sample(graph, time)
@@ -805,6 +834,10 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		table: &mut NodeValueTable,
 		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) {
+		if let Some(texture) = self.nested_frame.take() {
+			table.push(quercus_node::value::ValueType::Texture, texture_value(texture), None);
+			return;
+		}
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
@@ -3024,6 +3057,7 @@ fn render_graph_stack(
 		return Ok(Texture::wrap_frame(dst));
 	}
 	hooks.project = project_metadata.for_ticket();
+	hooks.sequence_stack = Some(stack.clone());
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and
@@ -4160,7 +4194,7 @@ fn apply_opacity_gpu(
 /// pipeline — GPU-resident on the normal path, a CPU frame on the
 /// worker/no-adapter path). `time` is the sequence time the frame is
 /// rendered at (the C++ node evaluation time).
-fn apply_montage_effect(
+pub(crate) fn apply_montage_effect(
 	src: Texture,
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,
