@@ -1548,6 +1548,11 @@ bool quercus_render_manager_set_graph_snapshot(const void* project, uint64_t rev
 bool quercus_render_manager_set_inline_project(const void* project);
 void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, uint32_t fps);
 void quercus_render_manager_shutdown(void);
+/* Consume process-wide interval: UTF-8 lines for retrieval count, total
+ * microseconds, preview media bits (original 1, proxy 2), decoders, device.
+ * Returns length excluding NUL. Use a 4096-byte buffer. */
+int32_t quercus_render_take_playback_sample(uint8_t *buf, size_t len);
+
 void quercus_render_release_cached_decoders(void);
 bool quercus_render_swizzle_bgra8_to_rgba8(const uint8_t* src, uint8_t* dst, size_t pixel_count);
 bool quercus_render_textengine_add_font_data(const uint8_t* bytes, size_t len);

@@ -145,6 +145,28 @@ pub extern "C" fn quercus_render_manager_resync_graph_snapshot(
 	manager.resync_graph_snapshot(&project, revision).is_ok()
 }
 
+/// Drain one interval of process-wide playback telemetry. Never initialize
+/// a GPU just to query it. Output is UTF-8, with one field per line.
+///
+/// # Safety
+/// Non-null buf must point to len writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_take_playback_sample(buf: *mut u8, len: usize) -> i32 {
+	use quercus_core::backend::GpuContext;
+	let sample = quercus_render::eval::take_decode_sample();
+	let media = quercus_node::footage::take_preview_media();
+	let device = GpuContext::playback_device().unwrap_or_default();
+	let text = format!(
+		"{}\n{}\n{}\n{}\n{}",
+		sample.count,
+		sample.micros,
+		media,
+		sample.names.join(", "),
+		device
+	);
+	copy_str_out(&text, buf, len)
+}
+
 /// Release the process-wide inline decoder cache without cancelling active renders.
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_render_release_cached_decoders() {
