@@ -39,8 +39,8 @@ OUTPUT = ROOT / "docs" / "c-api" / "reference.md"
 # Counts asserted by the header's own provenance line and by the task that
 # introduced this reference. Any drift means either the header or this parser
 # is wrong; fail loudly instead of publishing an incomplete reference.
-EXPECTED_FUNCTIONS = 843
-EXPECTED_NAMED_STRUCTS = 63
+EXPECTED_FUNCTIONS = 859
+EXPECTED_NAMED_STRUCTS = 64
 EXPECTED_ENUMS = 16
 EXPECTED_CALLBACKS = 13
 EXPECTED_ALIASES = 3

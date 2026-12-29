@@ -1871,7 +1871,9 @@ fn build_audio_ticket_spec_carries_montage() {
 				)],
 				..Default::default()
 			}],
+			..Default::default()
 		}],
+		submix_buses: Vec::new(),
 		unclipped: true,
 	};
 	let spec = build_audio_ticket_spec(5, 2, &params);
@@ -2025,6 +2027,7 @@ fn post_refuses_track_audio_effects_when_worker_lacks_cap() {
 					params: Vec::new(),
 					..Default::default()
 				}],
+				..Default::default()
 			}],
 			..Default::default()
 		})
@@ -2106,6 +2109,7 @@ fn pump_fails_enqueued_track_audio_effect_ticket_when_worker_cap_downgrades() {
 				params: Vec::new(),
 				..Default::default()
 			}],
+			..Default::default()
 		}],
 		..Default::default()
 	});

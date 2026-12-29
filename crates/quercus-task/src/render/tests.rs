@@ -519,7 +519,7 @@ fn audio_montage_in_includes_clips_overlapping_the_range() {
 		}
 	}
 
-	let (montage, _) = RenderTask::audio_montage_in(
+	let (montage, _, _) = RenderTask::audio_montage_in(
 		&project,
 		sequence,
 		Rational::new(0, 1),
@@ -1075,7 +1075,7 @@ fn audio_montage_in_resolves_explicit_sidechain_dense_and_silent() {
 		(sequence, track1, track2)
 	};
 
-	let (clips, buses) =
+	let (clips, buses, _) =
 		RenderTask::audio_montage_in(&project, sequence, Rational::new(0, 1), Rational::new(2, 1));
 	assert_eq!(clips.len(), 2);
 	assert_eq!(buses.len(), 2);
@@ -1099,7 +1099,7 @@ fn audio_montage_in_resolves_explicit_sidechain_dense_and_silent() {
 			.unwrap()
 			.muted = true;
 	}
-	let (clips_muted, buses_muted) =
+	let (clips_muted, buses_muted, _) =
 		RenderTask::audio_montage_in(&project, sequence, Rational::new(0, 1), Rational::new(2, 1));
 	assert_eq!(clips_muted.len(), 1);
 	assert_eq!(buses_muted.len(), 1);

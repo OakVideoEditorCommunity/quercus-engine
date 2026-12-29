@@ -82,8 +82,11 @@ pub struct TrackBehavior {
 	/// Owning track list id (None when detached).
 	pub track_list: Option<NodeId>,
 	/// Ordered track-level audio effect chain (applied to the track's summed
-	/// clips before mixing into the master bus).
+	/// clips before mixing into its assigned submix or the master bus).
 	pub audio_effects: Vec<crate::block::ClipAudioEffect>,
+	/// Optional single-layer audio submix bus id on the owning sequence
+	/// (`None` routes this audio track directly to the master bus).
+	pub audio_submix: Option<u32>,
 }
 
 /// Track list behavior (C++ `TrackList`): the per-type collection of
@@ -147,6 +150,7 @@ impl TrackBehavior {
 			index: 0,
 			track_list: None,
 			audio_effects: Vec::new(),
+			audio_submix: None,
 			captions: (kind == TrackType::Subtitle)
 				.then(|| quercus_captions::Track::new("Subtitles", "und")),
 		}
@@ -464,6 +468,9 @@ impl NodeBehavior for TrackBehavior {
 				.encode(),
 			);
 		}
+		if let Some(submix_id) = self.audio_submix.filter(|&id| id != 0) {
+			writer.text_element("audio_submix", &submix_id.to_string());
+		}
 		crate::block::save_audio_effects(writer, &self.audio_effects);
 	}
 
@@ -529,6 +536,14 @@ impl NodeBehavior for TrackBehavior {
 						return false;
 					}
 					self.captions = doc.tracks.pop();
+				}
+				"audio_submix" => {
+					self.audio_submix = reader
+						.read_element_text()
+						.trim()
+						.parse::<u32>()
+						.ok()
+						.filter(|&id| id != 0);
 				}
 				"audio_effects" => {
 					crate::block::load_audio_effects(reader, &mut self.audio_effects)
@@ -684,7 +699,18 @@ pub fn audible_tracks_with_history<'a>(
 	graph: &'a crate::graph::Graph,
 	lists: &[NodeId],
 ) -> (Vec<(NodeId, &'a TrackBehavior)>, quercus_core::Rational) {
-	let solo = any_audio_track_solo(graph, lists);
+	audible_tracks_with_submix_history(graph, lists, &[])
+}
+
+/// Audible tracks (with their node IDs) in mix order and their common DSP
+/// lookback, taking single-layer sequence audio submix mute/solo and enabled
+/// submix effects into account.
+pub fn audible_tracks_with_submix_history<'a>(
+	graph: &'a crate::graph::Graph,
+	lists: &[NodeId],
+	submixes: &[crate::sequence::AudioSubmixBus],
+) -> (Vec<(NodeId, &'a TrackBehavior)>, quercus_core::Rational) {
+	let any_solo = any_audio_track_solo(graph, lists) || submixes.iter().any(|submix| submix.solo);
 	let tracks: Vec<_> = lists
 		.iter()
 		.filter_map(|id| {
@@ -704,12 +730,33 @@ pub fn audible_tracks_with_history<'a>(
 				.downcast_ref::<TrackBehavior>()?;
 			Some((*id, track))
 		})
-		.filter(|(_, track)| is_audio_track_audible(track.muted, track.solo, solo))
+		.filter(|(_, track)| {
+			let submix = track
+				.audio_submix
+				.and_then(|submix_id| submixes.iter().find(|b| b.id == submix_id));
+			is_audio_track_audible_with_submix(
+				track.muted,
+				track.solo,
+				submix.is_some_and(|b| b.muted),
+				submix.is_some_and(|b| b.solo),
+				any_solo,
+			)
+		})
+		.collect();
+	let active_submix_ids: std::collections::HashSet<u32> = tracks
+		.iter()
+		.filter_map(|(_, track)| track.audio_submix)
 		.collect();
 	let history = crate::block::track_preroll(
 		tracks
 			.iter()
 			.flat_map(|(_, t)| &t.audio_effects)
+			.chain(
+				submixes
+					.iter()
+					.filter(|b| active_submix_ids.contains(&b.id))
+					.flat_map(|b| &b.audio_effects),
+			)
 			.filter(|e| e.enabled)
 			.map(|e| e.type_id.as_str()),
 	);
@@ -728,9 +775,32 @@ pub fn is_audio_track_audible(muted: bool, solo: bool, any_solo: bool) -> bool {
 	!muted && (!any_solo || solo)
 }
 
+/// Whether an audio track contributes to the mix when routed through an
+/// optional single-layer audio submix bus.
+///
+/// Precedence rules:
+/// - Track `muted` or submix `muted` always silences the track (`muted`
+///   overrides both track `solo` and submix `solo`).
+/// - When `any_solo` is true (any audio track or any audio submix in the
+///   sequence is soloed), the track contributes only when the track itself or
+///   its assigned submix is soloed.
+/// - When `any_solo` is false, every unmuted track whose submix is not muted
+///   contributes.
+pub fn is_audio_track_audible_with_submix(
+	track_muted: bool,
+	track_solo: bool,
+	submix_muted: bool,
+	submix_solo: bool,
+	any_solo: bool,
+) -> bool {
+	!track_muted && !submix_muted && (!any_solo || track_solo || submix_solo)
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{is_audio_track_audible, TrackBehavior, TrackType};
+	use super::{
+		is_audio_track_audible, is_audio_track_audible_with_submix, TrackBehavior, TrackType,
+	};
 	use crate::block::{
 		ClipAudioEffect, AUDIO_EFFECT_LIMITER_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID,
 		AUDIO_LIMITER_CEILING_INPUT, AUDIO_VOLUME_INPUT,
@@ -785,5 +855,65 @@ mod tests {
 			.and_then(|a| a.downcast_ref::<TrackBehavior>())
 			.expect("downcast TrackBehavior");
 		assert_eq!(dup.audio_effects, track.audio_effects);
+	}
+
+	#[test]
+	fn audio_track_audibility_with_submix_truth_table() {
+		// Submix mute always silences, even when track or submix is soloed.
+		assert!(!is_audio_track_audible_with_submix(
+			false, true, true, true, true
+		));
+		assert!(!is_audio_track_audible_with_submix(
+			false, false, true, false, false
+		));
+		// Track mute always silences, even when submix is soloed.
+		assert!(!is_audio_track_audible_with_submix(
+			true, false, false, true, true
+		));
+		// Submix solo makes unmuted member tracks audible when any_solo is true.
+		assert!(is_audio_track_audible_with_submix(
+			false, false, false, true, true
+		));
+		// Track solo makes an unmuted track in an unmuted, unsoloed submix audible.
+		assert!(is_audio_track_audible_with_submix(
+			false, true, false, false, true
+		));
+		// Unsoloed track in unsoloed submix is silenced when any_solo is true.
+		assert!(!is_audio_track_audible_with_submix(
+			false, false, false, false, true
+		));
+		// No solo anywhere: unmuted track in unmuted submix is audible.
+		assert!(is_audio_track_audible_with_submix(
+			false, false, false, false, false
+		));
+	}
+
+	#[test]
+	fn track_audio_submix_round_trips_and_duplicates() {
+		use crate::serializer::{XmlRead, XmlWrite};
+		let mut track = TrackBehavior::new(TrackType::Audio);
+		track.audio_submix = Some(3);
+
+		let dup_box = track
+			.duplicate(&NodeCore::empty())
+			.expect("duplicate track");
+		let dup = dup_box
+			.as_any()
+			.and_then(|a| a.downcast_ref::<TrackBehavior>())
+			.expect("downcast TrackBehavior");
+		assert_eq!(dup.audio_submix, Some(3));
+
+		let mut writer = crate::serializer::XmlWriterBridge::new().expect("XML writer");
+		writer.start_element("custom");
+		track.save_custom(&NodeCore::empty(), &mut writer);
+		writer.end_element();
+		let xml = writer.output();
+		assert!(xml.contains("<audio_submix>3</audio_submix>"), "xml: {xml}");
+
+		let mut reader = crate::serializer::XmlReaderBridge::new(&xml).expect("XML reader");
+		assert!(reader.next_start_element());
+		let mut loaded = TrackBehavior::new(TrackType::Audio);
+		assert!(loaded.load_custom(&mut NodeCore::empty(), &mut reader));
+		assert_eq!(loaded.audio_submix, Some(3));
 	}
 }

@@ -621,6 +621,7 @@ impl WorkerSession {
 			"track_audio_effects": true,
 			"clip_audio_keyframes": true,
 			"sidechain_ducking": true,
+			"audio_submix_buses": true,
 		}))
 	}
 
@@ -1180,6 +1181,12 @@ impl WorkerSession {
 			.map(crate::worker::ipc::montage_clip_from)
 			.collect();
 		let montage_len = montage.len();
+		let submix_buses: Vec<quercus_render::ticket::AudioSubmixBus> = spec
+			.submix_buses
+			.iter()
+			.map(crate::worker::ipc::audio_submix_bus_from)
+			.collect();
+		let submix_len = submix_buses.len();
 		let track_buses = spec
 			.track_buses
 			.iter()
@@ -1187,6 +1194,7 @@ impl WorkerSession {
 				let mut bus = crate::worker::ipc::audio_track_bus_from(wire);
 				bus.clip_start = bus.clip_start.min(montage_len);
 				bus.clip_end = bus.clip_end.min(montage_len);
+				bus.submix_bus = bus.submix_bus.filter(|&s| s < submix_len);
 				bus
 			})
 			.collect();
@@ -1202,6 +1210,7 @@ impl WorkerSession {
 			channel_layout: spec.channel_layout,
 			montage,
 			track_buses,
+			submix_buses,
 			bus_effects,
 			unclipped: spec.unclipped,
 		})

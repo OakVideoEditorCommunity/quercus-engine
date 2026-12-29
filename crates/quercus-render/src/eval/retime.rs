@@ -19,16 +19,22 @@ pub(super) fn mix(
 	let ch = channels.max(1) as usize;
 	let mut first = 0;
 	let mut bus = 0;
+	let mut submix = 0;
 	let mut mapping = None;
 	loop {
 		let next = groups.next();
-		let (end, bus_end) = next.map_or((p.montage.len(), p.track_buses.len()), |(i, c)| {
-			(i, c.first_bus)
-		});
+		let (end, bus_end, submix_end) = next.map_or(
+			(p.montage.len(), p.track_buses.len(), p.submix_buses.len()),
+			|(i, c)| (i, c.first_bus, c.first_submix),
+		);
 		let tracks = p
 			.track_buses
 			.get(bus..bus_end)
 			.ok_or_else(|| Error::Failed("Invalid child bus range".into()))?;
+		let submixes = p
+			.submix_buses
+			.get(submix..submix_end)
+			.ok_or_else(|| Error::Failed("Invalid child submix range".into()))?;
 		if end > first {
 			let mut child = AudioTicketParams {
 				viewer: p.viewer,
@@ -37,6 +43,7 @@ pub(super) fn mix(
 				channel_layout: p.channel_layout,
 				montage: p.montage[first..end].to_vec(),
 				track_buses: tracks.to_vec(),
+				submix_buses: submixes.to_vec(),
 				unclipped: true,
 				..Default::default()
 			};
@@ -51,6 +58,7 @@ pub(super) fn mix(
 		mapping = Some(clock);
 		first = end;
 		bus = bus_end;
+		submix = submix_end;
 	}
 	finish_mix(p, acc, ch, rate);
 	Ok(())

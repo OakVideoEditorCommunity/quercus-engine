@@ -16,8 +16,8 @@ use quercus_render::audio;
 use quercus_render::eval;
 use quercus_render::manager::RenderManager;
 use quercus_render::ticket::{
-	AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, TicketPayload,
-	resolve_audio_track_buses,
+	AudioSubmixBus, AudioTicketParams, AudioTrackBus, MontageAudio, MontageClip, TicketPayload,
+	resolve_audio_buses,
 };
 use std::ptr;
 use std::sync;
@@ -243,11 +243,21 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// nothing is audible. A track bus is emitted only for audible tracks that
 /// contribute at least one overlapping clip and carry at least one enabled
 /// track-level audio effect.
+#[cfg(test)]
 fn audio_montage(
 	project: &Project,
 	sequence: NodeId,
 	range: TimeRange,
 ) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	let (clips, track_buses, _) = audio_montage_with_submixes(project, sequence, range);
+	(clips, track_buses)
+}
+
+fn audio_montage_with_submixes(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>, Vec<AudioSubmixBus>) {
 	quercus_render::ticket::sequence_mix(&project.graph, sequence, range, |id, span| {
 		direct_audio(project, id, span)
 	})
@@ -257,17 +267,20 @@ fn direct_audio(
 	project: &Project,
 	sequence: NodeId,
 	range: TimeRange,
-) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>, Vec<AudioSubmixBus>) {
 	let Some(sequence) = project
 		.graph
 		.get(sequence)
 		.and_then(|entry| entry.behavior.as_any())
 		.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
 	else {
-		return (Vec::new(), Vec::new());
+		return (Vec::new(), Vec::new(), Vec::new());
 	};
-	let (tracks, history) =
-		quercus_node::track::audible_tracks_with_history(&project.graph, &sequence.track_lists);
+	let (tracks, history) = quercus_node::track::audible_tracks_with_submix_history(
+		&project.graph,
+		&sequence.track_lists,
+		&sequence.audio_submixes,
+	);
 	let decode_start = range.in_() - history;
 	let mut clips = Vec::new();
 	let mut clip_sidechains: Vec<Vec<Option<NodeId>>> = Vec::new();
@@ -276,6 +289,7 @@ fn direct_audio(
 		usize,
 		usize,
 		&[quercus_node::block::ClipAudioEffect],
+		Option<u32>,
 	)> = Vec::new();
 	for (track_id, track) in tracks {
 		let clip_start = clips.len();
@@ -326,10 +340,21 @@ fn direct_audio(
 			});
 		}
 		let clip_end = clips.len();
-		audible_tracks.push((track_id, clip_start, clip_end, &track.audio_effects));
+		audible_tracks.push((
+			track_id,
+			clip_start,
+			clip_end,
+			&track.audio_effects,
+			track.audio_submix,
+		));
 	}
-	let track_buses = resolve_audio_track_buses(&mut clips, &clip_sidechains, &audible_tracks);
-	(clips, track_buses)
+	let (track_buses, submix_buses) = resolve_audio_buses(
+		&mut clips,
+		&clip_sidechains,
+		&audible_tracks,
+		&sequence.audio_submixes,
+	);
+	(clips, track_buses, submix_buses)
 }
 
 /// Mixes one sequence or footage range. Existing render managers keep their
@@ -355,7 +380,7 @@ fn render_audio_with_clamp(
 	if range.out() <= range.in_() || sample_rate <= 0 || channel_layout == 0 {
 		return Err("invalid audio range or output layout".into());
 	}
-	let (montage, track_buses, bus_effects) = {
+	let (montage, track_buses, submix_buses, bus_effects) = {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
 		if guard
 			.graph
@@ -364,10 +389,12 @@ fn render_audio_with_clamp(
 			.and_then(|behavior| behavior.downcast_ref::<SequenceBehavior>())
 			.is_some()
 		{
-			let (montage, track_buses) = audio_montage(&guard, viewer, range);
+			let (montage, track_buses, submix_buses) =
+				audio_montage_with_submixes(&guard, viewer, range);
 			(
 				montage,
 				track_buses,
+				submix_buses,
 				audio::load_bus_effects(&guard.settings, viewer.identity()),
 			)
 		} else {
@@ -400,6 +427,7 @@ fn render_audio_with_clamp(
 					}],
 					Vec::new(),
 					Vec::new(),
+					Vec::new(),
 				)
 			}
 		}
@@ -411,6 +439,7 @@ fn render_audio_with_clamp(
 		channel_layout,
 		montage,
 		track_buses,
+		submix_buses,
 		bus_effects,
 		unclipped,
 	};

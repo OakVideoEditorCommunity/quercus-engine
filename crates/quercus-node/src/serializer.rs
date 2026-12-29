@@ -1341,6 +1341,9 @@ fn resolve_timeline_refs(
 			.and_then(|a| a.downcast_mut::<crate::sequence::SequenceBehavior>())
 		{
 			s.track_lists = s.track_lists.iter().filter_map(resolve).collect();
+			for submix in &mut s.audio_submixes {
+				remap_effects(&mut submix.audio_effects);
+			}
 		} else if let Some(tl) = behavior
 			.as_any_mut()
 			.and_then(|a| a.downcast_mut::<crate::track::TrackListBehavior>())
