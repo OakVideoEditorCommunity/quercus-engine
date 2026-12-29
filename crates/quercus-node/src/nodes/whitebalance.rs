@@ -21,7 +21,7 @@
 //! White balance correction by color temperature and tint: converts a
 //! scene illuminant temperature (Kelvin) into per-channel RGB gains
 //! using the Tanner Helland blackbody approximation, normalized so the
-//! green channel is preserved (no exposure shift); tint shifts along
+//! green channel is preserved; tint shifts along
 //! the green-magenta axis.
 
 use crate::factory::NodeMeta;
@@ -76,17 +76,22 @@ void main(void)
 "#;
 
 impl WhiteBalanceNode {
-	/// RGB gains for a given illuminant temperature and tint (C++
-	/// `get_gain_for_temperature()`, extracted for testability). Kelvin
-	/// is clamped to [1000, 40000]; the Tanner Helland blackbody
-	/// approximation gives 0-255 per channel (red: 255 below 6600K, else
-	/// `329.698727446 * (t - 60)^-0.1332047592`; green: logarithmic
-	/// below 6600K, power-law above; blue: 255 above 6600K, 0 below
-	/// 1900K, logarithmic between). The result is normalized so the
-	/// green channel gain is 1.0 at tint 0, then tint scales the green
-	/// channel by `clamp(1.0 + tint, 0.0, 2.0)` (green-magenta axis).
+	/// Compensate the scene illuminant relative to the neutral 6500 K setting.
+	/// Cool light needs more red, and warm light needs more blue.
 	pub fn gain_for_temperature(kelvin: f64, tint: f64) -> [f64; 3] {
-		let kelvin = kelvin.clamp(1000.0, 40000.0);
+		let [r, b] = Self::illuminant(kelvin.clamp(1000.0, 40000.0));
+		let [neutral_r, neutral_b] = Self::illuminant(6500.0);
+		// The approximation reaches zero blue below 1900 K. Limit
+		// correction to two stops there instead of dividing by zero.
+		[
+			neutral_r / r,
+			(1.0 + tint).clamp(0.0, 2.0),
+			neutral_b / b.max(neutral_b / 4.0),
+		]
+	}
+
+	/// Tanner Helland illuminant ratios relative to green.
+	fn illuminant(kelvin: f64) -> [f64; 2] {
 		let t = kelvin / 100.0;
 
 		let red = if t <= 66.0 {
@@ -109,11 +114,8 @@ impl WhiteBalanceNode {
 			138.5177312231 * (t - 10.0).ln() - 305.0447927307
 		};
 
-		// Normalize to the green channel so temperature shifts do not change
-		// exposure, then let tint move along the green-magenta axis.
-		let tint_gain = (1.0 + tint).clamp(0.0, 2.0);
-
-		[red / green, tint_gain, blue / green]
+		let green = green.min(255.0);
+		[red.min(255.0) / green, blue.clamp(0.0, 255.0) / green]
 	}
 }
 
@@ -315,35 +317,21 @@ mod tests {
 	}
 
 	#[test]
-	fn gain_matches_documented_blackbody_formula() {
-		let (kelvin, tint): (f64, f64) = (5600.0, 0.25);
-		let t = kelvin / 100.0;
-		let red = 255.0; // t = 56 <= 66
-		let green = 99.4708025861 * t.ln() - 161.1195681661;
-		let blue = 138.5177312231 * (t - 10.0).ln() - 305.0447927307;
-		let tint_gain = (1.0 + tint).clamp(0.0, 2.0);
-		let expected = [red / green, green / green * tint_gain, blue / green];
-		let got = WhiteBalanceNode::gain_for_temperature(kelvin, tint);
-		for (g, e) in got.iter().zip(expected.iter()) {
-			assert!((g - e).abs() < 1e-9, "got {}, expected {}", g, e);
+	fn temperature_compensates_the_illuminant() {
+		let gain = |k| WhiteBalanceNode::gain_for_temperature(k, 0.0);
+		assert_eq!(gain(6500.0), [1.0; 3]);
+		let cold = gain(3200.0);
+		let warm = gain(9000.0);
+		assert!(cold[0] < 1.0 && cold[2] > 1.0);
+		assert!(warm[0] > 1.0 && warm[2] < 1.0);
+		let mut previous = 0.0;
+		for k in 1000..=40000 {
+			let [r, g, b] = gain(k as f64);
+			assert_eq!(g, 1.0);
+			assert!(r > 0.0 && r.is_finite() && b > 0.0 && b <= 4.0);
+			assert!(r / b >= previous - 1e-12, "temperature reversed at {k} K");
+			previous = r / b;
 		}
-	}
-
-	#[test]
-	fn gain_normalizes_green_to_one() {
-		// The green channel gain is always 1.0 at tint 0, so temperature
-		// shifts never change exposure.
-		for kelvin in [1000.0, 1900.0, 5600.0, 6500.0, 10000.0, 40000.0] {
-			let gain = WhiteBalanceNode::gain_for_temperature(kelvin, 0.0);
-			assert_eq!(gain[1], 1.0, "kelvin {}", kelvin);
-		}
-	}
-
-	#[test]
-	fn gain_blue_black_below_1900k() {
-		// t <= 19 => blue channel gain is 0.
-		let gain = WhiteBalanceNode::gain_for_temperature(1000.0, 0.0);
-		assert_eq!(gain[2], 0.0);
 	}
 
 	#[test]

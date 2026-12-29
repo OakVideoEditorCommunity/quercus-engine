@@ -253,6 +253,7 @@ fn native_depth_fixtures_validate_image_stride_and_quantization() {
 			("shortfx", "Short", 65535.),
 			("halffx", "Half", 0.),
 			("mixedfx", "Short", 255.),
+			("reversefx", "Byte", 255.),
 		] {
 			let inst = host
 				.create_instance(&format!("org.quercus.test-plugin.{name}"), None)

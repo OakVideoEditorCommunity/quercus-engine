@@ -62,6 +62,8 @@ use std::str;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time;
 
+mod planar_upload;
+
 use ffmpeg::ffi as sys;
 use ffmpeg::format::sample::Type as SampleType;
 use ffmpeg::format::{Pixel, Sample};
@@ -308,6 +310,17 @@ impl FFmpegDecoder {
 		}
 	}
 
+	/// Prime an unopened cut's first frame in the native decoder cache. No
+	/// conversion, GPU import or readback is performed on the lookahead thread.
+	pub fn prime_video(&self, time: Rational) -> error::Result<()> {
+		let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		let state = guard.as_mut().ok_or(error::Error::State)?;
+		if !matches!(state.inner, DecoderInner::Video(_)) {
+			return Err(error::Error::Invalid);
+		}
+		state.retrieve_frame(&time, false, None).map(|_| ())
+	}
+
 	/// The hardware device driving this session (`None` = software
 	/// decoding), as a display name (`videotoolbox` / `vaapi` /
 	/// `cuda/nvdec` / `d3d11va`). An observability hook for the
@@ -516,7 +529,7 @@ impl Decoder for FFmpegDecoder {
 				h = th;
 			}
 		}
-		let mut frame = copy_rgba_f32_to_frame(w, h, &bytes, p.time)?;
+		let mut frame = rgba_f32_frame(w, h, bytes, p.time)?;
 		// Carry the source colorimetry on the frame params: the render
 		// layer maps it to its input transform (source → working space).
 		if let Some(params) = frame.params.as_mut() {
@@ -552,9 +565,11 @@ impl Decoder for FFmpegDecoder {
 		{
 			state.pin_software_session()?;
 		}
-		// Only hardware sessions can produce importable surfaces, and the
-		// whole path is switch-gated (`QUERCUS_GPU_IMPORT=0` / config).
-		if state.hw_device.is_none() || !gpuinterop::gpu_import_enabled() {
+		// Software decode can upload native planes without expanding a
+		// full RGBA frame on the CPU. With no consumer, skip the attempt.
+		if !gpuinterop::gpu_import_enabled()
+			|| quercus_core::backend::GpuContext::shared().is_none()
+		{
 			return Ok(None);
 		}
 
@@ -574,7 +589,7 @@ impl Decoder for FFmpegDecoder {
 		// SAFETY: plain read of the frame's format field.
 		let format = unsafe { mem::transmute::<i32, sys::AVPixelFormat>((*f.as_ptr()).format) };
 		if !crate::hwdecode::is_hw_format(format) {
-			return Ok(None);
+			return Ok(planar_upload::upload(&f, p.force_range));
 		}
 		// The planar import has no field-order metadata and scales across lines.
 		if f.to_video().is_some_and(|v| v.is_interlaced()) {
@@ -599,14 +614,13 @@ impl Decoder for FFmpegDecoder {
 			color_trc: trc,
 		};
 		let Some(imported) = gpuinterop::try_import_hw_frame(&req) else {
-			// Zero-copy import unavailable for this frame (an unsupported
-			// surface layout). Count it: a 4:2:2 10-bit stream that keeps
-			// failing here is cheaper to decode in software.
-			if let Some(key) = state.hw_key {
-				crate::hwdecode::note_hw_import_unsupported(&key);
-			}
+			// The CPU fallback records the download. Counting here as well
+			// would turn one transient miss into two consecutive failures.
 			return Ok(None);
 		};
+		if let Some(key) = state.hw_key {
+			crate::hwdecode::note_hw_import_success(&key);
+		}
 		crate::hwdecode::HW_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let transform = imported.transform(matrix, full_range);
 		let mut planar = if imported.borrowed_planes {
@@ -896,8 +910,24 @@ enum DecoderInner {
 unsafe impl Send for DecoderState {}
 unsafe impl Sync for DecoderState {}
 
+fn standalone_image(format: &str, frames: i64, duration: i64) -> bool {
+	// image2 counts duration in frame ticks. Do not freeze numbered
+	// sequences, animated containers or continuous MJPEG streams.
+	frames <= 1
+		&& match format {
+			"image2" => duration == 1,
+			"jpeg_pipe" | "png_pipe" | "bmp_pipe" | "tiff_pipe" | "webp_pipe" | "exr_pipe"
+			| "dpx_pipe" | "jxl_pipe" | "j2k_pipe" | "ppm_pipe" | "pgm_pipe" | "pbm_pipe"
+			| "psd_pipe" | "svg_pipe" => duration <= 1,
+			_ => false,
+		}
+}
+
 /// Video decode state: the frame cache plus a cached swscale context.
 struct VideoDecodeState {
+	/// A single image has no seekable timeline. Its decoded surface is valid
+	/// for every source time, including negative offsets after head extension.
+	still: bool,
 	scaler: Option<ScalingCache>,
 	cache: VecDeque<RefFrame>,
 	cache_at_zero: bool,
@@ -966,10 +996,16 @@ impl DecoderState {
 	/// Open `(filename, stream_index)` for decoding, preferring hardware
 	/// decoding and probing the input.
 	///
-	/// Shorthand for [`DecoderState::open_impl`] with `allow_hw` and `probe`
-	/// both `true`: the platform hardware device is used when available and a
-	/// software decoder otherwise.
+	/// MOV/MP4 carry indexed streams. A short probe avoids reading up to
+	/// 20 MB at every cut. Retry with the full probe for incomplete headers.
 	fn open(stream: &CodecStream) -> error::Result<DecoderState> {
+		let extension = std::path::Path::new(stream.filename()).extension()
+			.and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+		if matches!(extension.as_str(), "mov" | "mp4" | "m4v") {
+			if let Ok(state) = Self::open_impl(stream, true, false) {
+				return Ok(state);
+			}
+		}
 		Self::open_impl(stream, true, true)
 	}
 
@@ -1044,7 +1080,10 @@ impl DecoderState {
 		// SAFETY: params belongs to the open input. Freeze before the demuxer
 		// can update its stream parameters on an in-band order change.
 		let declared_order = display_order(unsafe { (*params.as_ptr()).field_order });
-		let hw_opened = if allow_hw
+		// A single image has no subsequent frames over which to amortize
+		// device creation, hardware format negotiation or driver fallback.
+		let single_image = standalone_image(input.format().name(), fstream.frames(), fstream.duration());
+		let hw_opened = if allow_hw && !single_image
 			&& declared_order == Interlacing::None
 			&& matches!(medium, MediaType::Video)
 			&& crate::hwdecode::hardware_decoding_enabled()
@@ -1151,6 +1190,7 @@ impl DecoderState {
 		let second_ts = (stream_time_base.1 as f64 / stream_time_base.0 as f64).round() as i64;
 		let video = if matches!(medium, MediaType::Video) {
 			Some(VideoDecodeState {
+				still: single_image,
 				scaler: None,
 				cache: VecDeque::new(),
 				cache_at_zero: false,
@@ -1629,6 +1669,14 @@ impl DecoderState {
 			};
 		}
 
+		if video.still && !video.cache.is_empty() {
+			let result = video.cache.front().cloned();
+			self.video = Some(video);
+			return Ok(result);
+		}
+		// Read the first packet directly. Even seeking to zero is unsupported
+		// by some image2 inputs. The same path serves CPU and GPU requests.
+		let any_timecode = any_timecode || video.still;
 		let mut target_ts = quercus_rational(self.stream_time_base).time_to_timestamp(*time);
 		if self.format_start_time != AV_NOPTS_VALUE {
 			target_ts += unsafe {
@@ -1842,14 +1890,29 @@ impl DecoderState {
 		// probed (on the builds that have it, e.g. the system FFmpeg,
 		// it works). High-bit-depth YUV sources fall back to 16-bit
 		// planar YUV 4:4:4 (converted to F32 RGBA in Rust) so their
-		// precision survives; 8-bit and RGB sources take the universal
-		// 8-bit RGBA path.
+		// precision survives. Use planar GBR with alpha for high-depth
+		// RGB to avoid both the packed RGBA64 path and 8-bit truncation.
 		let supported = ffmpeg::software::scaling::support::output(Pixel::RGBAF32LE);
 		let (depth, is_yuv) = pix_fmt_depth_and_yuv(src_format);
-		let (out_fmt, f32_ok) = if supported {
+		// Keep planar integer RGB at source precision: expanding 10-bit
+		// samples to 16 bits in swscale can map white to 65473, not 65535.
+		let planar_rgb = planar_rgb_output(src_format);
+		let meta = crate::decoder::DecodedColorMeta {
+			color_primaries: raw_primaries,
+			color_trc: raw_trc,
+			full_range,
+		};
+		if can_convert_native_gbr(&f, w, h, full_range) {
+			return Ok((w, h, convert_gbr_to_rgba_f32(&f), meta));
+		}
+		let (out_fmt, f32_ok) = if let Some(format) = planar_rgb {
+			(format, false)
+		} else if supported {
 			(Pixel::RGBAF32LE, true)
 		} else if depth > 8 && is_yuv {
 			(Pixel::YUV444P16LE, false)
+		} else if depth > 8 {
+			(Pixel::GBRAP16LE, false)
 		} else {
 			(Pixel::RGBA, false)
 		};
@@ -1886,9 +1949,12 @@ impl DecoderState {
 		}
 		let mut out = ffmpeg::frame::Video::empty();
 		ctx.run(&f, &mut out).map_err(ffmpeg_err)?;
+		DECODE_SWSCALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let bytes = if f32_ok {
 			let stride = out.stride(0);
 			convert_rgba_f32_le(out.data(0), w, h, stride)
+		} else if planar_rgb.is_some() || out_fmt == Pixel::GBRAP16LE {
+			convert_gbr_to_rgba_f32(&out)
 		} else if out_fmt == Pixel::YUV444P16LE {
 			convert_yuv444p16_to_rgba_f32(
 				&out,
@@ -1900,11 +1966,6 @@ impl DecoderState {
 		} else {
 			let stride = out.stride(0);
 			convert_rgba8_to_f32(out.data(0), w, h, stride)
-		};
-		let meta = crate::decoder::DecodedColorMeta {
-			color_primaries: raw_primaries,
-			color_trc: raw_trc,
-			full_range,
 		};
 		Ok((w, h, bytes, meta))
 	}
@@ -2482,6 +2543,19 @@ fn flush_resampler_interleaved_f32(
 	}
 }
 
+/// Successful decode-side swscale runs (process-wide, relaxed atomic).
+///
+/// Incremented only after `scaling::Context::run` returns successfully;
+/// context creation, hardware downloads, and GPU scaling are excluded.
+pub static DECODE_SWSCALE_CALLS: std::sync::atomic::AtomicU64 =
+	std::sync::atomic::AtomicU64::new(0);
+
+/// Successful encode-side swscale runs (process-wide, relaxed atomic).
+///
+/// Incremented only after `scaling::Context::run` returns successfully.
+pub static ENCODE_SWSCALE_CALLS: std::sync::atomic::AtomicU64 =
+	std::sync::atomic::AtomicU64::new(0);
+
 /// Get the cached scaler for a (src → dst) pair, recreating it when the
 /// parameters change.
 ///
@@ -2748,6 +2822,80 @@ fn convert_rgba_f32_le(data: &[u8], w: u32, h: u32, stride: usize) -> Vec<u8> {
 	out
 }
 
+/// Normalize endianness without changing the nominal code range.
+fn planar_rgb_output(format: Pixel) -> Option<Pixel> {
+	Some(match format {
+		Pixel::GBRP9LE | Pixel::GBRP9BE => Pixel::GBRP9LE,
+		Pixel::GBRP10LE | Pixel::GBRP10BE => Pixel::GBRP10LE,
+		Pixel::GBRP12LE | Pixel::GBRP12BE => Pixel::GBRP12LE,
+		Pixel::GBRP14LE | Pixel::GBRP14BE => Pixel::GBRP14LE,
+		Pixel::GBRP16LE | Pixel::GBRP16BE => Pixel::GBRP16LE,
+		Pixel::GBRAP10LE | Pixel::GBRAP10BE => Pixel::GBRAP10LE,
+		Pixel::GBRAP12LE | Pixel::GBRAP12BE => Pixel::GBRAP12LE,
+		Pixel::GBRAP14LE | Pixel::GBRAP14BE => Pixel::GBRAP14LE,
+		Pixel::GBRAP16LE | Pixel::GBRAP16BE => Pixel::GBRAP16LE,
+		_ => return None,
+	})
+}
+
+/// Skip an identity swscale pass only for tightly packed little-endian
+/// planes. Negative strides, padded rows, range conversion and resize all
+/// stay on the scaler path. No decoder-owned plane padding is read.
+fn can_convert_native_gbr(frame: &ffmpeg::frame::Video, w: u32, h: u32, full_range: bool) -> bool {
+	if !full_range
+		|| w == 0
+		|| h == 0
+		|| (frame.width(), frame.height()) != (w, h)
+		|| planar_rgb_output(frame.format()) != Some(frame.format())
+	{
+		return false;
+	}
+	// Each accepted planar RGB(A) format has one plane per component.
+	let Some(desc) = frame.format().descriptor() else {
+		return false;
+	};
+	let planes = usize::from(desc.nb_components());
+	if !matches!(planes, 3 | 4) {
+		return false;
+	}
+	frame.planes() == planes
+		&& (w as usize).checked_mul(2).is_some_and(|bytes| {
+			bytes <= i32::MAX as usize
+				&& bytes
+					.checked_mul(h as usize)
+					.is_some_and(|len| len <= isize::MAX as usize)
+				&& (0..planes).all(|i| {
+					// SAFETY: frame owns a live AVFrame, and i is in 0..4.
+					frame.stride(i) == bytes && unsafe { !(*frame.as_ptr()).data[i].is_null() }
+				})
+		})
+}
+
+/// Swscale stores planar GBR(A) in green, blue, red, alpha order.
+fn convert_gbr_to_rgba_f32(frame: &ffmpeg::frame::Video) -> Vec<u8> {
+	let (depth, _) = pix_fmt_depth_and_yuv(frame.format());
+	let max = ((1u32 << depth) - 1) as f32;
+	let (w, h) = (frame.width() as usize, frame.height() as usize);
+	let rgb = [2, 0, 1].map(|p| (frame.data(p), frame.stride(p)));
+	let alpha = (frame.planes() == 4).then(|| (frame.data(3), frame.stride(3)));
+	let row_bytes = w * PIXEL_F32_BYTES;
+	let mut out = vec![0; row_bytes * h];
+	cpuparallel::for_each_row(&mut out, row_bytes, h, w, |y, dst| {
+		for (x, pixel) in dst.chunks_exact_mut(PIXEL_F32_BYTES).enumerate() {
+			let sample = |(data, stride): (&[u8], usize)| {
+				let offset = y * stride + 2 * x;
+				let code = u16::from_le_bytes([data[offset], data[offset + 1]]);
+				f32::from(code) / max
+			};
+			for (channel, plane) in pixel.chunks_exact_mut(4).zip(rgb) {
+				channel.copy_from_slice(&sample(plane).to_le_bytes());
+			}
+			pixel[12..16].copy_from_slice(&alpha.map_or(1.0, sample).to_le_bytes());
+		}
+	});
+	out
+}
+
 /// Convert one packed 8-bit RGBA frame to F32 RGBA bytes.
 ///
 /// `data` is the source plane, `w`/`h` the frame dimensions and `stride` its
@@ -2813,18 +2961,24 @@ fn convert_yuv444p16_to_rgba_f32(
 	bytes
 }
 
-/// Build an allocated [`Frame`] (F32, RGBA) from raw pixel bytes.
-///
-/// # CPP-PARITY
-/// `copy_packed_av_frame_to_frame` (ffmpegdecoder.cpp:116): params are built
-/// from the decoded dimensions, the buffer is allocated and each row is
-/// copied with the destination linesize.
-fn copy_rgba_f32_to_frame(
+/// Keep tightly packed RGBA pixels in place whenever the frame stride permits it.
+/// Otherwise copy into the padded rows required by the frame ABI.
+fn rgba_f32_frame(
 	width: u32,
 	height: u32,
-	bytes: &[u8],
+	bytes: Vec<u8>,
 	timestamp: Rational,
 ) -> error::Result<Frame> {
+	let row_bytes = (width as usize)
+		.checked_mul(PIXEL_F32_BYTES)
+		.ok_or(error::Error::Invalid)?;
+	if width == 0
+		|| height == 0
+		|| height > i32::MAX as u32
+		|| row_bytes.checked_mul(height as usize) != Some(bytes.len())
+	{
+		return Err(error::Error::Invalid);
+	}
 	let mut params = VideoParams::new_basic(
 		width as i32,
 		height as i32,
@@ -2839,14 +2993,16 @@ fn copy_rgba_f32_to_frame(
 	params.channel_count = VIDEO_CHANNELS;
 	let mut frame = Frame::with_params(params);
 	frame.timestamp = timestamp;
-	frame.allocate()?;
-
-	let row_bytes = (width as usize) * PIXEL_F32_BYTES;
-	let linesize = frame.linesize_bytes() as usize;
-	let out = frame.data_mut().ok_or(error::Error::State)?;
-	if out.len() < linesize * (height as usize) {
-		return Err(error::Error::State);
+	let linesize = usize::try_from(frame.linesize_bytes()).map_err(|_| error::Error::Invalid)?;
+	if linesize < row_bytes || linesize.checked_mul(height as usize).is_none() {
+		return Err(error::Error::Invalid);
 	}
+	if linesize == row_bytes {
+		frame.adopt_pixels(bytes)?;
+		return Ok(frame);
+	}
+	frame.allocate()?;
+	let out = frame.data_mut().ok_or(error::Error::State)?;
 	cpuparallel::for_each_row(out, linesize, height as usize, width as usize, |y, dst| {
 		let src = &bytes[y * row_bytes..y * row_bytes + row_bytes];
 		dst[..row_bytes].copy_from_slice(src);
@@ -2857,6 +3013,43 @@ fn copy_rgba_f32_to_frame(
 // ---------------------------------------------------------------------------
 // Probe
 // ---------------------------------------------------------------------------
+
+/// Matroska often has no AVStream duration. Prefer the track's DURATION
+/// tag over the full container (a longer audio track must not extend video).
+/// For a single stream the container is also a valid fallback.
+fn video_duration_ticks(
+	duration: i64,
+	tag: Option<&str>,
+	container_us: Option<i64>,
+	tb: FfRational,
+) -> i64 {
+	if duration > 0 || tb.0 <= 0 || tb.1 <= 0 {
+		return duration;
+	}
+	let tagged = tag.and_then(|text| {
+		let mut parts = text.split(':');
+		let hours = parts.next()?.parse::<u32>().ok()?;
+		let minutes = parts.next()?.parse::<u32>().ok()?;
+		let seconds = parts.next()?.parse::<f64>().ok()?;
+		if parts.next().is_some() || minutes >= 60 || !(0.0..60.0).contains(&seconds) {
+			return None;
+		}
+		let total = f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds;
+		let micros = total * FB_TIME_BASE as f64;
+		(micros > 0.0 && micros < i64::MAX as f64).then_some(micros.round() as i64)
+	});
+	let Some(us) = tagged.or(container_us).filter(|&us| us > 0) else {
+		return duration;
+	};
+	// SAFETY: both time bases are positive and av_rescale_q takes values.
+	let ticks =
+		unsafe { sys::av_rescale_q(us, FfRational(1, FB_TIME_BASE as i32).into(), tb.into()) };
+	if ticks > 0 {
+		ticks
+	} else {
+		duration
+	}
+}
 
 /// Probe `filename`, building a [`FootageDescription`].
 ///
@@ -2879,8 +3072,32 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 		.iter()
 		.map(|(k, v)| (k.to_string(), v.to_string()))
 		.collect();
-	let mut source_start_time =
-		extract_source_start_time(&file_meta, FfRational(1, FB_TIME_BASE as i32), 0);
+	// SMPTE FF counts video frames, not container ticks. A 30 fps MOV
+	// may have a 1/15360 timebase. Its frame 15 still means half a second.
+	// Container and tmcd metadata also need the picture stream's cadence.
+	let frame_period = |s: &ffmpeg::Stream<'_>| {
+		if s.parameters().medium() != MediaType::Video {
+			return None;
+		}
+		[s.avg_frame_rate(), s.rate()]
+			.into_iter()
+			.find(|r| r.0 > 0 && r.1 > 0)
+			.map(|r| FfRational(r.1, r.0))
+	};
+	let picture_period = input.streams().find_map(|s| frame_period(&s));
+	let audio_rate = input
+		.streams()
+		.find_map(|s| {
+			let params = s.parameters();
+			// SAFETY: the stream owns params while the input remains open.
+			(params.medium() == MediaType::Audio).then(|| unsafe { (*params.as_ptr()).sample_rate })
+		})
+		.unwrap_or(0);
+	let mut source_start_time = extract_source_start_time(
+		&file_meta,
+		picture_period.unwrap_or(FfRational(0, 1)),
+		audio_rate,
+	);
 
 	let stream_count = input.nb_streams();
 	for i in 0..stream_count {
@@ -2900,10 +3117,13 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				.map(|(k, v)| (k.to_string(), v.to_string()))
 				.collect();
 			let raw = unsafe { params.as_ptr() };
-			source_start_time =
-				extract_source_start_time(&stream_meta, stream.time_base(), unsafe {
-					(*raw).sample_rate
-				});
+			source_start_time = extract_source_start_time(
+				&stream_meta,
+				frame_period(&stream)
+					.or(picture_period)
+					.unwrap_or(FfRational(0, 1)),
+				unsafe { (*raw).sample_rate },
+			);
 		}
 
 		// Only proceed if a decoder exists for this stream
@@ -2915,6 +3135,14 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 		let raw = unsafe { params.as_ptr() };
 		match medium {
 			MediaType::Video => {
+				// Skip embedded cover art / thumbnail stills (e.g. camera
+				// thumbnails or audio album art) so they are not exposed as
+				// playable video streams.
+				// SAFETY: `stream` borrows a live `AVStream` from `input`.
+				let disposition = unsafe { (*stream.as_ptr()).disposition };
+				if (disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0 {
+					continue;
+				}
 				let pixel = pixel_from_raw(unsafe { (*raw).format });
 				let native = native_pixel_format(pixel);
 				let frame_rate = stream.avg_frame_rate();
@@ -2949,7 +3177,19 @@ fn probe_file(filename: &str, cancelled: Option<&CancelAtom>) -> Option<FootageD
 				vp.set_frame_rate(frame_rate.0, frame_rate.1);
 				vp.start_time = stream.start_time();
 				vp.set_time_base(tb.0, tb.1);
-				vp.duration = stream.duration();
+				vp.duration = if stream
+					.disposition()
+					.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+				{
+					stream.duration()
+				} else {
+					video_duration_ticks(
+						stream.duration(),
+						stream.metadata().get("DURATION"),
+						(stream_count == 1).then_some(footage_duration),
+						tb,
+					)
+				};
 				vp.premultiplied_alpha = false;
 				// Stream colorimetry (drives the input→working transform
 				// and lets the UI show what the footage is).
@@ -3018,7 +3258,7 @@ fn extract_source_start_time(
 		time: Rational::new(0, 1),
 	};
 	for (key, value) in metadata {
-		if key == "timecode" {
+		if key.eq_ignore_ascii_case("timecode") && timebase.0 > 0 && timebase.1 > 0 {
 			let parsed = timecodemetadata::SourceTime::from_timecode_string(
 				value,
 				&quercus_rational(timebase),
@@ -3028,7 +3268,7 @@ fn extract_source_start_time(
 				out.time = parsed.time;
 				return out;
 			}
-		} else if key == "time_reference" {
+		} else if key.eq_ignore_ascii_case("time_reference") {
 			let parsed = timecodemetadata::SourceTime::from_bwf_time_reference(value, sample_rate);
 			if parsed.valid {
 				out.valid = true;
@@ -3815,16 +4055,11 @@ impl EncoderState {
 		Ok(())
 	}
 
-	/// Encode one F32 RGBA frame into the open output.
+	/// Encode one strided U8, U16 or F32 RGBA frame at the configured size.
 	///
-	/// `frame` must match the size the encoder was opened with
-	/// (`EncodingParams::video_width`/`video_height`); its rows may be
-	/// strided. The float pixels are converted to 8-bit RGBA (swscale cannot
-	/// take float input on every build), scaled into the encoder's pixel
-	/// format with the delivery colorimetry, stamped with a PTS derived from
-	/// its timestamp in the encoder time base, and the packets the encoder
-	/// emits are muxed immediately. `_params` is unused: the delivery
-	/// colorimetry was baked into the scaler at open.
+	/// Float samples are packed at 8 or 16 bits according to the selected
+	/// encoder format. The scaler applies the delivery colorimetry from
+	/// `_params`. Packets use the frame timestamp in the encoder time base.
 	///
 	/// # Errors
 	///
@@ -3844,7 +4079,6 @@ impl EncoderState {
 			.as_mut()
 			.ok_or_else(|| fail("encoder has no video track"))?;
 
-		let data = frame.data().ok_or(error::Error::State)?;
 		let (w, h) = (frame.width() as u32, frame.height() as u32);
 		if w != video.width || h != video.height {
 			return Err(fail(format!(
@@ -3853,104 +4087,7 @@ impl EncoderState {
 			)));
 		}
 
-		// Build the swscale source frame. The GPU export pack pass hands us
-		// delivery-encoded packed RGBA (U8 for 8-bit delivery, U16 for the
-		// 10/12-bit container); the legacy path still gets F32 RGBA from the
-		// render pipeline and converts it here.
-		let linesize = frame.linesize_bytes() as usize;
-		let mut src = match frame.format() {
-			quercus_core::PixelFormat::U8 => {
-				let dst_stride = (w as usize) * 4;
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA, w, h);
-				let out = src.data_mut(0);
-				for y in 0..h as usize {
-					let start = y * linesize;
-					let n = dst_stride.min(data.len().saturating_sub(start));
-					out[y * dst_stride..y * dst_stride + n]
-						.copy_from_slice(&data[start..start + n]);
-				}
-				src
-			}
-			quercus_core::PixelFormat::U16 => {
-				let dst_stride = (w as usize) * 8;
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA64LE, w, h);
-				let out = src.data_mut(0);
-				for y in 0..h as usize {
-					let start = y * linesize;
-					let n = dst_stride.min(data.len().saturating_sub(start));
-					out[y * dst_stride..y * dst_stride + n]
-						.copy_from_slice(&data[start..start + n]);
-				}
-				src
-			}
-			_ if encoder_output_is_high_depth(_params) => {
-				// 10/12-bit delivery: keep the float precision, hand swscale
-				// 16-bit RGBA (RGBA64LE) and let it scale to P010/YUV420P10.
-				let mut rgba = vec![0u8; (w as usize) * (h as usize) * 8];
-				let dst_stride = (w as usize) * 8;
-				cpuparallel::for_each_row(
-					&mut rgba,
-					dst_stride,
-					h as usize,
-					w as usize,
-					|y, dst| {
-						let row =
-							&data[y * linesize..y * linesize + (w as usize) * PIXEL_F32_BYTES];
-						for (out_px, in_px) in dst
-							.chunks_exact_mut(8)
-							.zip(row.chunks_exact(PIXEL_F32_BYTES))
-						{
-							for c in 0..4 {
-								let v = f32::from_le_bytes([
-									in_px[c * 4],
-									in_px[c * 4 + 1],
-									in_px[c * 4 + 2],
-									in_px[c * 4 + 3],
-								]);
-								let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-								out_px[c * 2..c * 2 + 2].copy_from_slice(&q.to_le_bytes());
-							}
-						}
-					},
-				);
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA64LE, w, h);
-				src.data_mut(0).copy_from_slice(&rgba);
-				src
-			}
-			_ => {
-				// Legacy F32 path: convert to 8-bit RGBA (swscale cannot take
-				// float input on every build).
-				let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-				let dst_stride = (w as usize) * 4;
-				cpuparallel::for_each_row(
-					&mut rgba,
-					dst_stride,
-					h as usize,
-					w as usize,
-					|y, dst| {
-						let row =
-							&data[y * linesize..y * linesize + (w as usize) * PIXEL_F32_BYTES];
-						for (out_px, in_px) in dst
-							.chunks_exact_mut(4)
-							.zip(row.chunks_exact(PIXEL_F32_BYTES))
-						{
-							for c in 0..4 {
-								let v = f32::from_le_bytes([
-									in_px[c * 4],
-									in_px[c * 4 + 1],
-									in_px[c * 4 + 2],
-									in_px[c * 4 + 3],
-								]);
-								out_px[c] = (v * 255.0).clamp(0.0, 255.0) as u8;
-							}
-						}
-					},
-				);
-				let mut src = ffmpeg::frame::Video::new(Pixel::RGBA, w, h);
-				src.data_mut(0).copy_from_slice(&rgba);
-				src
-			}
-		};
+		let src = encoder_source(frame, video.pix_fmt)?;
 
 		let mut scaled = ffmpeg::frame::Video::empty();
 		let src_format = src.format();
@@ -3960,6 +4097,7 @@ impl EncoderState {
 		// decode with the matrix/range the container declares.
 		apply_sws_output_colorspace(scaler, _params);
 		scaler.run(&src, &mut scaled).map_err(ffmpeg_err)?;
+		ENCODE_SWSCALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
 		// # CPP-PARITY
 		// `FFmpegEncoder::write_frame` passes the frame time in seconds; the
@@ -4284,6 +4422,7 @@ fn export_codec_to_id(codec: i32) -> Option<ffmpeg::codec::Id> {
 		3 => Some(ffmpeg::codec::Id::HEVC),        // H265
 		6 => Some(ffmpeg::codec::Id::PRORES),      // ProRes
 		7 => Some(ffmpeg::codec::Id::CFHD),        // CineForm
+		9 => Some(ffmpeg::codec::Id::VP9),         // VP9
 		10 => Some(ffmpeg::codec::Id::MPEG2VIDEO), // MP2
 		11 => Some(ffmpeg::codec::Id::MP3),        // MP3
 		12 => Some(ffmpeg::codec::Id::AAC),        // AAC
@@ -4306,11 +4445,13 @@ fn is_ffmpeg_format(format: i32) -> bool {
 /// The pixel format an encoder should be opened with when
 /// `EncodingParams::video_pix_fmt` is empty.
 ///
-/// ProRes and DNxHD — both 10-bit 4:2:2 codecs — get `YUV422P10LE`; every
+/// ProRes, CineForm and DNxHD get `YUV422P10LE`; every
 /// other codec gets 8-bit 4:2:0 (`YUV420P`).
 fn default_pixel_format_for_codec(codec: ffmpeg::codec::Id) -> Pixel {
 	match codec {
-		ffmpeg::codec::Id::PRORES | ffmpeg::codec::Id::DNXHD => Pixel::YUV422P10LE,
+		ffmpeg::codec::Id::PRORES | ffmpeg::codec::Id::DNXHD | ffmpeg::codec::Id::CFHD => {
+			Pixel::YUV422P10LE
+		}
 		_ => Pixel::YUV420P,
 	}
 }
@@ -4318,16 +4459,97 @@ fn default_pixel_format_for_codec(codec: ffmpeg::codec::Id) -> Pixel {
 /// The sample format an encoder should be opened with when
 /// `EncodingParams` does not force one.
 ///
-/// PCM keeps its conventional packed 16-bit layout, MP3 uses packed f32,
-/// FLAC planar 16-bit, and every other codec planar f32 — the format the
+/// PCM and FLAC use packed 16-bit samples, libopus uses packed f32,
+/// and libmp3lame, Vorbis and AAC use planar f32 — the format the
 /// audio resampler is configured to produce in `EncoderState::open`.
 fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 	match codec {
 		ffmpeg::codec::Id::PCM_S16LE => Sample::I16(SampleType::Packed),
-		ffmpeg::codec::Id::FLAC => Sample::I16(SampleType::Planar),
-		ffmpeg::codec::Id::MP3 => Sample::F32(SampleType::Packed),
+		ffmpeg::codec::Id::FLAC => Sample::I16(SampleType::Packed),
+		ffmpeg::codec::Id::OPUS => Sample::F32(SampleType::Packed),
 		_ => Sample::F32(SampleType::Planar),
 	}
+}
+
+/// Convert packed render rows directly into the scaler's aligned source.
+/// Use the negotiated destination depth, including codec defaults when no
+/// pixel format was requested explicitly (e.g. ProRes 4:2:2).
+fn encoder_source(frame: &Frame, destination: Pixel) -> error::Result<ffmpeg::frame::Video> {
+	let data = frame.data().ok_or(error::Error::State)?;
+	let width = usize::try_from(frame.width()).map_err(|_| error::Error::Invalid)?;
+	let height = usize::try_from(frame.height()).map_err(|_| error::Error::Invalid)?;
+	let stride = usize::try_from(frame.linesize_bytes()).map_err(|_| error::Error::Invalid)?;
+	let (input_bytes, wide) = match frame.format() {
+		PixelFormat::U8 => (4, false),
+		PixelFormat::U16 => (8, true),
+		PixelFormat::F32 => (PIXEL_F32_BYTES, pix_fmt_depth_and_yuv(destination).0 > 8),
+		_ => return Err(error::Error::Invalid),
+	};
+	if !frame.has_current_format()
+		|| width == 0
+		|| height == 0
+		|| width.checked_mul(input_bytes).is_none_or(|n| n > stride)
+		|| stride.checked_mul(height) != Some(data.len())
+	{
+		return Err(error::Error::Invalid);
+	}
+	let format = if wide { Pixel::RGBA64LE } else { Pixel::RGBA };
+	let mut src = ffmpeg::frame::Video::empty();
+	// SAFETY: src owns a fresh AVFrame. Check initialization and allocation
+	// before requesting a mutable slice from ffmpeg-next.
+	unsafe {
+		if src.as_ptr().is_null() {
+			return Err(error::Error::NoMem);
+		}
+		src.set_format(format);
+		src.set_width(width as u32);
+		src.set_height(height as u32);
+		if sys::av_frame_get_buffer(src.as_mut_ptr(), 32) < 0 {
+			return Err(error::Error::NoMem);
+		}
+	}
+	let pitch = src.stride(0);
+	let output_bytes = if wide { 8 } else { 4 };
+	if pitch < width * output_bytes || pitch > i32::MAX as usize {
+		return Err(error::Error::NoMem);
+	}
+	let len = pitch
+		.checked_mul(height)
+		.filter(|&n| n <= isize::MAX as usize)
+		.ok_or(error::Error::Invalid)?;
+	// Packed GPU output already has the encoder source layout. Initialize
+	// the AVFrame once instead of zeroing the entire frame before copying.
+	if input_bytes == output_bytes && pitch == stride {
+		// SAFETY: the fresh, non-aliasing AVFrame has pitch * height writable
+		// bytes. The source length was validated against the same stride.
+		unsafe {
+			std::ptr::copy_nonoverlapping(data.as_ptr(), (*src.as_mut_ptr()).data[0], len);
+		}
+		return Ok(src);
+	}
+	// SAFETY: av_frame_get_buffer allocated this exclusively owned, packed
+	// plane with pitch bytes per row. Initialize padding as well as samples
+	// before constructing a Rust byte slice over the whole plane.
+	unsafe { (*src.as_mut_ptr()).data[0].write_bytes(0, len) };
+	cpuparallel::for_each_row(src.data_mut(0), pitch, height, width, |y, dst| {
+		let row = &data[y * stride..][..width * input_bytes];
+		let dst = &mut dst[..width * output_bytes];
+		if input_bytes == output_bytes {
+			dst.copy_from_slice(row);
+		} else if wide {
+			for (out, float) in dst.chunks_exact_mut(2).zip(row.chunks_exact(4)) {
+				let v = f32::from_le_bytes(float.try_into().unwrap());
+				let q = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+				out.copy_from_slice(&q.to_le_bytes());
+			}
+		} else {
+			for (out, float) in dst.iter_mut().zip(row.chunks_exact(4)) {
+				let v = f32::from_le_bytes(float.try_into().unwrap());
+				*out = (v * 255.0).clamp(0.0, 255.0) as u8;
+			}
+		}
+	});
+	Ok(src)
 }
 
 /// Parse a pixel-format name (e.g. `yuv420p`) from a fixed-size,
@@ -4337,19 +4559,6 @@ fn default_sample_format_for_codec(codec: ffmpeg::codec::Id) -> Sample {
 /// at the first NUL. Returns `None` when the name is empty, is not valid
 /// UTF-8, or is not a pixel-format name FFmpeg recognizes — the caller then
 /// falls back to [`default_pixel_format_for_codec`].
-/// Whether the encoder's delivery pixel format is deeper than 8 bits, so the
-/// F32 render frames must be handed to swscale as 16-bit RGBA (10/12-bit
-/// delivery) instead of being quantized to 8-bit first.
-fn encoder_output_is_high_depth(params: &EncodingParams) -> bool {
-	let end = params
-		.video_pix_fmt
-		.iter()
-		.position(|&b| b == 0)
-		.unwrap_or(params.video_pix_fmt.len());
-	let name = str::from_utf8(&params.video_pix_fmt[..end]).unwrap_or("");
-	name.contains("10") || name.contains("12") || name.contains("16") || name.starts_with("p010")
-}
-
 fn pixel_format_from_name(buf: &[u8; 64]) -> Option<Pixel> {
 	let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
 	let name = str::from_utf8(&buf[..end]).ok()?;
@@ -4446,3 +4655,14 @@ fn audio_frame_position(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn standalone_image_excludes_sequences_and_timed_video() {
+	assert!(standalone_image("image2", 0, 1));
+	assert!(standalone_image("jpeg_pipe", 0, AV_NOPTS_VALUE));
+	assert!(standalone_image("png_pipe", 1, 0));
+	assert!(!standalone_image("image2", 0, 2));
+	assert!(!standalone_image("webp_pipe", 2, 1));
+	assert!(!standalone_image("mjpeg", 0, 0));
+	assert!(!standalone_image("mov,mp4,m4a,3gp,3g2,mj2", 1, 1));
+}

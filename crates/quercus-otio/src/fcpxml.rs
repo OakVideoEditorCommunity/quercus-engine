@@ -390,6 +390,7 @@ fn parse_xml(text: &str) -> Result<Node> {
 /// A parsed `<format>` resource.
 #[derive(Clone, Debug)]
 struct FormatInfo {
+	canvas: Option<(i32, i32)>,
 	/// `frameDuration` in seconds ("1001/30000s").
 	frame_duration: Rational,
 }
@@ -410,8 +411,7 @@ struct AssetInfo {
 /// `frameDuration` is required and must parse as an FCPXML time value. A
 /// missing `id`, a missing `frameDuration` or an unreadable duration is logged
 /// and skipped, so one broken resource cannot sink the whole document; the
-/// resulting [`FormatInfo`] is only the frame duration (rates are derived from
-/// it on demand).
+/// dimensions are optional.
 fn parse_format(node: &Node, formats: &mut HashMap<String, FormatInfo>) {
 	let Some(id) = node.attr("id") else {
 		eprintln!("quercusotio fcpxml: skipping <format> without an id");
@@ -430,7 +430,16 @@ fn parse_format(node: &Node, formats: &mut HashMap<String, FormatInfo>) {
 			return;
 		}
 	};
-	formats.insert(id.to_string(), FormatInfo { frame_duration });
+	formats.insert(
+		id.to_string(),
+		FormatInfo {
+			frame_duration,
+			canvas: node
+				.attr("width")
+				.and_then(|w| w.parse().ok())
+				.zip(node.attr("height").and_then(|h| h.parse().ok())),
+		},
+	);
 }
 
 /// Parse an `<asset>` resource into `assets`, keyed by its `id`.
@@ -769,11 +778,13 @@ fn parse_sequence(
 		.to_string();
 	let mut timeline = Timeline::new(name);
 
-	if let Some(tc_start) = node.attr("tcStart") {
-		let seconds = parse_time(tc_start)?;
-		timeline.global_start_time = Some(time_at_rate(seconds, rate));
-	}
+	// The sequence format remains authoritative even without a timecode origin.
+	let seconds = parse_time(node.attr("tcStart").unwrap_or("0s"))?;
+	timeline.global_start_time = Some(time_at_rate(seconds, rate));
 
+	if let Some((width, height)) = seq_format.canvas {
+		timeline.set_canvas(width, height);
+	}
 	set_fcpxml_metadata(&mut timeline, node, event, project, version);
 
 	let mut tracks = Vec::new();
@@ -862,10 +873,8 @@ pub fn from_fcpxml_file(path: impl AsRef<Path>) -> Result<Vec<Timeline>> {
 // Writer
 // ---------------------------------------------------------------------------
 
-/// Default frame size used for `<format>` resources (the OTIO model does
-/// not carry video dimensions; see README "Deviations").
-const DEFAULT_FORMAT_WIDTH: &str = "1920";
-const DEFAULT_FORMAT_HEIGHT: &str = "1080";
+/// Fallback when the resource has no dimensions.
+const DEFAULT_CANVAS: (i32, i32) = (1920, 1080);
 
 /// A `<format>` resource ready to be written.
 struct FormatEntry {
@@ -888,12 +897,12 @@ struct AssetEntry {
 }
 
 /// Resources accumulated while walking the timelines being exported.
-/// Formats are deduplicated by frame duration, assets by `src`.
+/// Formats are deduplicated by frame duration and dimensions, assets by `src`.
 #[derive(Default)]
 struct ResourceSet {
 	formats: Vec<FormatEntry>,
 	assets: Vec<AssetEntry>,
-	format_ids: HashMap<(i64, i64), String>,
+	format_ids: HashMap<(i64, i64, i32, i32), String>,
 	asset_ids: HashMap<String, String>,
 	next_id: usize,
 }
@@ -902,19 +911,28 @@ impl ResourceSet {
 	/// The `<format>` id for a frame duration, creating the resource (and
 	/// assigning an id) if it is not present yet.
 	fn format_id_for(&mut self, frame_duration: Rational) -> String {
-		let key = (frame_duration.numerator(), frame_duration.denominator());
+		self.sized_format(frame_duration, DEFAULT_CANVAS)
+	}
+
+	fn sized_format(&mut self, frame_duration: Rational, (width, height): (i32, i32)) -> String {
+		let key = (
+			frame_duration.numerator(),
+			frame_duration.denominator(),
+			width,
+			height,
+		);
 		if let Some(id) = self.format_ids.get(&key) {
 			return id.clone();
 		}
 		self.next_id += 1;
 		let id = format!("r{}", self.next_id);
-		let name = format_name(frame_duration);
+		let name = format_name(frame_duration, width, height);
 		self.formats.push(FormatEntry {
 			id: id.clone(),
 			name,
 			frame_duration,
-			width: DEFAULT_FORMAT_WIDTH.to_string(),
-			height: DEFAULT_FORMAT_HEIGHT.to_string(),
+			width: width.to_string(),
+			height: height.to_string(),
 		});
 		self.format_ids.insert(key, id.clone());
 		id
@@ -968,7 +986,10 @@ impl ResourceSet {
 	/// assets (the FCP X resources ordering), with asset ids following.
 	fn collect_from(&mut self, timeline: &Timeline) {
 		let seq_rate = sequence_rate_of(timeline);
-		self.format_id_for(frame_duration_of(seq_rate));
+		self.sized_format(
+			frame_duration_of(seq_rate),
+			timeline.canvas().unwrap_or(DEFAULT_CANVAS),
+		);
 		for child in timeline.tracks.children() {
 			let Some(track) = child.as_track() else {
 				continue;
@@ -1056,22 +1077,26 @@ impl ResourceSet {
 /// FCP X-style format name, e.g. "FFVideoFormat1920x1080p30" or
 /// "...p29_97". The name is informational; importers derive the rate from
 /// `frameDuration`.
-fn format_name(frame_duration: Rational) -> String {
+fn format_name(frame_duration: Rational, width: i32, height: i32) -> String {
 	let rate = rate_of(frame_duration).map(Rational::to_f64).unwrap_or(0.0);
 	let rate_str = if (rate - rate.round()).abs() < 1e-6 {
 		format!("{}", rate.round() as i64)
 	} else {
 		format!("{rate:.2}").replace('.', "_")
 	};
-	format!(
-		"FFVideoFormat{}x{}p{rate_str}",
-		DEFAULT_FORMAT_WIDTH, DEFAULT_FORMAT_HEIGHT
-	)
+	format!("FFVideoFormat{}x{}p{rate_str}", width, height)
 }
 
-/// The timeline rate: the rate of the first block carrying a source
+/// Prefer the sequence rate, then the first block carrying a source
 /// range, else 24 fps.
 fn sequence_rate_of(timeline: &Timeline) -> Rational {
+	if let Some(time) = timeline
+		.global_start_time
+		.as_ref()
+		.filter(|t| (0.001..=1000.0).contains(&t.rate()))
+	{
+		return Rational::from_double(time.rate());
+	}
 	for child in timeline.tracks.children() {
 		if let Some(track) = child.as_track() {
 			for block in track.children() {
@@ -1156,8 +1181,7 @@ fn write_event(writer: &mut Writer<Vec<u8>>, event: Event<'_>) -> Result<()> {
 ///
 /// Formats are emitted before assets (the FCP X ordering). Each `<format>`
 /// carries `id`, `name`, `frameDuration`, `width` and `height` — the
-/// dimensions are the fixed 1920x1080 default because the OTIO model does not
-/// carry video dimensions. Each `<asset>` carries `id`, `name` (the file name
+/// fallback size is 1920x1080. Each `<asset>` carries `id`, `name` (the file name
 /// of `src`, or the whole `src` when it has none), `src`, `format`,
 /// `duration`, `hasVideo` and `hasAudio`. Writes nothing at all when both
 /// lists are empty.
@@ -1356,7 +1380,10 @@ fn write_sequence(
 	let tc_format = metadata_string(timeline, "tcFormat").unwrap_or_else(|| "NDF".to_string());
 
 	let mut seq = BytesStart::new("sequence");
-	let seq_format_id = resources.format_id_for(frame_duration_of(seq_rate));
+	let seq_format_id = resources.sized_format(
+		frame_duration_of(seq_rate),
+		timeline.canvas().unwrap_or(DEFAULT_CANVAS),
+	);
 	push_attr(&mut seq, "format", &seq_format_id);
 	push_attr(&mut seq, "tcStart", &format_time(tc_start));
 	push_attr(&mut seq, "tcFormat", &tc_format);

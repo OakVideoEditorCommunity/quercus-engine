@@ -100,14 +100,19 @@ pub const RENDER_QUEUE_CAP: usize = 8;
 /// path to the media, but still small enough to bound latency.
 pub const DECODE_QUEUE_CAP: usize = 16;
 
-/// Decoded-frame LRU capacity, in frames (one 1080p F32 frame is ~33 MB).
-/// This buffer bridges the decode thread and the render request. It must be
-/// at least the number of prefetched frames the render queue can hold ahead
-/// of the consumer, otherwise every prefetch is evicted before the matching
-/// request arrives and the frame is decoded twice. The render queue is
-/// bounded at [`RENDER_QUEUE_CAP`] (8), so keep two slots of headroom for a
-/// priority reorder / in-flight request.
+/// Initial decoded-frame LRU capacity, in frames (one 1080p F32 frame is
+/// ~33 MB). [`PipelineBackend`] scales this budget with the montage track
+/// count so one track's prefetch cannot evict another track's pending frame
+/// before the render request arrives.
 pub const DECODE_LRU_CAP: usize = 10;
+
+pub(crate) fn decode_lru_capacity(tracks: usize) -> usize {
+	(tracks.max(1) * 4).clamp(DECODE_LRU_CAP, 32)
+}
+
+pub(crate) fn planar_frame_capacity(tracks: usize) -> usize {
+	(tracks.max(1) * 2).clamp(4, 16)
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
@@ -287,6 +292,7 @@ struct DecodeShared {
 struct DecodeInner {
 	counters: DecodeCounters,
 	lru_len: AtomicUsize,
+	lru_capacity: AtomicUsize,
 }
 
 /// The optional process-wide decode service (design §3.3): one decode
@@ -323,6 +329,7 @@ impl DecodeService {
 		let inner = Arc::new(DecodeInner {
 			counters: DecodeCounters::default(),
 			lru_len: AtomicUsize::new(0),
+			lru_capacity: AtomicUsize::new(lru_capacity),
 		});
 		let service = Arc::new(Self {
 			shared: shared.clone(),
@@ -332,7 +339,7 @@ impl DecodeService {
 		});
 		let spawned = std::thread::Builder::new()
 			.name("quercus-decode".into())
-			.spawn(move || decode_loop(shared, inner, lru_capacity));
+			.spawn(move || decode_loop(shared, inner));
 		// A failed spawn leaves the queue unreachable, so `request`
 		// reports the service as unavailable and the caller decodes
 		// inline.
@@ -367,6 +374,12 @@ impl DecodeService {
 		drop(queue);
 		shared.work.notify_one();
 		true
+	}
+
+	/// Change the frame budget for subsequent requests. Older entries are
+	/// evicted on the next cache insertion.
+	pub fn set_lru_capacity(&self, capacity: usize) {
+		self.inner.lru_capacity.store(capacity, Ordering::Relaxed);
 	}
 
 	/// Decode `request`, returning the frame. `None` means the service is
@@ -504,19 +517,19 @@ fn pop_command(shared: &DecodeShared) -> Option<DecodeCommand> {
 /// shutdown was requested; commands still in flight are dropped by the service
 /// teardown, whose disconnected reply senders make blocked requesters see
 /// `None` and fall back to inline decode. `lru_len` is reset to 0 on exit.
-fn decode_loop(shared: Arc<DecodeShared>, inner: Arc<DecodeInner>, lru_capacity: usize) {
+fn decode_loop(shared: Arc<DecodeShared>, inner: Arc<DecodeInner>) {
 	let mut lru: HashMap<DecodeRequest, (Texture, u64)> = HashMap::new();
 	let mut tick: u64 = 1;
 	while let Some(command) = pop_command(&shared) {
 		match command {
 			DecodeCommand::Request { request, reply } => {
-				let result = serve(&request, &mut lru, &mut tick, lru_capacity, &inner);
+				let result = serve(&request, &mut lru, &mut tick, &inner);
 				// The requester may have gone away; the frame is still
 				// cached, so the decode was not wasted.
 				let _ = reply.send(result);
 			}
 			DecodeCommand::Prefetch { request } => {
-				prefetch_into(&request, &mut lru, &mut tick, lru_capacity, &inner);
+				prefetch_into(&request, &mut lru, &mut tick, &inner);
 			}
 			DecodeCommand::Sync { reply } => {
 				let _ = reply.send(());
@@ -545,7 +558,6 @@ fn serve(
 	request: &DecodeRequest,
 	lru: &mut HashMap<DecodeRequest, (Texture, u64)>,
 	tick: &mut u64,
-	lru_capacity: usize,
 	inner: &DecodeInner,
 ) -> Result<Texture> {
 	inner.counters.requests.fetch_add(1, Ordering::Relaxed);
@@ -558,7 +570,7 @@ fn serve(
 		lru,
 		request.clone(),
 		texture.clone(),
-		lru_capacity,
+		inner.lru_capacity.load(Ordering::Relaxed),
 		inner,
 		tick,
 	);
@@ -578,7 +590,6 @@ fn prefetch_into(
 	request: &DecodeRequest,
 	lru: &mut HashMap<DecodeRequest, (Texture, u64)>,
 	tick: &mut u64,
-	lru_capacity: usize,
 	inner: &DecodeInner,
 ) {
 	if lru_get(lru, request, tick).is_some() {
@@ -587,7 +598,14 @@ fn prefetch_into(
 	}
 	match decode(request, inner) {
 		Ok(texture) => {
-			lru_insert(lru, request.clone(), texture, lru_capacity, inner, tick);
+			lru_insert(
+				lru,
+				request.clone(),
+				texture,
+				inner.lru_capacity.load(Ordering::Relaxed),
+				inner,
+				tick,
+			);
 			inner.lru_len.store(lru.len(), Ordering::Relaxed);
 		}
 		// Best-effort: a prefetch failure is counted, never raised — no
@@ -859,6 +877,11 @@ impl PipelineBackend {
 		// M4 playback read-ahead: queue the job's footage decodes before it
 		// reaches the render thread, so the decode thread works on frame
 		// N+1 while the render thread evaluates frame N.
+		let tracks = job.params.montage.len().max(1);
+		self.inner
+			.decode
+			.set_lru_capacity(decode_lru_capacity(tracks));
+		crate::eval::set_preview_track_count(tracks);
 		self.prefetch_decodes(&job);
 		let inner = &self.inner;
 		let mut queue = lock(&inner.queue);

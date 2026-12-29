@@ -106,9 +106,99 @@ pub fn replace_footage(project: &ProjectRef, footage: NodeId, path: &Path) -> Re
 	)
 }
 
+fn folder_view(graph: &Graph, id: NodeId) -> Option<&FolderBehavior> {
+	graph.get(id)?.behavior.as_any()?.downcast_ref()
+}
+
+/// Change only the project tree. Keep the graph node and all timeline references.
+pub fn move_entry(project: &ProjectRef, node: NodeId, folder: NodeId) -> Result<(), String> {
+	let (source, slot) = {
+		let guard = lock(project);
+		let graph = &guard.graph;
+		let source = graph
+			.get(node)
+			.and_then(|e| e.core.bin_folder)
+			.ok_or("Item not mounted")?;
+		let slot = folder_view(graph, source)
+			.and_then(|f| f.index_of_child(node))
+			.ok_or("Missing folder slot")?;
+		if source == folder {
+			return Ok(());
+		}
+		let mut cursor = folder;
+		let mut seen = std::collections::HashSet::new();
+		loop {
+			if cursor == node || !seen.insert(cursor) || !is_folder(graph, cursor) {
+				return Err("Invalid destination or folder cycle".into());
+			}
+			if cursor == guard.root {
+				break;
+			}
+			cursor = graph
+				.get(cursor)
+				.and_then(|e| e.core.bin_folder)
+				.ok_or("Detached folder")?;
+		}
+		(source, slot)
+	};
+	fn transfer(project: &ProjectRef, node: NodeId, from: NodeId, to: NodeId, index: usize) {
+		let mut guard = lock(project);
+		let graph = &mut guard.graph;
+		if !is_folder(graph, to) || graph.get(node).and_then(|e| e.core.bin_folder) != Some(from) {
+			return;
+		}
+		let Some(old) = graph
+			.get_mut(from)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<FolderBehavior>())
+		else {
+			return;
+		};
+		if !old.remove_child(node) {
+			return;
+		}
+		let new = graph
+			.get_mut(to)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<FolderBehavior>()
+			.unwrap();
+		new.children.insert(index.min(new.children.len()), node);
+		graph.get_mut(node).unwrap().core.bin_folder = Some(to);
+	}
+	let redo = project.clone();
+	let undo = project.clone();
+	push_command(
+		quercus_undo::undocommand::UndoCommand::from_closures(
+			move || transfer(&redo, node, source, folder, usize::MAX),
+			move || transfer(&undo, node, folder, source, slot),
+		),
+		"Move Entry",
+	)
+}
+
 /// Deletes a project-bin entry, including its folder mount, as one undoable
 /// "Delete Entry" command. Undo restores the graph node and original folder slot.
 pub fn delete_entry(project: &ProjectRef, node: NodeId) -> Result<(), String> {
+	{
+		let guard = lock(project);
+		let graph = &guard.graph;
+		if node == guard.root || graph.get(node).and_then(|e| e.core.bin_folder).is_none() {
+			return Err("Not a mounted bin item".into());
+		}
+		if folder_view(graph, node).is_some_and(|f| !f.children.is_empty()) {
+			return Err("Folder is not empty".into());
+		}
+		if graph
+			.output_connections(node)
+			.iter()
+			.any(|(to, input, _)| input != "child_in" || !is_folder(graph, *to))
+		{
+			return Err("Project item is in use".into());
+		}
+	}
 	push_command(
 		quercus_task::nodeops::remove_node_command(project.clone(), node),
 		"Delete Entry",
@@ -387,8 +477,7 @@ pub(crate) fn library() -> Result<quercus_storage::uri::StorageUri, String> {
 /// The library URI selecting one row (`…?project=<uuid>`).
 pub(crate) fn project_uri(uuid: &str) -> Result<quercus_storage::uri::StorageUri, String> {
 	let uri = library()?;
-	quercus_storage::uri::StorageUri::parse(&format!("{}?project={uuid}", uri.to_uri_string()))
-		.map_err(|e| e.to_string())
+	crate::storage::library_row_uri(&uri, uuid).map_err(|_| "invalid project selector".to_string())
 }
 
 /// Creates the legacy project-library client used by the domain facade.
@@ -667,4 +756,56 @@ pub(super) fn prepare_edit(
 		quercus_undo::error::Error::Failed(message) => message,
 		other => other.to_string(),
 	})
+}
+
+/// Edit project metadata only. Keep the demuxer's original layout and samples.
+pub fn set_audio_routing(
+	project: &ProjectRef,
+	node: NodeId,
+	gains: Vec<f64>,
+) -> Result<(), String> {
+	let (layout, old) = {
+		let p = lock(project);
+		let f = footage_behavior(&p.graph, node).ok_or("Not footage")?;
+		(
+			f.audio_params(0).ok_or("No audio stream")?.channel_layout,
+			f.routing.clone(),
+		)
+	};
+	let inputs = layout.count_ones() as usize;
+	if inputs == 0
+		|| gains.len() > inputs * 8
+		|| gains.len() % inputs != 0
+		|| gains.iter().any(|v| !v.is_finite() || v.abs() > 4.)
+	{
+		return Err("Invalid audio channel matrix".into());
+	}
+	let next = (!gains.is_empty()).then(|| {
+		(
+			layout,
+			gains.into_iter().map(|g| g as f32).collect::<Vec<_>>(),
+		)
+	});
+	if next == old {
+		return Ok(());
+	}
+	let set = move |project: &ProjectRef, value: &Option<(u64, Vec<f32>)>| {
+		if let Some(f) = lock(project)
+			.graph
+			.get_mut(node)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|v| v.downcast_mut::<FootageBehavior>())
+		{
+			f.routing = value.clone();
+		}
+	};
+	let redo = project.clone();
+	let undo = project.clone();
+	push_command(
+		quercus_undo::undocommand::UndoCommand::from_closures(
+			move || set(&redo, &next),
+			move || set(&undo, &old),
+		),
+		"Audio Channels",
+	)
 }

@@ -140,6 +140,25 @@ impl Frame {
 		};
 	}
 
+	/// Take ownership of a decoder buffer already in the frame's exact row layout.
+	pub fn adopt_pixels(&mut self, data: Vec<u8>) -> error::Result<()> {
+		let params = self.params.as_ref().ok_or(error::Error::State)?;
+		let format = pixel_format_from_i32(params.format.code());
+		let stride = self.linesize_bytes;
+		if self.is_allocated()
+			|| !params.is_valid()
+			|| stride <= 0
+			|| i64::from(stride)
+				< i64::from(params.width) * i64::from(bytes_per_pixel(format, VIDEO_CHANNELS))
+			|| (stride as usize).checked_mul(params.height as usize) != Some(data.len())
+		{
+			return Err(error::Error::Invalid);
+		}
+		self.data = data;
+		self.allocated_format = format;
+		Ok(())
+	}
+
 	/// Allocate the pixel buffer from the current params.
 	pub fn allocate(&mut self) -> error::Result<()> {
 		let params = match &self.params {
@@ -168,6 +187,11 @@ impl Frame {
 		self.allocated_format = format;
 
 		Ok(())
+	}
+
+	/// Parameters can be edited without reallocating the backing store.
+	pub(crate) fn has_current_format(&self) -> bool {
+		self.is_allocated() && self.allocated_format == self.format()
 	}
 
 	/// 1 when the pixel buffer is allocated.
@@ -345,6 +369,20 @@ mod tests {
 	}
 
 	#[test]
+	fn adopting_pixels_validates_layout_before_replacing_storage() {
+		assert!(Frame::new().adopt_pixels(vec![1]).is_err());
+		let mut f = frame(33, 2);
+		let size = f.linesize_bytes() as usize * 2;
+		for invalid in [0, size - 1, size + 1] {
+			assert!(f.adopt_pixels(vec![0; invalid]).is_err());
+			assert!(!f.is_allocated());
+		}
+		f.adopt_pixels(vec![9; size]).unwrap();
+		assert!(f.adopt_pixels(vec![0; size]).is_err());
+		assert_eq!(f.data().unwrap(), vec![9; size]);
+	}
+
+	#[test]
 	fn linesize_is_32_byte_aligned_for_u8() {
 		// U8 RGBA: 4 bytes/pixel, width rounded up to a 32-byte boundary.
 		assert_eq!(Frame::generate_linesize_bytes(PixelFormat::U8, 9), 4 * 32);
@@ -360,6 +398,17 @@ mod tests {
 		assert_eq!(Frame::generate_linesize_bytes(PixelFormat::U16, 16), 8 * 32);
 		// U10 is a packed 4-byte RGBA pixel regardless of channel count.
 		assert_eq!(Frame::generate_linesize_bytes(PixelFormat::U10, 16), 4 * 32);
+	}
+
+	#[test]
+	fn adopt_pixels_preserves_allocation_and_validates_padding() {
+		let mut f = frame(33, 2);
+		let pixels = vec![7; 64 * 2 * 4];
+		let ptr = pixels.as_ptr();
+		f.adopt_pixels(pixels).unwrap();
+		assert!(f.has_current_format());
+		assert!(f.adopt_pixels(vec![1; 33 * 2 * 4]).is_err());
+		assert_eq!(f.data().unwrap().as_ptr(), ptr);
 	}
 
 	#[test]

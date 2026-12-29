@@ -79,14 +79,17 @@ fn main() {
 		}
 		env::join_paths(paths).unwrap_or_default()
 	};
+	// Keep consumers before their dependencies. GNU ld does not rescan an
+	// archive: libavfilter's DCT users must precede libavcodec, notably on
+	// AArch64 where the final crate order differs from x86-64.
 	const FFMPEG_LIBS: [&str; 7] = [
+		"libavdevice",
+		"libavfilter",
 		"libavformat",
 		"libavcodec",
-		"libavfilter",
-		"libavdevice",
-		"libavutil",
 		"libswscale",
 		"libswresample",
+		"libavutil",
 	];
 	let run = |program: &str| {
 		Command::new(program)

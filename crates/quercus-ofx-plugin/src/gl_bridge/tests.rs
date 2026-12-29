@@ -41,6 +41,25 @@ fn u8_params(w: i32, h: i32) -> VideoParams {
 	p
 }
 
+fn f32_samples(bytes: &[u8]) -> Vec<f32> {
+	bytes
+		.chunks_exact(4)
+		.map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+		.collect()
+}
+
+fn texture_roundtrip_f32(tex: i32, w: i32, h: i32, clear: Option<[f32; 4]>) -> Vec<f32> {
+	let fbo = create_fbo(tex, w, h).expect("depth texture FBO should be complete");
+	bind_fbo(fbo);
+	if let Some([r, g, b, a]) = clear {
+		gl_clear_color(r, g, b, a);
+		gl_clear();
+	}
+	let img = read_pixels_to_image(w, h, &f32_params(w, h)).expect("F32 readback should succeed");
+	delete_fbo(fbo);
+	f32_samples(&img.data.as_slice()[..w as usize * h as usize * 16])
+}
+
 /// Real GL context evidence: a non-empty version string is available after
 /// acquire.
 #[test]
@@ -202,6 +221,75 @@ fn input_texture_upload_roundtrip() {
 	}
 }
 
+/// Every negotiated depth gets its true sized GL storage. F32 upload and F32
+/// readback exercise GL's conversion, including normalized clamping and the
+/// existing vertical flip, through real offscreen FBOs.
+#[test]
+fn depth_storage_internal_format_and_f32_roundtrip() {
+	let Some(_g) = maybe_gl() else {
+		return;
+	};
+	let (w, h) = (2, 2);
+	let source: [f32; 16] = [
+		0.0, 0.25, 0.5, 1.0, -0.25, 1.25, 0.125, 0.75, 0.33333334, 0.6666667, 0.0001,
+		0.0, 1.0, 0.5, 0.25, 1.0,
+	];
+	let pixels: Vec<u8> = source.iter().flat_map(|v| v.to_ne_bytes()).collect();
+	let clear: [f32; 4] = [0.1, 0.25, 0.75, 0.5];
+	let cases = [
+		(BitDepth::Float, 0x8814, 1e-6, false),
+		(BitDepth::Half, 0x881A, 5e-4, false),
+		(BitDepth::Short, 0x805B, 2e-5, true),
+		(BitDepth::Byte, 0x8058, 4e-3, true),
+	];
+
+	for (depth, internal, tolerance, normalized) in cases {
+		let output = create_output_texture_depth(w, h, depth)
+			.unwrap_or_else(|e| panic!("{depth:?} output creation failed: {e}"));
+		assert_eq!(
+			texture_internal_format(output).expect("query output internal format"),
+			internal,
+			"{depth:?} output storage"
+		);
+		let got = texture_roundtrip_f32(output, w, h, Some(clear));
+		delete_gl_texture(output);
+		for (i, value) in got.iter().enumerate() {
+			let expected = if normalized {
+				clear[i % 4].clamp(0.0, 1.0)
+			} else {
+				clear[i % 4]
+			};
+			assert!(
+				(value - expected).abs() <= tolerance,
+				"{depth:?} output sample {i}: got {value} want {expected}"
+			);
+		}
+
+		let input = upload_input_texture_depth(w, h, &pixels, depth)
+			.unwrap_or_else(|e| panic!("{depth:?} input upload failed: {e}"));
+		assert_eq!(
+			texture_internal_format(input).expect("query input internal format"),
+			internal,
+			"{depth:?} input storage"
+		);
+		let got = texture_roundtrip_f32(input, w, h, None);
+		delete_gl_texture(input);
+		let stride = w as usize * 4;
+		for (i, value) in got.iter().enumerate() {
+			let row = i / stride;
+			let source_row = h as usize - 1 - row;
+			let mut expected = source[source_row * stride + i % stride];
+			if normalized {
+				expected = expected.clamp(0.0, 1.0);
+			}
+			assert!(
+				(value - expected).abs() <= tolerance,
+				"{depth:?} input sample {i}: got {value} want {expected}"
+			);
+		}
+	}
+}
+
 /// Linux real-GPU zero-copy: an `OPAQUE_FD` exported by wgpu/Vulkan is
 /// imported by GL as the same GPU memory, and the Vulkan/wgpu side can
 /// still use it after the plugin writes the GL texture.
@@ -354,5 +442,30 @@ fn acquire_is_reentrant_on_same_thread() {
 		let inner2 = acquire().expect("second nested acquire should succeed");
 		assert!(gl_version_string().is_some());
 		drop(inner2);
+	}
+}
+
+#[test]
+fn tight_transfers_guard_pixel_buffers_and_restore_foreign_state() {
+	use std::cell::Cell;
+	for pack in [true, false] {
+		let base = if pack { 0x0d00 } else { 0x0cf0 };
+		let old = [1, 1, 517, 5, 7, 8];
+		let values = old.map(Cell::new);
+		let buffer = Cell::new(87u32);
+		{
+			let _guard = tight_pixels(pack, |key, out| {
+				*out = if key == if pack { 0x88ed } else { 0x88ef } {
+					buffer.get() as i32
+				} else { values[(key-base) as usize].get() };
+			}, |key, v| values[(key-base) as usize].set(v), |target, id| {
+				assert_eq!(target, if pack {0x88eb} else {0x88ec});
+				buffer.set(id);
+			});
+			assert_eq!(buffer.get(), 0);
+			assert_eq!(values.each_ref().map(Cell::get), [0,0,0,0,0,1]);
+		}
+		assert_eq!(buffer.get(), 87);
+		assert_eq!(values.each_ref().map(Cell::get), old);
 	}
 }

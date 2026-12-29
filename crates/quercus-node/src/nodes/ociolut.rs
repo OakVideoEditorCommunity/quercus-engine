@@ -103,7 +103,7 @@ impl OCIOLutNode {
 	/// status bar; here it is only recorded and read back via
 	/// [`Self::last_error`].
 	#[allow(dead_code)] // C++ parity setter; the tests feed it through
-					 // `last_error`.
+						// `last_error`.
 	fn set_last_error(&self, error: &str) {
 		let mut state = self.state.lock().unwrap();
 		if state.last_error == error {
@@ -146,7 +146,7 @@ impl OCIOLutNode {
 	/// `is_main_process()`): true when a render manager exists (the
 	/// render worker never creates one).
 	#[allow(dead_code)] // C++ parity probe; constants-only in the Rust model.
-					 // The tests assert the worker answer directly.
+						// The tests assert the worker answer directly.
 	fn is_main_process() -> bool {
 		// The C++ probes `quercusrender_manager_available()`, which the
 		// quercusrender bridge does not expose. Without a render manager (the
@@ -202,7 +202,9 @@ impl OCIOLutNode {
 	/// branch (the node then passes its input through unchanged).
 	/// `// CPP-PARITY: ociolut.cpp` `create_processor_from_inputs()`.
 	fn create_processor_from_inputs(&self, core: &NodeCore) -> bool {
-		let path = Self::file_path(core);
+		let path = quercus_core::pathmapping::resolve_path(path::Path::new(&Self::file_path(core)))
+			.to_string_lossy()
+			.into_owned();
 		let direction = Self::read_direction_input(core);
 
 		// Reset both processor slots and the cache markers, recording

@@ -1,4 +1,5 @@
 use super::*;
+use quercus_node::block::clip_input;
 use quercus_node::project::Project;
 use quercus_node::sequence::SequenceBehavior;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -306,4 +307,94 @@ fn existing_unscoped_import_and_export_still_roundtrip() {
 	assert!((exported_cues[0].out_seconds - 2.5).abs() < 0.05);
 	let _ = std::fs::remove_file(path);
 	let _ = std::fs::remove_file(output);
+}
+
+#[test]
+fn style_and_export_follow_text_through_effect_chain() {
+	let _g = crate::editor_commands::test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, sequence) = test_project();
+	let path = temp_srt(
+		"effect_chain",
+		"1\n00:00:01,000 --> 00:00:02,000\nBehind effects\n",
+	);
+	import_srt(&project, sequence, 0, &path).expect("import");
+	let clip = track_clips(&project, sequence)[0];
+	let source = text_source(&project, clip).expect("text source");
+	let before = read_subtitle_style(&project, clip).expect("initial style");
+	let effect = crate::effect::insert_impl(
+		&project,
+		clip,
+		usize::MAX,
+		"org.olivevideoeditor.Olive.opacity",
+	)
+	.expect("insert effect");
+	assert_eq!(text_source(&project, clip), Some(effect));
+	assert_eq!(
+		crate::effect::media_source(&lock(&project).graph, clip),
+		Some(source)
+	);
+
+	apply_subtitle_style(&project, clip, &custom_style()).expect("style behind effect");
+	assert_eq!(
+		read_subtitle_style(&project, clip),
+		Some(custom_style()),
+		"style reads through the effect chain"
+	);
+	let output = temp_srt("effect_chain_out", "");
+	assert_eq!(export_srt(&project, sequence, &output), Ok(1));
+	let exported = std::fs::read_to_string(&output).unwrap();
+	let cues = parse_srt(exported.as_bytes()).expect("reparse export");
+	assert_eq!(cues.len(), 1);
+	assert_eq!(cues[0].text, "Behind effects");
+
+	quercus_undo::global::undo().expect("undo style");
+	assert_eq!(read_subtitle_style(&project, clip), Some(before));
+	assert_eq!(
+		text_source(&project, clip),
+		Some(effect),
+		"styling and undo leave the effect chain intact"
+	);
+	quercus_undo::global::redo().expect("redo style");
+	assert_eq!(read_subtitle_style(&project, clip), Some(custom_style()));
+	let _ = std::fs::remove_file(path);
+	let _ = std::fs::remove_file(output);
+}
+
+#[test]
+fn unused_layout_fields_do_not_block_srt_import() {
+	let _g = crate::editor_commands::test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, sequence) = test_project();
+	let path = temp_srt(
+		"unused_layout",
+		"1\n00:00:00,000 --> 00:00:01,000\nFirst\n\n2\n00:00:01,000 --> 00:00:02,000\nSecond\n",
+	);
+	let style = SubtitleStyle {
+		font_size: 36.0,
+		margin_h: f32::NAN,
+		margin_v: f32::INFINITY,
+		line_spacing: f32::NEG_INFINITY,
+		..SubtitleStyle::default()
+	};
+	assert_eq!(style.validate(), Ok(()));
+	assert_eq!(
+		import_srt_styled(&project, sequence, 0, &path, &style),
+		Ok(2),
+		"ignored fields must not reject the whole import"
+	);
+	let clips = track_clips(&project, sequence);
+	assert_eq!(clips.len(), 2);
+	for clip in clips {
+		let applied = read_subtitle_style(&project, clip).expect("applied style");
+		assert_eq!(applied.font_size, 36.0);
+		assert_eq!(applied.margin_h, 0.0);
+		assert_eq!(applied.margin_v, 0.0);
+		assert_eq!(applied.line_spacing, 1.0);
+	}
+	quercus_undo::global::undo().expect("undo import group");
+	assert!(track_clips(&project, sequence).is_empty());
+	quercus_undo::global::redo().expect("redo import group");
+	assert_eq!(track_clips(&project, sequence).len(), 2);
+	let _ = std::fs::remove_file(path);
 }

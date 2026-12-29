@@ -295,7 +295,7 @@ fn host_honours_temporal_input_times() {
 	// aspect before asking the plugin for temporal dependencies.
 	let mut wide_source = current.clone();
 	if let Texture::Cpu(frame) = &mut wide_source {
-		frame.params.pixel_aspect_num = 2;
+		std::sync::Arc::make_mut(frame).params.pixel_aspect_num = 2;
 	}
 	let mut wide = probe.clone();
 	if let JobSpec::Plugin { values, inputs, .. } = &mut wide {
@@ -306,7 +306,7 @@ fn host_honours_temporal_input_times() {
 		let Texture::Cpu(frame) = &mut inputs[0].1 else {
 			panic!()
 		};
-		frame.params.pixel_aspect_num = 2;
+		std::sync::Arc::make_mut(frame).params.pixel_aspect_num = 2;
 	}
 	assert_eq!(
 		client.plan(&wide, &wide_source).unwrap(),
@@ -356,7 +356,7 @@ fn host_renders_plugin_job_and_forwards_progress() {
 
 	let mut fields = source_texture(4, 4);
 	if let Texture::Cpu(f) = &mut fields {
-		f.params.interlacing = 1;
+		std::sync::Arc::make_mut(f).params.interlacing = 1;
 	}
 	let woven = client.submit(&plugin_spec(&fields), &fields).unwrap();
 	assert_eq!(woven.params.interlacing, 1);

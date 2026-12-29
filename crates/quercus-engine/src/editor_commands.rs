@@ -12,6 +12,8 @@ pub use parameters::*;
 pub use project::*;
 pub(crate) mod sequence;
 pub use sequence::*;
+mod sequence_properties;
+pub use sequence_properties::*;
 mod media;
 pub use media::*;
 mod library;

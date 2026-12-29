@@ -629,6 +629,81 @@ pub unsafe extern "C" fn quercus_audio_levelmeter_analyze(
 	true
 }
 
+use quercus_audio::capture::Capture;
+use std::ffi::c_void;
+
+/// Start a mono input stream. Empty name selects the system default.
+/// Returns null if the requested device or its default format is unavailable.
+///
+/// # Safety
+/// Supply a readable UTF-8 name of len bytes and a writable rate. Use the
+/// returned handle only from the opening thread, releasing it exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_capture_open(
+	name: *const u8,
+	len: usize,
+	rate: *mut i32,
+) -> *mut c_void {
+	if rate.is_null() || len > 65536 || (len != 0 && name.is_null()) {
+		return std::ptr::null_mut();
+	}
+	let bytes = if len == 0 {
+		&[]
+	} else {
+		unsafe { std::slice::from_raw_parts(name, len) }
+	};
+	let Some(input) = std::str::from_utf8(bytes)
+		.ok()
+		.and_then(|s| std::panic::catch_unwind(|| Capture::open(s)).ok().flatten())
+	else {
+		return std::ptr::null_mut();
+	};
+	unsafe {
+		*rate = input.rate as i32;
+	}
+	Box::into_raw(Box::new(input)).cast()
+}
+
+/// Drain up to capacity mono samples. Returns -1 on stream failure or overrun.
+///
+/// # Safety
+/// Pass an exclusive live handle and a writable array of capacity floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_capture_read(
+	handle: *mut c_void,
+	samples: *mut f32,
+	capacity: usize,
+) -> i32 {
+	if handle.is_null() || samples.is_null() || capacity > 1048576 {
+		return -1;
+	}
+	let input = unsafe { &mut *handle.cast::<Capture>() };
+	let out = unsafe { std::slice::from_raw_parts_mut(samples, capacity) };
+	input.read(out).map_or(-1, |n| n as i32)
+}
+
+/// Stop capture without discarding unread samples.
+///
+/// # Safety
+/// Pass null or an exclusive live capture handle on the opening thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_capture_stop(handle: *mut c_void) {
+	if let Some(input) = unsafe { handle.cast::<Capture>().as_mut() } {
+		input.stop();
+	}
+}
+
+/// Stop capture and discard the queue.
+///
+/// # Safety
+/// Pass null or an exclusive live capture handle exactly once on the opening thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_capture_release(handle: *mut c_void) {
+	if !handle.is_null() {
+		drop(unsafe { Box::from_raw(handle.cast::<Capture>()) });
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

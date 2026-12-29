@@ -32,6 +32,8 @@ pub mod flags {
 	pub const HIDDEN: u32 = 1 << 3;
 	/// Does not trigger invalidation on change.
 	pub const IGNORE_INVALIDATIONS: u32 = 1 << 4;
+	/// Session-only value, excluded from serialized node state.
+	pub const TRANSIENT: u32 = 1 << 5;
 }
 
 /// One input (scalar) or one array element slot's descriptor.

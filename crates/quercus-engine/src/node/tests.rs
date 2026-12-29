@@ -277,6 +277,25 @@ fn sequence_track_tracklist_traversal() {
 		assert_eq!(quercus_tracklist_track_count(project, tl), 1);
 		let tr = quercus_tracklist_track_at(project, tl, 0);
 		assert_eq!(quercus_track_block_count(project, tr), 0);
+		let mut pixels = [7.0f32; 16];
+		let mut preview = |track, den, capacity| {
+			crate::render::quercus_render_preview_f32(
+				project,
+				found_seq,
+				track,
+				crate::coretypes::QuercusRational { num: 0, den },
+				2,
+				2,
+				false,
+				pixels.as_mut_ptr(),
+				capacity,
+			)
+		};
+		assert_eq!(preview(tr, 1, 15), -1);
+		assert_eq!(preview(tr, i64::MIN, 16), -1);
+		assert_eq!(preview(tr, 0, 16), -1);
+		assert_eq!(preview(tl, 1, 16), -1);
+		assert_eq!(preview(tr, 1, 16), 0);
 		quercus_project_release(project);
 	}
 }
@@ -457,5 +476,88 @@ fn reversed_clip_flag_is_independent_of_speed() {
 		assert_eq!(quercus_block_speed(p, id), 1.);
 		assert!(!quercus_block_reversed(p, 0));
 		quercus_project_release(p);
+	}
+}
+
+#[test]
+fn video_length_tracks_video_ordinal_not_longest_stream() {
+	let project = project_with_footage();
+	unsafe {
+		let root = quercus_project_root(project);
+		let child = quercus_folder_child_at(project, root, 0);
+		{
+			let mut guard = (*project).inner.lock().unwrap();
+			let entry = guard.graph.get_mut(node_id(child).unwrap()).unwrap();
+			let footage = entry
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<FootageBehavior>()
+				.unwrap();
+			for (index, seconds) in [30, 2, 10, 0].into_iter().enumerate() {
+				footage.streams.push(quercus_node::footage::StreamInfo {
+					index: index as i32,
+					is_video: index != 0,
+					video: None,
+					audio: None,
+					duration: quercus_core::Rational::new(seconds, 1),
+				});
+			}
+		}
+		assert_eq!(quercus_footage_video_length(project, child).num, 10);
+		let unknown = quercus_footage_video_stream_length(project, child, 2);
+		assert_eq!((unknown.num, unknown.den), (0, 1));
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 0).num,
+			2
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 1).num,
+			10
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, 3).den,
+			0
+		);
+		assert_eq!(
+			quercus_footage_video_stream_length(project, child, -1).den,
+			0
+		);
+		quercus_project_release(project);
+	}
+}
+
+#[test]
+fn render_copy_keeps_viewer_ids_after_deletion() {
+	let project = quercus_project_new();
+	assert!(!project.is_null());
+	// SAFETY: both handles stay live until their respective releases.
+	unsafe {
+		let hole = {
+			let mut p = (*project).inner.lock().unwrap();
+			let (core, behavior) = quercus_node::block::clip_create();
+			p.graph.add_node(core, behavior)
+		};
+		let (name, len) = cstr_arg("Export");
+		let viewer = quercus_sequence_create(project, name, len);
+		(*project)
+			.inner
+			.lock()
+			.unwrap()
+			.graph
+			.remove_node(hole)
+			.unwrap();
+		let copy = quercus_project_deep_copy(project);
+		assert!(!copy.is_null());
+		quercus_project_release(project);
+		let (mut width, mut height) = (0, 0);
+		assert!(quercus_sequence_geometry(
+			copy,
+			viewer,
+			&mut width,
+			&mut height
+		));
+		assert!(width > 0 && height > 0);
+		quercus_project_release(copy);
 	}
 }

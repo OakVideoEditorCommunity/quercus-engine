@@ -76,6 +76,7 @@ pub mod gl_render;
 pub mod image_effect;
 pub mod interact;
 pub mod memory;
+pub mod dialog;
 pub mod message;
 pub mod multithread;
 pub mod param;
@@ -335,6 +336,8 @@ pub fn fetch_suite(name: &str, version: i32) -> Option<*const ffi::c_void> {
 		("OfxMemorySuite", 1) => ptr(memory::suite_v1()),
 		("OfxImageEffectSuite", 1) => ptr(image_effect::suite_v1()),
 		("OfxParameterSuite", 1) => ptr(param::suite_v1()),
+		("OfxDialogSuite", 1) if dialog::available() => ptr(&dialog::V1_TABLE),
+		("OfxDialogSuite", 2) if dialog::available() => ptr(&dialog::V2_TABLE),
 		("OfxMessageSuite", 1) => ptr(message::suite_v1()),
 		("OfxMessageSuite", 2) => ptr(message::suite_v2()),
 		("OfxProgressSuite", 1) => ptr(progress::suite_v1()),
@@ -401,7 +404,7 @@ mod tests {
 		assert!(fetch_suite("OfxInteractSuite", 2).is_none());
 		assert!(fetch_suite("OfxDrawSuite", 2).is_none());
 		assert!(fetch_suite("OfxParametricParameterSuite", 2).is_none());
-		assert!(fetch_suite("OfxDialogSuite", 1).is_none());
+		assert!(fetch_suite("OfxDialogSuite", 3).is_none());
 		assert!(fetch_suite("OfxBogusSuite", 1).is_none());
 		assert!(fetch_suite("", 1).is_none());
 	}

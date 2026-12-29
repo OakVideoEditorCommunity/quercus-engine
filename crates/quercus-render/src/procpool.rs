@@ -677,7 +677,9 @@ pub fn gpu_vram_bytes() -> Option<(u64, u64)> {
 
 /// NVIDIA vram pair (`(free, total)` bytes) via `nvidia-smi`.
 fn nvidia_vram_bytes() -> Option<(u64, u64)> {
-	let output = std::process::Command::new("nvidia-smi")
+	let mut command = std::process::Command::new("nvidia-smi");
+	quercus_core::miscutils::hide_console_window(&mut command);
+	let output = command
 		.args([
 			"--query-gpu=memory.free,memory.total",
 			"--format=csv,noheader,nounits",

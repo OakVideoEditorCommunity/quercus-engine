@@ -86,13 +86,15 @@
 //!
 //! ## Readback format conversion (real and correct)
 //!
-//! The internal format of the output GL texture is chosen from the target
-//! frame format (pipeline F32 → `GL_RGBA32F`, U8 target → `GL_RGBA8`).
-//! `glReadPixels` reads back according to the texture type (`GL_FLOAT` or
+//! Depth-aware adapters allocate `GL_RGBA32F`, `GL_RGBA16F`, normalized
+//! `GL_RGBA16`, or normalized `GL_RGBA8` from the negotiated OFX depth. Their
+//! input is always tightly packed F32 RGBA, so GL performs the storage
+//! conversion. Legacy `VideoParams` entry points retain their F32/U8 behavior.
+//! `glReadPixels` reads according to the legacy params (`GL_FLOAT` or
 //! `GL_UNSIGNED_BYTE`), flipping vertically (GL origin bottom-left vs
-//! framebuffer origin top-left), and normalizes U8 to F32 by `v/255.0` —
-//! matching the CPU path output format (F32 RGBA) and assembled via
-//! `write_output_frame`.
+//! framebuffer origin top-left), and normalizes U8 to F32 by `v/255.0`.
+//! Depth-aware callers use F32 readback for every storage depth, matching the
+//! CPU path output format (F32 RGBA) assembled via `write_output_frame`.
 
 use crate::error;
 use quercus_core::backend;
@@ -195,6 +197,26 @@ pub fn create_output_texture(w: i32, h: i32, params: &VideoParams) -> error::Res
 	imp::create_output_texture(w, h, params)
 }
 
+/// Creates an output GL texture with storage selected by the negotiated OFX
+/// bit depth: Float → RGBA32F, Half → RGBA16F, Short → normalized RGBA16,
+/// Byte → normalized RGBA8. Returns the real GL texture name.
+///
+/// # Safety
+///
+/// Requires the GL context to be current (called while a [`GlGuard`] is
+/// held).
+pub fn create_output_texture_depth(
+	w: i32,
+	h: i32,
+	depth: crate::image::BitDepth,
+) -> error::Result<i32> {
+	#[cfg(all(test, target_os = "macos"))]
+	if real_gl_gated() {
+		return Err(gl_gated_error());
+	}
+	imp::create_output_texture_depth(w, h, depth)
+}
+
 /// Creates an input GL texture (RGBA32F) and uploads the F32 pixel data,
 /// returning the real GL texture name. `pixels` must be `w*h*4*4` bytes
 /// (tightly packed RGBA F32, row-major).
@@ -209,6 +231,29 @@ pub fn create_input_texture(w: i32, h: i32, pixels: &[u8]) -> error::Result<i32>
 		return Err(gl_gated_error());
 	}
 	imp::create_input_texture(w, h, pixels)
+}
+
+/// Creates an input GL texture with storage selected by `depth` and uploads
+/// tightly packed F32 RGBA pixels. GL converts the F32 samples to RGBA32F,
+/// RGBA16F, normalized RGBA16, or normalized RGBA8 storage. Returns the real
+/// GL texture name. `pixels` must contain at least `w*h*4*4` bytes (exactly
+/// that many on macOS), row-major.
+///
+/// # Safety
+///
+/// Requires the GL context to be current (called while a [`GlGuard`] is
+/// held).
+pub fn upload_input_texture_depth(
+	w: i32,
+	h: i32,
+	pixels: &[u8],
+	depth: crate::image::BitDepth,
+) -> error::Result<i32> {
+	#[cfg(all(test, target_os = "macos"))]
+	if real_gl_gated() {
+		return Err(gl_gated_error());
+	}
+	imp::upload_input_texture_depth(w, h, pixels, depth)
 }
 
 /// Deletes a GL texture (a product of [`create_output_texture`] /
@@ -391,6 +436,45 @@ pub fn is_current() -> bool {
 
 // ---- Platform implementations ------------------------------------------
 
+// Plugins share this context with the host. A bound pixel buffer turns
+// our pointer into a byte offset. Row skips or a foreign stride can also
+// move a transfer outside the tight Rust slice. Restore the plugin's state
+// on every exit, including failed allocations.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+struct PixelStore<F: FnOnce()>(Option<F>);
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+impl<F: FnOnce()> Drop for PixelStore<F> {
+	fn drop(&mut self) {
+		if let Some(restore) = self.0.take() { restore(); }
+	}
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn tight_pixels(
+	pack: bool,
+	get: impl Fn(u32, &mut i32),
+	store: impl Fn(u32, i32),
+	bind: impl Fn(u32, u32),
+) -> impl Drop {
+	let (base, target, binding) = if pack { (0x0d00, 0x88eb, 0x88ed) }
+		else { (0x0cf0, 0x88ec, 0x88ef) };
+	let mut buffer = 0;
+	get(binding, &mut buffer);
+	bind(target, 0);
+	// SWAP_BYTES, LSB_FIRST, ROW_LENGTH, SKIP_ROWS, SKIP_PIXELS, ALIGNMENT.
+	let mut previous = [0; 6];
+	for (i, value) in previous.iter_mut().enumerate() {
+		get(base + i as u32, value);
+		store(base + i as u32, i32::from(i == 5));
+	}
+	PixelStore(Some(move || {
+		for (i, value) in previous.into_iter().enumerate() {
+			store(base + i as u32, value);
+		}
+		bind(target, buffer as u32);
+	}))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
 	use super::*;
@@ -404,6 +488,8 @@ mod imp {
 	const GL_UNSIGNED_BYTE: u32 = 0x1401;
 	const GL_FLOAT: u32 = 0x1406;
 	const GL_RGBA32F: u32 = 0x8814;
+	const GL_RGBA16F: u32 = 0x881A;
+	const GL_RGBA16: u32 = 0x805B;
 	const GL_RGBA8: u32 = 0x8058;
 	const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 	const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -415,8 +501,6 @@ mod imp {
 	const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 	const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 	const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
-	const GL_PACK_ALIGNMENT: u32 = 0x0D05;
-	const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 	const GL_VERSION: u32 = 0x1F02;
 	const GL_NO_ERROR: u32 = 0;
 
@@ -455,7 +539,11 @@ mod imp {
 		fn glDeleteTextures(n: i32, textures: *const u32);
 		fn glBindTexture(target: u32, texture: u32);
 		fn glTexParameteri(target: u32, pname: u32, param: i32);
+		#[cfg(test)]
+		fn glGetTexLevelParameteriv(target: u32, level: i32, pname: u32, params: *mut i32);
 		fn glPixelStorei(pname: u32, param: i32);
+		fn glGetIntegerv(name: u32, value: *mut i32);
+		fn glBindBuffer(target: u32, name: u32);
 		/// Allocates/uploads a 2D texture image. Allocates only when `pixels` is
 		/// NULL.
 		fn glTexImage2D(
@@ -753,6 +841,15 @@ mod imp {
 		}
 	}
 
+	fn gl_storage_format(depth: BitDepth) -> u32 {
+		match depth {
+			BitDepth::Float => GL_RGBA32F,
+			BitDepth::Half => GL_RGBA16F,
+			BitDepth::Short => GL_RGBA16,
+			BitDepth::Byte => GL_RGBA8,
+		}
+	}
+
 	/// Creates a `w`×`h` 2D texture with internal format `internal` and sets
 	/// up the sampling state.
 	///
@@ -784,7 +881,8 @@ mod imp {
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+			let _pixels = super::tight_pixels(false,
+				|k,v| glGetIntegerv(k,v), |k,v| glPixelStorei(k,v), |k,v| glBindBuffer(k,v));
 			// internalformat is a GLenum (unsigned); in the C signature
 			// glTexImage2D's internalformat is really GLint — safe here since
 			// the value is < 2^31.
@@ -799,9 +897,8 @@ mod imp {
 				GL_FLOAT,
 				std::ptr::null(),
 			);
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 			glBindTexture(GL_TEXTURE_2D, 0);
-			check_error("glTexImage2D")?;
+			check_error("glTexImage2D").inspect_err(|_| delete_gl_texture(tex as i32))?;
 			Ok(tex)
 		}
 	}
@@ -830,6 +927,31 @@ mod imp {
 		new_texture(w, h, internal).map(|t| t as i32)
 	}
 
+	#[cfg(test)]
+	pub fn texture_internal_format(name: i32) -> crate::error::Result<i32> {
+		let mut internal = 0;
+		unsafe {
+			glBindTexture(GL_TEXTURE_2D, name as u32);
+			glGetTexLevelParameteriv(
+				GL_TEXTURE_2D,
+				0,
+				0x1003,
+				&mut internal,
+			);
+			glBindTexture(GL_TEXTURE_2D, 0);
+		}
+		check_error("glGetTexLevelParameteriv")?;
+		Ok(internal)
+	}
+
+	pub fn create_output_texture_depth(
+		w: i32,
+		h: i32,
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		new_texture(w, h, gl_storage_format(depth)).map(|t| t as i32)
+	}
+
 	/// Creates an RGBA32F input texture and uploads the CPU pixels into it,
 	/// returning the real GL texture name.
 	///
@@ -846,9 +968,19 @@ mod imp {
 	/// `glGetError` is non-zero after the upload. Requires the context to be
 	/// current.
 	pub fn create_input_texture(w: i32, h: i32, pixels: &[u8]) -> crate::error::Result<i32> {
-		let tex = new_texture(w, h, GL_RGBA32F)?;
+		upload_input_texture_depth(w, h, pixels, BitDepth::Float)
+	}
+
+	pub fn upload_input_texture_depth(
+		w: i32,
+		h: i32,
+		pixels: &[u8],
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		let internal = gl_storage_format(depth);
+		let tex = new_texture(w, h, internal)?;
 		// Upload F32 RGBA pixels (tightly packed, row-major; ensure unpack alignment=1 first).
-		let expected = (w as usize) * (h as usize) * 4 * 4;
+		let expected = (w as usize).saturating_mul(h as usize).saturating_mul(16);
 		if pixels.len() != expected {
 			let _ = delete_gl_texture(tex as i32);
 			return Err(err(&format!(
@@ -858,11 +990,12 @@ mod imp {
 		}
 		unsafe {
 			glBindTexture(GL_TEXTURE_2D, tex);
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+			let _pixels = super::tight_pixels(false,
+				|k,v| glGetIntegerv(k,v), |k,v| glPixelStorei(k,v), |k,v| glBindBuffer(k,v));
 			glTexImage2D(
 				GL_TEXTURE_2D,
 				0,
-				GL_RGBA32F as i32,
+				internal as i32,
 				w,
 				h,
 				0,
@@ -870,10 +1003,9 @@ mod imp {
 				GL_FLOAT,
 				pixels.as_ptr() as *const c_void,
 			);
-			glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 			glBindTexture(GL_TEXTURE_2D, 0);
 		}
-		check_error("input texture upload")?;
+		check_error("input texture upload").inspect_err(|_| delete_gl_texture(tex as i32))?;
 		Ok(tex as i32)
 	}
 
@@ -1009,9 +1141,9 @@ mod imp {
 		let size = (w as usize) * (h as usize) * 4 * bpc;
 		let mut buf = vec![0u8; size];
 		unsafe {
-			glPixelStorei(GL_PACK_ALIGNMENT, 1);
+			let _pixels = super::tight_pixels(true,
+				|k,v| glGetIntegerv(k,v), |k,v| glPixelStorei(k,v), |k,v| glBindBuffer(k,v));
 			glReadPixels(0, 0, w, h, format, type_, buf.as_mut_ptr() as *mut c_void);
-			glPixelStorei(GL_PACK_ALIGNMENT, 4);
 		}
 		check_error("glReadPixels")?;
 		Ok(buf)
@@ -1255,6 +1387,7 @@ mod imp {
 	const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
 	const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
 	const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x00000001;
+	const EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: i32 = 0x00000002;
 	const EGL_VENDOR: i32 = 0x3053;
 	const EGL_VERSION: i32 = 0x3054;
 	const EGL_RENDERER_EXT: i32 = 0x335F;
@@ -1265,6 +1398,8 @@ mod imp {
 	const GL_UNSIGNED_BYTE: u32 = 0x1401;
 	const GL_FLOAT: u32 = 0x1406;
 	const GL_RGBA32F: u32 = 0x8814;
+	const GL_RGBA16F: u32 = 0x881A;
+	const GL_RGBA16: u32 = 0x805B;
 	const GL_RGBA8: u32 = 0x8058;
 	const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 	const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -1276,8 +1411,6 @@ mod imp {
 	const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 	const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 	const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
-	const GL_PACK_ALIGNMENT: u32 = 0x0D05;
-	const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 	const GL_VERSION: u32 = 0x1F02;
 	const GL_NO_ERROR: u32 = 0;
 	const GL_TEXTURE_FETCH_BARRIER_BIT: u32 = 0x00000008;
@@ -1384,6 +1517,8 @@ mod imp {
 	type GLFinish = unsafe extern "C" fn();
 	type GLMemoryBarrier = unsafe extern "C" fn(u32);
 	type GLPixelStorei = unsafe extern "C" fn(u32, i32);
+	type GLGetIntegerv = unsafe extern "C" fn(u32, *mut i32);
+	type GLBindBuffer = unsafe extern "C" fn(u32, u32);
 	type GLCreateMemoryObjects = unsafe extern "C" fn(i32, *mut u32);
 	type GLDeleteMemoryObjects = unsafe extern "C" fn(i32, *const u32);
 	type GLImportMemoryFd = unsafe extern "C" fn(u32, u64, u32, i32);
@@ -1411,6 +1546,8 @@ mod imp {
 		finish: GLFinish,
 		memory_barrier: Option<GLMemoryBarrierFn>,
 		pixel_store_i: GLPixelStorei,
+		get_integer_v: GLGetIntegerv,
+		bind_buffer: GLBindBuffer,
 	}
 
 	impl GlFns {
@@ -1443,6 +1580,8 @@ mod imp {
 					finish: load_sym(lib, b"glFinish\0")?,
 					memory_barrier: ext_sym_from_lib(lib, b"glMemoryBarrier\0"),
 					pixel_store_i: load_sym(lib, b"glPixelStorei\0")?,
+					get_integer_v: load_sym(lib, b"glGetIntegerv\0")?,
+					bind_buffer: load_sym(lib, b"glBindBuffer\0")?,
 				})
 			}
 		}
@@ -1729,7 +1868,7 @@ mod imp {
 	/// `libGL.so`), resolves the EGL and GL entry point tables
 	/// ([`EglFns::load`], [`GlFns::load`]), picks a display with
 	/// [`pick_display`], chooses a pbuffer-capable OpenGL config, binds the
-	/// desktop GL API, creates a 3.2 core-profile context and a 16×16
+	/// desktop GL API, requests GL 3.2 (compatibility, then core) and a 16×16
 	/// pbuffer surface, makes them current, and verifies that `GL_VERSION`
 	/// is non-empty. Also probes the optional memory-object entry points
 	/// ([`GlMemoryFns::load`]).
@@ -1785,18 +1924,27 @@ mod imp {
 			unsafe { (egl.terminate)(display) };
 			return Err("eglBindAPI(OpenGL) failed".into());
 		}
-		let context_attrs = [
-			EGL_CONTEXT_MAJOR_VERSION,
-			3,
-			EGL_CONTEXT_MINOR_VERSION,
-			2,
-			EGL_CONTEXT_OPENGL_PROFILE_MASK,
-			EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-			EGL_NONE,
-		];
-		let context = unsafe {
-			(egl.create_context)(display, config, EGL_NO_CONTEXT, context_attrs.as_ptr())
+		// OFX plugins such as Shadertoy use matrix stacks and GL_QUADS.
+		// Core-only drivers can still run plugins using modern OpenGL.
+		let create = |profile| {
+			let attrs = [
+				EGL_CONTEXT_MAJOR_VERSION,
+				3,
+				EGL_CONTEXT_MINOR_VERSION,
+				2,
+				EGL_CONTEXT_OPENGL_PROFILE_MASK,
+				profile,
+				EGL_NONE,
+			];
+			// SAFETY: EGL is initialized and attrs lives through the call.
+			unsafe { (egl.create_context)(display, config, EGL_NO_CONTEXT, attrs.as_ptr()) }
 		};
+		let mut context = create(EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT);
+		let compatibility = !context.is_null();
+		if !compatibility {
+			unsafe { (egl.get_error)() };
+			context = create(EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT);
+		}
 		if context.is_null() {
 			unsafe { (egl.terminate)(display) };
 			return Err(format!("eglCreateContext failed: 0x{:x}", unsafe {
@@ -1836,6 +1984,7 @@ mod imp {
 			return Err("glGetString(GL_VERSION) returned null".into());
 		}
 		if std::env::var_os("QUERCUS_OFX_GL_TRACE").is_some() {
+			eprintln!("[ofx-gl] EGL compatibility={compatibility}");
 			eprintln!("[ofx-gl] GL_VERSION={gl_version}");
 		}
 		Ok(Arc::new(GlContext {
@@ -1969,6 +2118,15 @@ mod imp {
 		}
 	}
 
+	fn gl_storage_format(depth: BitDepth) -> u32 {
+		match depth {
+			BitDepth::Float => GL_RGBA32F,
+			BitDepth::Half => GL_RGBA16F,
+			BitDepth::Short => GL_RGBA16,
+			BitDepth::Byte => GL_RGBA8,
+		}
+	}
+
 	/// Binds `name` and applies the sampling state the offscreen FBO
 	/// requires.
 	///
@@ -2005,11 +2163,51 @@ mod imp {
 		h: i32,
 		params: &VideoParams,
 	) -> crate::error::Result<i32> {
+		let (internal, upload_type, _) = gl_texture_format(params)?;
+		create_output_texture_with_format(w, h, internal, upload_type)
+	}
+
+	#[cfg(test)]
+	pub fn texture_internal_format(name: i32) -> crate::error::Result<i32> {
+		type GLGetTexLevelParameterIv = unsafe extern "C" fn(u32, i32, u32, *mut i32);
+		let ctx = context()?;
+		let get = unsafe {
+			load_sym::<GLGetTexLevelParameterIv>(&ctx._gl_lib, b"glGetTexLevelParameteriv\0")
+		}
+		.map_err(|e| err(&format!("load glGetTexLevelParameteriv: {e}")))?;
+		let mut internal = 0;
+		unsafe {
+			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name as u32);
+			get(
+				GL_TEXTURE_2D,
+				0,
+				0x1003,
+				&mut internal,
+			);
+			(ctx.gl.bind_texture)(GL_TEXTURE_2D, 0);
+		}
+		check_error("glGetTexLevelParameteriv")?;
+		Ok(internal)
+	}
+
+	pub fn create_output_texture_depth(
+		w: i32,
+		h: i32,
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		create_output_texture_with_format(w, h, gl_storage_format(depth), GL_FLOAT)
+	}
+
+	fn create_output_texture_with_format(
+		w: i32,
+		h: i32,
+		internal: u32,
+		upload_type: u32,
+	) -> crate::error::Result<i32> {
 		let ctx = context()?;
 		if w <= 0 || h <= 0 {
 			return Err(err("invalid texture size"));
 		}
-		let (internal, upload_type, _) = gl_texture_format(params)?;
 		unsafe {
 			let _ = (ctx.gl.get_error)();
 		}
@@ -2017,6 +2215,9 @@ mod imp {
 		unsafe {
 			(ctx.gl.gen_textures)(1, &mut name);
 			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name);
+			let _pixels = super::tight_pixels(false,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.tex_image_2d)(
 				GL_TEXTURE_2D,
 				0,
@@ -2030,7 +2231,7 @@ mod imp {
 			);
 		}
 		set_texture_params(ctx, name);
-		check_error("create_output_texture")?;
+		check_error("create_output_texture").inspect_err(|_| delete_gl_texture(name as i32))?;
 		Ok(name as i32)
 	}
 
@@ -2047,8 +2248,18 @@ mod imp {
 	/// Fails on a non-positive size, a too-short `pixels` slice, or a GL
 	/// error reported right after the upload. The context must be current.
 	pub fn create_input_texture(w: i32, h: i32, pixels: &[u8]) -> crate::error::Result<i32> {
+		upload_input_texture_depth(w, h, pixels, BitDepth::Float)
+	}
+
+	pub fn upload_input_texture_depth(
+		w: i32,
+		h: i32,
+		pixels: &[u8],
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		let internal = gl_storage_format(depth);
 		let ctx = context()?;
-		if w <= 0 || h <= 0 || pixels.len() < (w as usize * h as usize * 16) {
+		if w <= 0 || h <= 0 || pixels.len() < (w as usize).saturating_mul(h as usize).saturating_mul(16) {
 			return Err(err("invalid input texture size/data"));
 		}
 		unsafe {
@@ -2056,13 +2267,15 @@ mod imp {
 		}
 		let mut name = 0u32;
 		unsafe {
-			(ctx.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
 			(ctx.gl.gen_textures)(1, &mut name);
 			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name);
+			let _pixels = super::tight_pixels(false,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.tex_image_2d)(
 				GL_TEXTURE_2D,
 				0,
-				GL_RGBA32F as i32,
+				internal as i32,
 				w,
 				h,
 				0,
@@ -2072,7 +2285,7 @@ mod imp {
 			);
 		}
 		set_texture_params(ctx, name);
-		check_error("create_input_texture")?;
+		check_error("create_input_texture").inspect_err(|_| delete_gl_texture(name as i32))?;
 		Ok(name as i32)
 	}
 
@@ -2322,7 +2535,9 @@ mod imp {
 			.saturating_mul(bpc);
 		let mut raw = vec![0u8; count];
 		unsafe {
-			(ctx.gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
+			let _pixels = super::tight_pixels(true,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.read_pixels)(0, 0, w, h, GL_RGBA, read_type, raw.as_mut_ptr().cast());
 		}
 		check_error("glReadPixels")?;
@@ -2478,6 +2693,8 @@ mod imp {
 	const GL_UNSIGNED_BYTE: u32 = 0x1401;
 	const GL_FLOAT: u32 = 0x1406;
 	const GL_RGBA32F: u32 = 0x8814;
+	const GL_RGBA16F: u32 = 0x881A;
+	const GL_RGBA16: u32 = 0x805B;
 	const GL_RGBA8: u32 = 0x8058;
 	const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 	const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -2489,8 +2706,6 @@ mod imp {
 	const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 	const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 	const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
-	const GL_PACK_ALIGNMENT: u32 = 0x0D05;
-	const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 	const GL_VERSION: u32 = 0x1F02;
 	const GL_NO_ERROR: u32 = 0;
 	const GL_TEXTURE_FETCH_BARRIER_BIT: u32 = 0x00000008;
@@ -2523,6 +2738,8 @@ mod imp {
 	type GLFinish = unsafe extern "system" fn();
 	type GLMemoryBarrier = unsafe extern "system" fn(u32);
 	type GLPixelStorei = unsafe extern "system" fn(u32, i32);
+	type GLGetIntegerv = unsafe extern "system" fn(u32, *mut i32);
+	type GLBindBuffer = unsafe extern "system" fn(u32, u32);
 	type GLCreateMemoryObjects = unsafe extern "system" fn(i32, *mut u32);
 	type GLDeleteMemoryObjects = unsafe extern "system" fn(i32, *const u32);
 	type GLImportMemoryWin32Handle = unsafe extern "system" fn(u32, u64, u32, *mut c_void);
@@ -2548,6 +2765,8 @@ mod imp {
 		finish: GLFinish,
 		memory_barrier: Option<GLMemoryBarrier>,
 		pixel_store_i: GLPixelStorei,
+		get_integer_v: GLGetIntegerv,
+		bind_buffer: GLBindBuffer,
 	}
 
 	impl GlFns {
@@ -2581,6 +2800,8 @@ mod imp {
 					finish: load_gl(b"glFinish\0")?,
 					memory_barrier: load_gl_optional(b"glMemoryBarrier\0"),
 					pixel_store_i: load_gl(b"glPixelStorei\0")?,
+					get_integer_v: load_gl(b"glGetIntegerv\0")?,
+					bind_buffer: load_gl(b"glBindBuffer\0")?,
 				})
 			}
 		}
@@ -2998,6 +3219,15 @@ mod imp {
 		}
 	}
 
+	fn gl_storage_format(depth: BitDepth) -> u32 {
+		match depth {
+			BitDepth::Float => GL_RGBA32F,
+			BitDepth::Half => GL_RGBA16F,
+			BitDepth::Short => GL_RGBA16,
+			BitDepth::Byte => GL_RGBA8,
+		}
+	}
+
 	/// Binds `name` and applies the sampling state the offscreen FBO
 	/// requires.
 	///
@@ -3034,11 +3264,49 @@ mod imp {
 		h: i32,
 		params: &VideoParams,
 	) -> crate::error::Result<i32> {
+		let (internal, upload_type, _) = gl_texture_format(params)?;
+		create_output_texture_with_format(w, h, internal, upload_type)
+	}
+
+	#[cfg(test)]
+	pub fn texture_internal_format(name: i32) -> crate::error::Result<i32> {
+		type GLGetTexLevelParameterIv = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+		let ctx = context()?;
+		let get = unsafe { load_gl::<GLGetTexLevelParameterIv>(b"glGetTexLevelParameteriv\0") }
+			.map_err(|e| err(&e))?;
+		let mut internal = 0;
+		unsafe {
+			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name as u32);
+			get(
+				GL_TEXTURE_2D,
+				0,
+				0x1003,
+				&mut internal,
+			);
+			(ctx.gl.bind_texture)(GL_TEXTURE_2D, 0);
+		}
+		check_error("glGetTexLevelParameteriv")?;
+		Ok(internal)
+	}
+
+	pub fn create_output_texture_depth(
+		w: i32,
+		h: i32,
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		create_output_texture_with_format(w, h, gl_storage_format(depth), GL_FLOAT)
+	}
+
+	fn create_output_texture_with_format(
+		w: i32,
+		h: i32,
+		internal: u32,
+		upload_type: u32,
+	) -> crate::error::Result<i32> {
 		let ctx = context()?;
 		if w <= 0 || h <= 0 {
 			return Err(err("invalid texture size"));
 		}
-		let (internal, upload_type, _) = gl_texture_format(params)?;
 		unsafe {
 			let _ = (ctx.gl.get_error)();
 		}
@@ -3046,6 +3314,9 @@ mod imp {
 		unsafe {
 			(ctx.gl.gen_textures)(1, &mut name);
 			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name);
+			let _pixels = super::tight_pixels(false,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.tex_image_2d)(
 				GL_TEXTURE_2D,
 				0,
@@ -3059,7 +3330,7 @@ mod imp {
 			);
 		}
 		set_texture_params(ctx, name);
-		check_error("create_output_texture")?;
+		check_error("create_output_texture").inspect_err(|_| delete_gl_texture(name as i32))?;
 		Ok(name as i32)
 	}
 
@@ -3076,8 +3347,18 @@ mod imp {
 	/// Fails on a non-positive size, a too-short `pixels` slice, or a GL
 	/// error reported right after the upload. The context must be current.
 	pub fn create_input_texture(w: i32, h: i32, pixels: &[u8]) -> crate::error::Result<i32> {
+		upload_input_texture_depth(w, h, pixels, BitDepth::Float)
+	}
+
+	pub fn upload_input_texture_depth(
+		w: i32,
+		h: i32,
+		pixels: &[u8],
+		depth: BitDepth,
+	) -> crate::error::Result<i32> {
+		let internal = gl_storage_format(depth);
 		let ctx = context()?;
-		if w <= 0 || h <= 0 || pixels.len() < (w as usize * h as usize * 16) {
+		if w <= 0 || h <= 0 || pixels.len() < (w as usize).saturating_mul(h as usize).saturating_mul(16) {
 			return Err(err("invalid input texture size/data"));
 		}
 		unsafe {
@@ -3085,13 +3366,15 @@ mod imp {
 		}
 		let mut name = 0u32;
 		unsafe {
-			(ctx.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
 			(ctx.gl.gen_textures)(1, &mut name);
 			(ctx.gl.bind_texture)(GL_TEXTURE_2D, name);
+			let _pixels = super::tight_pixels(false,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.tex_image_2d)(
 				GL_TEXTURE_2D,
 				0,
-				GL_RGBA32F as i32,
+				internal as i32,
 				w,
 				h,
 				0,
@@ -3101,7 +3384,7 @@ mod imp {
 			);
 		}
 		set_texture_params(ctx, name);
-		check_error("create_input_texture")?;
+		check_error("create_input_texture").inspect_err(|_| delete_gl_texture(name as i32))?;
 		Ok(name as i32)
 	}
 
@@ -3357,7 +3640,9 @@ mod imp {
 			.saturating_mul(bpc);
 		let mut raw = vec![0u8; count];
 		unsafe {
-			(ctx.gl.pixel_store_i)(GL_PACK_ALIGNMENT, 1);
+			let _pixels = super::tight_pixels(true,
+				|k,v| (ctx.gl.get_integer_v)(k,v), |k,v| (ctx.gl.pixel_store_i)(k,v),
+				|k,v| (ctx.gl.bind_buffer)(k,v));
 			(ctx.gl.read_pixels)(0, 0, w, h, GL_RGBA, read_type, raw.as_mut_ptr().cast());
 		}
 		check_error("glReadPixels")?;
@@ -3544,6 +3829,23 @@ mod imp {
 		))
 	}
 
+	#[cfg(test)]
+	pub fn texture_internal_format(_name: i32) -> crate::error::Result<i32> {
+		Err(crate::error::Error::Failed(
+			"gl_bridge: no platform GL implementation".into(),
+		))
+	}
+
+	pub fn create_output_texture_depth(
+		_w: i32,
+		_h: i32,
+		_depth: crate::image::BitDepth,
+	) -> crate::error::Result<i32> {
+		Err(crate::error::Error::Failed(
+			"gl_bridge: no platform GL implementation".into(),
+		))
+	}
+
 	/// Creates an input texture and uploads pixels; the stub platform always
 	/// returns [`crate::error::Error::Failed`].
 	///
@@ -3551,6 +3853,17 @@ mod imp {
 	/// pixels (the real implementation requires exactly `w*h*4*4` bytes); the
 	/// stub validates nothing, uploads nothing, and just errors.
 	pub fn create_input_texture(_w: i32, _h: i32, _p: &[u8]) -> crate::error::Result<i32> {
+		Err(crate::error::Error::Failed(
+			"gl_bridge: no platform GL implementation".into(),
+		))
+	}
+
+	pub fn upload_input_texture_depth(
+		_w: i32,
+		_h: i32,
+		_pixels: &[u8],
+		_depth: crate::image::BitDepth,
+	) -> crate::error::Result<i32> {
 		Err(crate::error::Error::Failed(
 			"gl_bridge: no platform GL implementation".into(),
 		))
@@ -3645,3 +3958,12 @@ mod imp {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+fn texture_internal_format(name: i32) -> error::Result<i32> {
+	#[cfg(target_os = "macos")]
+	if real_gl_gated() {
+		return Err(gl_gated_error());
+	}
+	imp::texture_internal_format(name)
+}

@@ -937,6 +937,22 @@ impl Timeline {
 		}
 	}
 
+	/// Preserve the sequence canvas independently of referenced media.
+	pub fn set_canvas(&mut self, width: i32, height: i32) {
+		self.metadata
+			.insert("quercus.canvas".into(), serde_json::json!([width, height]));
+	}
+
+	/// Missing or invalid optional metadata leaves the host defaults intact.
+	pub fn canvas(&self) -> Option<(i32, i32)> {
+		let dimensions = self.metadata.get("quercus.canvas")?.as_array()?;
+		let [width, height] = dimensions.as_slice() else {
+			return None;
+		};
+		let (w, h) = (width.as_i64()?, height.as_i64()?);
+		((1..=32768).contains(&w) && (1..=32768).contains(&h)).then_some((w as i32, h as i32))
+	}
+
 	/// Serialize to the opentimelineio JSON string format.
 	pub fn to_json_string(&self) -> Result<String, OtioError> {
 		Ok(to_json_string(self)?)

@@ -28,6 +28,10 @@ use std::str;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_capture_open(name: *const u8, len: usize, rate: *mut i32) -> *mut c_void;
+	fn quercus_capture_read(handle: *mut c_void, samples: *mut f32, capacity: usize) -> i32;
+	fn quercus_capture_stop(handle: *mut c_void);
+	fn quercus_capture_release(handle: *mut c_void);
 	fn quercus_audio_manager_create_instance() -> bool;
 	fn quercus_audio_manager_destroy_instance();
 	fn quercus_audio_manager_output_device_names() -> *mut c_void;
@@ -446,6 +450,40 @@ pub fn analyze_samples(planar: &[&[f32]]) -> LevelStats {
 		max_peak_linear: out.max_peak_linear,
 		integrated_lufs: out.integrated_lufs,
 		silence: out.silence != 0,
+	}
+}
+
+/// Thread-affine microphone stream, independent of playback.
+pub struct InputStream {
+	handle: *mut c_void,
+	/// Native sample rate in Hz.
+	pub rate: i32,
+}
+
+impl InputStream {
+	/// Pass the exact device name, or an empty string for the default input. The C API returns null on failure. Read, stop and release the handle on the opening thread. Release exactly once.
+	pub fn open(name: &str) -> Option<Self> {
+		let mut rate = 0;
+		let handle = unsafe { quercus_capture_open(name.as_ptr(), name.len(), &mut rate) };
+		(!handle.is_null()).then(|| Self { handle, rate })
+	}
+
+	/// Read up to 1048576 mono samples. Zero means no data is queued. The C API returns -1 on failure (None in Rust).
+	pub fn read(&mut self, out: &mut [f32]) -> Option<usize> {
+		let n =
+			unsafe { quercus_capture_read(self.handle, out.as_mut_ptr(), out.len().min(1048576)) };
+		usize::try_from(n).ok()
+	}
+
+	/// Stop recording. Drain pending samples until a read returns zero before releasing.
+	pub fn stop(&mut self) {
+		unsafe { quercus_capture_stop(self.handle) };
+	}
+}
+
+impl Drop for InputStream {
+	fn drop(&mut self) {
+		unsafe { quercus_capture_release(self.handle) };
 	}
 }
 

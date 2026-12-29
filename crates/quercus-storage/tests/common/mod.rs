@@ -70,9 +70,10 @@ pub(crate) fn db_uri(path: &Path) -> String {
 	format!("quercusdb+sqlite://{}", path.display())
 }
 
-/// `quercusdb+sqlite:///…?project=<uuid>` URI selecting one library row.
+/// Keep PostgreSQL connection options when selecting one library row.
 pub(crate) fn project_uri(db: &str, uuid: &str) -> String {
-	format!("{db}?project={uuid}")
+	let separator = if db.contains('?') { '&' } else { '?' };
+	format!("{db}{separator}project={uuid}")
 }
 
 /// `file://…` URI for a plain file.

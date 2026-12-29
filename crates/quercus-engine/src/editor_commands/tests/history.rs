@@ -281,7 +281,18 @@ pub(crate) fn move_trim_delete_split_cycles_converge() {
 	quercus_undo::global::clear().unwrap();
 
 	// --- ripple delete (on a fresh project, then check) ---
-	let (project, seq, _footage) = project_with_two_clips(&media);
+	let (project, seq, footage) = project_with_two_clips(&media);
+	let follower = place_footage_clips_linked(
+		&project,
+		seq,
+		footage,
+		&[(TrackType::Video, 0), (TrackType::Audio, 0)],
+		10,
+		20,
+		0,
+	)
+	.expect("following pair");
+	let before = snapshot(&project, seq);
 	let clip = {
 		let g = lock(&project);
 		track_ids(&g.graph, seq, TrackType::Video)
@@ -291,6 +302,16 @@ pub(crate) fn move_trim_delete_split_cycles_converge() {
 	};
 	ripple_delete_clip(&project, clip).expect("ripple delete");
 	let post = snapshot(&project, seq);
+	{
+		let g = lock(&project);
+		let (start, end, _) = clip_range(&g.graph, follower[0]).unwrap();
+		let (audio_start, _, _) = clip_range(&g.graph, follower[1]).unwrap();
+		assert!(start.is_null());
+		assert_eq!(end, audio_start, "only video should move");
+	}
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(snapshot(&project, seq), before);
+	quercus_undo::global::redo().unwrap();
 	cycle_assert(&project, seq, &post, "ripple delete");
 	quercus_undo::global::clear().unwrap();
 
@@ -319,6 +340,7 @@ pub(crate) fn create_folder_and_sequence_mount_under_root() {
 	quercus_undo::global::clear().unwrap();
 	let project = create_project();
 	let folder = create_folder(&project, "Folder 1").expect("create folder");
+	assert_eq!(node_label(&lock(&project).graph, folder), "Folder 1");
 	let seq = create_sequence_with_params(
 		&project,
 		"Seq 4K",
@@ -402,12 +424,14 @@ pub(crate) fn ensure_sequences_mounted_reattaches_orphans() {
 #[test]
 pub(crate) fn set_sequence_parameters_updates_name_and_format() {
 	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
 	let project = create_project();
 	let seq = create_sequence_with_params(
 		&project,
 		"Before",
 		Some((1280, 720, Rational::new(25, 1), false)),
 	);
+	let before = quercus_undo::global::count().unwrap();
 	set_sequence_parameters(
 		&project,
 		seq,
@@ -434,5 +458,120 @@ pub(crate) fn set_sequence_parameters_updates_name_and_format() {
 		.expect("a video stream")
 		.interlaced;
 	assert!(interlaced, "the interlaced flag updates too");
+	drop(guard);
+	set_sequence_parameters(&project, seq, "After", 1920, 1080, rate, true).unwrap();
+	assert_eq!(quercus_undo::global::count().unwrap(), before + 1);
+	{
+		let mut guard = lock(&project);
+		let sequence = guard
+			.graph
+			.get_mut(seq)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<SequenceBehavior>()
+			.unwrap();
+		sequence.video_params[0].pixel_aspect_ratio = Rational::new(16, 15);
+	}
+	quercus_undo::global::undo().unwrap();
+	{
+		let guard = lock(&project);
+		assert_eq!(node_label(&guard.graph, seq), "Before");
+		let video = sequence_behavior(&guard.graph, seq).unwrap().video_params[0];
+		assert_eq!(
+			(video.width, video.height, video.frame_rate),
+			(1280, 720, Rational::new(25, 1))
+		);
+		assert!(!video.interlaced);
+		assert_eq!(video.pixel_aspect_ratio, Rational::new(16, 15));
+	}
+	quercus_undo::global::redo().unwrap();
+	{
+		let guard = lock(&project);
+		assert_eq!(node_label(&guard.graph, seq), "After");
+		let video = sequence_behavior(&guard.graph, seq).unwrap().video_params[0];
+		assert_eq!(video.pixel_aspect_ratio, Rational::new(16, 15));
+		assert_eq!(video.width, 1920);
+		assert!(video.interlaced);
+	}
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn rename_history_leaves_independent_video_changes_alone() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let rate = Rational::new(25, 1);
+	for width in [1280, 1920] {
+		let seq = create_sequence_with_params(&project, "A", Some((1280, 720, rate, false)));
+		set_sequence_parameters(&project, seq, "B", width, 720, rate, false).unwrap();
+		{
+			let mut guard = lock(&project);
+			let sequence = guard
+				.graph
+				.get_mut(seq)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<SequenceBehavior>()
+				.unwrap();
+			let video = &mut sequence.video_params[0];
+			video.interlaced = true;
+			video.height = 800;
+			video.frame_rate = Rational::new(30, 1);
+		}
+		for label in ["A", "B"] {
+			if label == "A" {
+				quercus_undo::global::undo().unwrap();
+			} else {
+				quercus_undo::global::redo().unwrap();
+			}
+			let guard = lock(&project);
+			let video = sequence_behavior(&guard.graph, seq).unwrap().video_params[0];
+			assert_eq!(node_label(&guard.graph, seq), label);
+			assert!(video.interlaced);
+			assert_eq!(video.height, 800);
+			assert_eq!(video.width, if label == "A" { 1280 } else { width });
+			assert_eq!(video.frame_rate, Rational::new(30, 1));
+		}
+		quercus_undo::global::clear().unwrap();
+	}
+}
+
+/// Undo an explicit creation without removing the existing sequence or
+/// leaking its sibling's default tracks. Redo must restore stable track ids.
+#[test]
+fn sequence_creation_undo_restores_owned_layout() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let original = create_sequence(&project, "Existing");
+	let before = lock(&project).graph.node_ids();
+	let seq = create_sequence_edit(&project, || Ok(create_sequence(&project, "New"))).unwrap();
+	let after = lock(&project).graph.node_ids();
+	let tracks = track_ids(&lock(&project).graph, seq, TrackType::Video);
+	assert_eq!(tracks.len(), 2);
+	for _ in 0..2 {
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(lock(&project).graph.node_ids(), before);
+		assert!(!root_children(&project).contains(&seq));
+		assert!(root_children(&project).contains(&original));
+		quercus_undo::global::redo().unwrap();
+		assert_eq!(lock(&project).graph.node_ids(), after);
+		assert_eq!(
+			root_children(&project)
+				.iter()
+				.filter(|&&id| id == seq)
+				.count(),
+			1
+		);
+		assert_eq!(
+			track_ids(&lock(&project).graph, seq, TrackType::Video),
+			tracks
+		);
+	}
 	quercus_undo::global::clear().unwrap();
 }

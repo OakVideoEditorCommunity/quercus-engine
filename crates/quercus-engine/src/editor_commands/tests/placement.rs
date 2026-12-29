@@ -26,6 +26,31 @@ pub(crate) fn copy_and_paste_cover_skip_and_error_branches() {
 		sequence_time_base(&g.graph, seq).expect("time base")
 	};
 
+	rename_blocks(&project, &[video], "Edited").unwrap();
+	{
+		use quercus_node::keyframe::{Interpolation, Keyframe};
+		use quercus_node::value::NodeValue;
+		let mut g = lock(&project);
+		let entry = g.graph.get_mut(audio).unwrap();
+		entry.core.override_color = 3;
+		let core = &mut entry
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<ClipBlockBehavior>()
+			.unwrap()
+			.core;
+		core.audio_gain = 0.25;
+		core.audio_pan = -0.75;
+		core.enabled = false;
+		core.audio_gain_keyframes.set_key(Keyframe {
+			time: ts_to_rational(3, tb),
+			value: NodeValue::Float(0.25),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0., 0.),
+			bezier_out: (0., 0.),
+		});
+	}
 	// The clipboard captures the clip's speed.
 	{
 		let mut g = lock(&project);
@@ -49,6 +74,11 @@ pub(crate) fn copy_and_paste_cover_skip_and_error_branches() {
 			.any(|i| i.speed == 2.0 && i.kind == TrackType::Video),
 		"the speed travels with the clipboard clip"
 	);
+
+	let mut invalid_time_base = items.clone();
+	invalid_time_base[0].time_base.1 = 0;
+	assert!(paste_clips(&project, seq, &invalid_time_base, 100).is_err());
+	assert!(paste_clips_insert(&project, seq, &invalid_time_base, 100).is_err());
 
 	// A trackless clip is skipped.
 	let audio_track = {
@@ -145,6 +175,19 @@ pub(crate) fn copy_and_paste_cover_skip_and_error_branches() {
 	clamped.track_index = 99;
 	let pasted = paste_clips(&project, seq, &[clamped, items[1].clone()], 100).expect("paste");
 	assert_eq!(pasted.len(), 2);
+	{
+		let g = lock(&project);
+		assert_eq!(g.graph.get(pasted[0]).unwrap().core.label, "Edited");
+		assert_eq!(g.graph.get(pasted[1]).unwrap().core.override_color, 3);
+		let core = &clip_behavior(&g.graph, pasted[1]).unwrap().core;
+		assert!(!core.enabled);
+		assert_eq!(core.audio_gain, 0.25);
+		assert_eq!(core.audio_pan, -0.75);
+		assert_eq!(
+			core.audio_gain_keyframes.keys()[0].time,
+			ts_to_rational(103, tb)
+		);
+	}
 	{
 		let g = lock(&project);
 		assert!(
@@ -311,8 +354,8 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	}
 	quercus_undo::global::undo().unwrap();
 
-	// slide: unmoved clip, right into the neighbor, over a collapsing
-	// left neighbor, and onto the right neighbor without trimming it.
+	// slide: unmoved clip and a valid move; requests that exhaust either
+	// neighbor are rejected without moving any of the three clips.
 	assert!(slide_clip(&project, bogus, 5).is_err());
 	slide_clip(&project, b, 10).expect("unmoved slide");
 	slide_clip(&project, b, 15).expect("slide right");
@@ -323,28 +366,13 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 		assert_eq!(clip_range(&g.graph, c).unwrap().0, ts_to_rational(25, tb));
 	}
 	quercus_undo::global::undo().unwrap();
-	slide_clip(&project, b, 0).expect("slide onto zero");
-	{
+	for new_start in [0, 20] {
+		assert!(slide_clip(&project, b, new_start).is_err());
 		let g = lock(&project);
-		assert_eq!(clip_range(&g.graph, b).unwrap().0, Rational::new(0, 1));
-		assert_eq!(
-			clip_range(&g.graph, a).unwrap().1,
-			ts_to_rational(10, tb),
-			"the collapsing left neighbor is left alone"
-		);
+		assert_eq!(clip_range(&g.graph, a).unwrap().1, ts_to_rational(10, tb));
+		assert_eq!(clip_range(&g.graph, b).unwrap().0, ts_to_rational(10, tb));
+		assert_eq!(clip_range(&g.graph, c).unwrap().0, ts_to_rational(20, tb));
 	}
-	quercus_undo::global::undo().unwrap();
-	slide_clip(&project, b, 20).expect("slide onto the right neighbor");
-	{
-		let g = lock(&project);
-		assert_eq!(clip_range(&g.graph, b).unwrap().0, ts_to_rational(20, tb));
-		assert_eq!(
-			clip_range(&g.graph, c).unwrap().0,
-			ts_to_rational(20, tb),
-			"the right neighbor keeps its length"
-		);
-	}
-	quercus_undo::global::undo().unwrap();
 
 	// slip: a negative request clamps to the old media in (a no-op),
 	// otherwise only the media in-point moves.
@@ -415,6 +443,23 @@ pub(crate) fn split_trim_ripple_roll_slide_slip_and_move_paths() {
 	)
 	.expect("linked pair");
 	let (v2, a2) = (pair[0], pair[1]);
+	// A linked audio clip may begin between video frames. Moving the
+	// pair must retain that offset, including after reversing the move.
+	let audio = clip_track(&lock(&project).graph, a2).unwrap();
+	let offset = ts_to_rational(80, tb) + Rational::new(1, 48000);
+	push_multi(
+		move_clip_to_track_commands(&project, a2, audio, MovePosition::Exact(offset)).unwrap(),
+		"Offset audio",
+	)
+	.unwrap();
+	move_clip_with_links(&project, v2, Some(track2), 100, &[a2]).unwrap();
+	assert_eq!(
+		clip_range(&lock(&project).graph, a2).unwrap().0,
+		offset + ts_to_rational(20, tb)
+	);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(clip_range(&lock(&project).graph, a2).unwrap().0, offset);
+	quercus_undo::global::undo().unwrap();
 	move_clip_with_links(&project, v2, Some(track2), 100, &[a2, a2]).expect("group move");
 	{
 		let g = lock(&project);
@@ -537,6 +582,50 @@ fn native_preview_filters_use_graph_only_while_active() {
 	assert!(!graph());
 	crate::effect::insert_impl(&p, host, 0, "org.olivevideoeditor.Olive.opacity").unwrap();
 	assert!(!graph());
+	for name in ["dissolve", "keymix"] {
+		let input = quercus_node::block::clip_input::TEXTURE_INPUT;
+		let (mix, opacity) = {
+			let mut project = lock(&p);
+			let g = &mut project.graph;
+			let opacity = g.connected_output(host, input, -1).unwrap();
+			let (core, behavior) = quercus_node::factory::Factory::global()
+				.create_any(&format!("org.olivevideoeditor.Olive.{name}"))
+				.unwrap();
+			let mix = g.add_node(core, behavior);
+			g.connect(footage, mix, "tex_in", -1).unwrap();
+			g.connect(opacity, mix, "blend_in", -1).unwrap();
+			(mix, opacity)
+		};
+		assert!(!graph(), "detached {name}");
+		let reconnect = |node| {
+			let mut project = lock(&p);
+			project.graph.disconnect_input(host, input, -1);
+			project.graph.connect(node, host, input, -1).unwrap();
+		};
+		reconnect(mix);
+		assert!(graph(), "{name}");
+		if name == "dissolve" {
+			use quercus_node::value::NodeValue;
+			for (node, param) in [(opacity, "opacity_in"), (mix, "mix_in")] {
+				lock(&p)
+					.graph
+					.get_mut(node)
+					.unwrap()
+					.core
+					.set_standard_value(param, -1, NodeValue::Float(0.5));
+			}
+			let frame =
+				crate::render::render_frame_f32_data(p.clone(), seq, Rational::new(1, 5), 64, 64)
+					.unwrap();
+			let alpha = frame[4 * (32 * 64 + 32) + 3];
+			assert!(
+				(alpha - 0.75).abs() < 0.01,
+				"shared source dissolve alpha {alpha}"
+			);
+		}
+		reconnect(opacity);
+		assert!(!graph(), "restored opacity");
+	}
 	for name in ["threewaycolor", "whitebalance", "chromakey", "shape"] {
 		let effect =
 			crate::effect::insert_impl(&p, host, 0, &format!("org.olivevideoeditor.Olive.{name}"))
@@ -566,6 +655,89 @@ fn native_preview_filters_use_graph_only_while_active() {
 		assert!(!requires_graph_mode(&lock(&p), seq, Rational::new(30, 1)));
 		crate::effect::set_enabled_impl(&p, effect, false).unwrap();
 		assert!(!graph(), "{name} disabled");
+	}
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
+
+#[test]
+fn clipboard_preserves_fractional_media_and_sequence_scope() {
+	use quercus_node::block::ClipAudioEffect;
+	use quercus_node::keyframe::{Interpolation, Keyframe};
+	use quercus_node::value::NodeValue;
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, _, footage, media) = project_with_footage("paste_scope");
+	let params = Some((640, 360, Rational::new(30000, 1001), false));
+	let seq = create_sequence_with_params(&project, "Source", params);
+	let other = create_sequence_with_params(&project, "Destination", params);
+	let tb = sequence_time_base(&lock(&project).graph, seq).unwrap();
+	let a = place_footage_clip(&project, seq, footage, TrackType::Audio, 0, 10, 20, 0).unwrap();
+	let media_in = Rational::new(1, 48000);
+	{
+		let mut g = lock(&project);
+		let sidechain = track_ids(&g.graph, seq, TrackType::Audio)[1];
+		let entry = g.graph.get_mut(a).unwrap();
+		let core = &mut entry
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<ClipBlockBehavior>()
+			.unwrap()
+			.core;
+		core.media_in = media_in;
+		let mut effect = ClipAudioEffect::new("ducking");
+		effect.sidechain_track = Some(sidechain);
+		effect.keyframe_track_mut("gain").set_key(Keyframe {
+			time: ts_to_rational(13, tb),
+			value: NodeValue::Float(0.4),
+			interpolation: Interpolation::Linear,
+			bezier_in: (0., 0.),
+			bezier_out: (0., 0.),
+		});
+		core.audio_effects.push(effect);
+	}
+	let items = copy_clips(&project, &[a]);
+	let cross_sequence = paste_clips(&project, other, &items, 0).unwrap();
+	assert_eq!(cross_sequence.len(), 1);
+	assert!(nest_clips(&project, seq, &[a]).is_err());
+	let pasted = paste_clips_insert(&project, seq, &items, 0).unwrap()[0];
+	let key_time = |id| {
+		let g = lock(&project);
+		let core = &clip_behavior(&g.graph, id).unwrap().core;
+		assert_eq!(core.media_in, media_in);
+		core.audio_effects[0].keyframes[0].1.keys()[0].time
+	};
+	assert_eq!(key_time(pasted), ts_to_rational(3, tb));
+	assert_eq!(key_time(a), ts_to_rational(23, tb));
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(key_time(a), ts_to_rational(13, tb));
+	let video = place_clip(&project, seq, footage, 30, 40);
+	delete_area(&project, seq, 0, 5, true).unwrap();
+	assert_eq!(key_time(a), ts_to_rational(8, tb));
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(key_time(a), ts_to_rational(13, tb));
+	let middle = place_clip(&project, seq, footage, 40, 50);
+	let last = place_clip(&project, seq, footage, 50, 60);
+	assert!(nest_clips(&project, seq, &[video, last]).is_err());
+	assert!(lock(&project).graph.is_valid(middle));
+	let top = add_track(&project, seq, TrackType::Video).unwrap();
+	let upper =
+		place_footage_clip(&project, seq, footage, TrackType::Video, top, 30, 40, 0).unwrap();
+	let nested = nest_clips(&project, seq, &[video, upper]).expect("inherit NTSC rate");
+	{
+		let g = lock(&project);
+		let (start, end, _) = clip_range(&g.graph, nested).unwrap();
+		assert_eq!(start, ts_to_rational(30, tb));
+		assert_eq!(end, ts_to_rational(40, tb));
+		let inner = g
+			.graph
+			.connected_output(nested, quercus_node::block::clip_input::TEXTURE_INPUT, -1)
+			.unwrap();
+		assert_eq!(sequence_time_base(&g.graph, inner), Some(tb));
+		let rows = track_ids(&g.graph, inner, TrackType::Video);
+		assert_eq!(track_behavior(&g.graph, rows[top]).unwrap().blocks.len(), 1);
+		assert_eq!(track_behavior(&g.graph, rows[0]).unwrap().blocks.len(), 1);
 	}
 	quercus_undo::global::clear().unwrap();
 	let _ = std::fs::remove_file(media);

@@ -45,6 +45,10 @@ pub const QUERCUSSTORAGE_E_IO: i32 = -100007;
 pub const QUERCUSSTORAGE_E_NOMEM: i32 = -100008;
 /// The backend does not implement the requested optional capability.
 pub const QUERCUSSTORAGE_E_UNSUPPORTED: i32 = -100009;
+/// The database library schema is missing or incompatible. The client never
+/// migrates the schema (a PostgreSQL project library must be provisioned by
+/// the administrator); the C# client turns this into a friendly message.
+pub const QUERCUSSTORAGE_E_SCHEMA: i32 = -100010;
 
 /// Crate-internal result type.
 pub type Result<T> = result::Result<T, Error>;
@@ -87,6 +91,11 @@ pub enum Error {
 	/// The backend does not implement the requested optional capability.
 	#[error("storage: capability not supported by this backend")]
 	Unsupported,
+	/// The database library schema is missing or incompatible (e.g. a
+	/// PostgreSQL project library that was never provisioned or drifted).
+	/// The detail string is log-only.
+	#[error("storage: library schema missing or incompatible: {0}")]
+	Schema(String),
 }
 
 impl Error {
@@ -103,6 +112,7 @@ impl Error {
 			Error::Io(_) => QUERCUSSTORAGE_E_IO,
 			Error::NoMem => QUERCUSSTORAGE_E_NOMEM,
 			Error::Unsupported => QUERCUSSTORAGE_E_UNSUPPORTED,
+			Error::Schema(_) => QUERCUSSTORAGE_E_SCHEMA,
 		}
 	}
 }
@@ -128,6 +138,7 @@ mod tests {
 			Error::Io("disk full".to_string()),
 			Error::NoMem,
 			Error::Unsupported,
+			Error::Schema("missing table 'journal'".to_string()),
 		]
 	}
 
@@ -181,5 +192,10 @@ mod tests {
 			QUERCUSSTORAGE_E_IO
 		);
 		assert_eq!(Error::NoMem.code(), QUERCUSSTORAGE_E_NOMEM);
+		assert_eq!(
+			Error::Schema("missing table 'journal'".to_string()).code(),
+			QUERCUSSTORAGE_E_SCHEMA
+		);
+		assert_eq!(QUERCUSSTORAGE_E_SCHEMA, -100010);
 	}
 }

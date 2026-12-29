@@ -368,3 +368,22 @@ fn planar_texture_descriptor_planes_and_leases() {
 	got.sort_unstable();
 	assert_eq!(got, vec![11, 12, 21, 22, 23, 31]);
 }
+
+#[test]
+fn cpu_texture_shares_pixels_until_write() {
+	let mut frame = Frame::new();
+	frame.data = vec![1, 2, 3, 4];
+	let original = Texture::wrap_frame(frame);
+	let mut branch = original.clone();
+	let (Texture::Cpu(a), Texture::Cpu(b)) = (&original, &mut branch) else {
+		panic!("expected CPU frames");
+	};
+	assert!(Arc::ptr_eq(a, b));
+	Arc::make_mut(b).data[2] = 9;
+	assert!(!Arc::ptr_eq(a, b));
+	assert_eq!(original.to_frame().unwrap().data, [1, 2, 3, 4]);
+	assert_eq!(branch.to_frame().unwrap().data, [1, 2, 9, 4]);
+	let changed = original.clone().with_timestamp(Rational::new(3, 4));
+	assert_eq!(changed.to_frame().unwrap().timestamp, Rational::new(3, 4));
+	assert_eq!(original.to_frame().unwrap().timestamp, Rational::NULL);
+}

@@ -374,6 +374,13 @@ fn prefer_software_table() -> &'static Mutex<HashMap<HwFormatKey, Instant>> {
 	PREFER_SOFTWARE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A successful import breaks the run of consecutive unsupported frames.
+pub(crate) fn note_hw_import_success(key: &HwFormatKey) {
+	if hw_frame_download_is_pessimization(key.pixel_format) {
+		import_unsupported_counts().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+	}
+}
+
 /// Record that a hardware frame for `key` could not be imported into the GPU
 /// (zero-copy unavailable). Formats with a known-expensive download switch to
 /// software after [`IMPORT_UNSUPPORTED_LIMIT`] consecutive failures.

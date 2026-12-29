@@ -1,3 +1,7 @@
+#[path = "retime.rs"]
+mod retime;
+#[path = "routing.rs"]
+mod routing;
 use super::*;
 
 /// Render the audio montage over `params.range` (M12 P1): every clip
@@ -238,8 +242,14 @@ fn process_clip_audio_with_resolver(
 	} else {
 		(1.0, 1.0)
 	};
-	let in_time = clip.in_time.to_f64();
-	let out_time = clip.out_time.to_f64();
+	let in_time = clip
+		.fade_span
+		.map_or(clip.in_time, |span| span.in_())
+		.to_f64();
+	let out_time = clip
+		.fade_span
+		.map_or(clip.out_time, |span| span.out())
+		.to_f64();
 	let fade_in = clip.fade_in.to_f64();
 	let fade_out = clip.fade_out.to_f64();
 	let fade_in = if fade_in.is_finite() && fade_in > 0.0 {
@@ -776,9 +786,38 @@ fn mix_clip_into(
 	let decoder = open_decoder(&clip.filename, clip.stream_index)?;
 	let range = TimeRange::new(media_start, media_end);
 	let decode_slice = &mut buf[leading_silence_frames * channels_usize..];
-	let status = decoder
-		.retrieve_audio(decode_slice, &range, rate, params.channel_layout)
-		.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?;
+	// Decode the native layout first. Asking the decoder for stereo here
+	// would irreversibly combine channels before the user's routing matrix.
+	let status = if let Some((layout, gains)) = &clip.routing {
+		let inputs = layout.count_ones() as usize;
+		if inputs == 0 || gains.len() % inputs != 0 || gains.len() > 8 * inputs {
+			return Err(Error::Failed("Invalid channel layout".into()));
+		}
+		let mut native = vec![
+			0f32;
+			decode_frames
+				.checked_mul(inputs)
+				.ok_or_else(|| Error::Failed("Audio buffer overflow".into()))?
+		];
+		let status = decoder
+			.retrieve_audio(&mut native, &range, rate, *layout)
+			.map_err(|e| Error::Failed(format!("native audio decode: {e:?}")))?;
+		if !routing::route_samples(
+			&native,
+			decode_slice,
+			inputs,
+			gains.len() / inputs,
+			gains,
+			channels_usize,
+		) {
+			return Err(Error::Failed("Invalid channel routing".into()));
+		}
+		status
+	} else {
+		decoder
+			.retrieve_audio(decode_slice, &range, rate, params.channel_layout)
+			.map_err(|e| Error::Failed(format!("footage audio decode: {e:?}")))?
+	};
 	let written = match status {
 		RetrieveAudioStatus::Success => frames,
 		_ => 0,
@@ -1259,6 +1298,9 @@ pub(crate) fn mix_audio_montage(
 	total_frames: usize,
 	acc: &mut [f32],
 ) -> Result<()> {
+	if params.montage.iter().any(|c| c.nested_clock.is_some()) {
+		return retime::mix(params, rate, channels, total_frames, acc);
+	}
 	let history = quercus_node::block::track_preroll(
 		params
 			.track_buses
@@ -1413,6 +1455,11 @@ fn mix_audio_window(
 		}
 	}
 
+	finish_mix(params, acc, ch, rate);
+	Ok(())
+}
+
+fn finish_mix(params: &crate::ticket::AudioTicketParams, acc: &mut [f32], ch: usize, rate: i32) {
 	// Master bus: the sequence-level chain runs on the fully mixed
 	// accumulator, then the playback/delivery full-scale clamp.
 	apply_bus_effects(acc, ch, &params.bus_effects, rate as f64);
@@ -1430,7 +1477,6 @@ fn mix_audio_window(
 			*sample = sanitize_f32(*sample);
 		}
 	}
-	Ok(())
 }
 
 /// Apply a master-bus chain to the mixed interleaved accumulator.

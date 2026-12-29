@@ -207,6 +207,20 @@ impl Project {
 		);
 	}
 
+	/// Freeze a render graph for callers holding existing viewer IDs.
+	/// Unlike a compact copy this preserves holes, generations and embedded
+	/// references to tracks, clips and other sequences.
+	pub fn render_snapshot(&self) -> crate::error::Result<Arc<Mutex<Project>>> {
+		let copy = Project::new();
+		{
+			let mut guard = copy.lock().map_err(|_| crate::error::Error::State)?;
+			guard.graph.snapshot_from(&self.graph)?;
+			guard.root = self.root;
+			self.copy_settings(&mut guard);
+		}
+		Ok(copy)
+	}
+
 	/// Deep-copy the whole project for background render isolation
 	/// (replaces quercusrender's C++ ProjectCopier: the copy happens here,
 	/// inside the module that owns the data — see M-series note on
@@ -297,14 +311,26 @@ impl Project {
 
 		// Project state.
 		guard.root = id_map.get(&self.root).copied().unwrap_or(NodeId::INVALID);
+		self.copy_settings(&mut guard);
+		// Undo and deletion can leave holes in the original arena. Library
+		// duplication compacts them, just like loading a serialized project.
+		if let Some(snapshot) = guard.settings.get_mut("oakeffects_v1") {
+			let slots = id_map.iter().map(|(a, b)| (a.identity(), *b)).collect();
+			crate::serializer::remap_composition_slots(snapshot, &slots);
+			let snapshot = snapshot.clone();
+			guard.graph.set_compositions(Some(&snapshot));
+		}
+		drop(guard);
+		Ok(copy)
+	}
+
+	fn copy_settings(&self, guard: &mut Project) {
 		guard.settings = self.settings.clone();
 		guard.filename = self.filename.clone();
 		guard.modified = self.modified;
 		guard.uuid = self.uuid.clone();
 		guard.cache_location_setting = self.cache_location_setting;
 		guard.custom_cache_path = self.custom_cache_path.clone();
-		drop(guard);
-		Ok(copy)
 	}
 
 	/// Incremental sync of a deep copy after edits (C++
@@ -438,6 +464,7 @@ impl Project {
 	/// `Project::copy_settings`).
 	pub fn copy_settings_from(&mut self, src: &Project) {
 		self.settings = src.settings.clone();
+		self.graph.set_compositions(self.settings.get("oakeffects_v1").map(String::as_str));
 		self.cache_location_setting = src.cache_location_setting;
 		self.custom_cache_path = src.custom_cache_path.clone();
 	}
@@ -528,4 +555,28 @@ pub enum ChangeRecord {
 		/// Element.
 		element: i32,
 	},
+}
+
+#[test]
+fn composition_slots_survive_library_duplication_after_deletion() {
+	let source = Project::new();
+	let mut project = source.lock().unwrap();
+	let factory = crate::factory::Factory::global();
+	let mut add = || {
+		let (core, behavior) = factory.create_any("org.oakvideoeditor.composition").unwrap();
+		project.graph.add_node(core, behavior)
+	};
+	let first = add();
+	let last = add();
+	project.graph.remove_node(first);
+	let snapshot = format!("slots:{}:payload", last.identity());
+	project.settings.insert("oakeffects_v1".into(), snapshot.clone());
+	project.graph.set_compositions(Some(&snapshot));
+	let copy = project.deep_copy().unwrap();
+	let copy = copy.lock().unwrap();
+	let id = copy.graph.node_ids()[0];
+	assert_ne!(id, last);
+	let expected = format!("slots:{}:payload", id.identity());
+	assert_eq!(copy.settings["oakeffects_v1"], expected);
+	assert_eq!(copy.graph.compositions(), Some(expected.as_str()));
 }

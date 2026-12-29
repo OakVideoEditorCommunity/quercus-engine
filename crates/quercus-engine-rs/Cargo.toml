@@ -32,6 +32,7 @@ engine-cdylib = ["dep:quercus-engine", "quercus-engine/native"]
 [dependencies]
 quercus-captions = { version = "=0.8.0-beta-rc1", path = "../quercus-captions" }
 thiserror = "2"
+serde_json = "1"
 # The engine is a cdylib which the SDK links dynamically (`#[link]`) and
 # talks to only through its exported `extern "C"` symbols — no Rust API
 # of the engine is used. The dependency edge makes cargo build the dylib

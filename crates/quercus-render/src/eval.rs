@@ -38,6 +38,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
+use crate::pipeline::{decode_lru_capacity, planar_frame_capacity};
 use crate::shaderfx::{compile_effect, run_effect};
 use quercus_codec::decoder::{
 	CodecStream, RenderMode, RetrieveAudioStatus, RetrieveVideoParams, K_COLOR_RANGE_DEFAULT,
@@ -90,6 +91,9 @@ pub const OCIO_GRADING_STUBS: &[(&str, quercus_core::color::GradingStyle)] = &[
 /// (no default config, or a LUT processor the renderer cannot upload).
 mod audio;
 mod clip_metadata;
+pub(crate) mod static_layers;
+pub(crate) mod preroll;
+pub mod display;
 mod job_hooks;
 
 struct FrameDiagnostics {
@@ -137,7 +141,7 @@ pub fn ordered_frame<T>(render: impl FnOnce() -> Result<T>) -> Result<T> {
 	checked_plugins(true, render)
 }
 
-fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn checked_plugins<T>(ordered: bool, render: impl FnOnce() -> Result<T>) -> Result<T> {
 	if PLUGIN_FAILURE.with_borrow(Option::is_some) {
 		return render();
 	}
@@ -194,10 +198,9 @@ fn plugin_failure(type_id: &str, message: impl std::fmt::Display) {
 }
 pub use clip_metadata::{ClipMetadata, SourceMetadata};
 
+pub(crate) use audio::apply_audio_effect;
 #[cfg(test)]
-pub(crate) use audio::{
-	apply_audio_effect, apply_bus_effects, mix_audio_montage, process_clip_audio,
-};
+pub(crate) use audio::{apply_bus_effects, mix_audio_montage, process_clip_audio};
 pub use audio::{audio_samples_byte_len, render_audio_samples, render_audio_samples_into};
 
 pub fn ocio_stub_for(type_id: &str) -> Option<String> {
@@ -255,8 +258,8 @@ thread_local! {
  static INTENT:std::cell::Cell<Option<(bool,bool)>>=const{std::cell::Cell::new(None)};
 }
 
-/// Keep scheduler intent local to the producer thread. The captured project
-/// metadata also carries both flags to isolated OFX jobs.
+/// Keep scheduler intent and preview-media selection local to the producer
+/// thread. The captured project metadata also carries both flags to isolated OFX jobs.
 pub fn with_render_intent<T>(interactive: bool, draft: bool, render: impl FnOnce() -> T) -> T {
 	struct Reset(Option<(bool, bool)>);
 	impl Drop for Reset {
@@ -265,7 +268,11 @@ pub fn with_render_intent<T>(interactive: bool, draft: bool, render: impl FnOnce
 		}
 	}
 	let _guard = Reset(INTENT.replace(Some((interactive, draft))));
-	render()
+	quercus_node::footage::with_preview_media(interactive, render)
+}
+
+pub(crate) fn interactive_intent() -> bool {
+	INTENT.get().is_some_and(|(interactive, _)| interactive)
 }
 
 impl ProjectMetadata {
@@ -467,6 +474,10 @@ pub struct RenderEvalHooks {
 	/// size as a paused full-res frame. `None` (non-sequence renders)
 	/// falls back to the render-target size.
 	pub sequence_size: Option<(i32, i32)>,
+	still_extent: Option<(i32, i32)>,
+	// The identity transform can pass through without a shader. Track only
+	// the clip's primary input chain so secondary masks retain their timing.
+	still_path: HashSet<quercus_node::id::NodeId>,
 	/// Position of the adjustment layer currently being swept, in
 	/// `0.0..=1.0` (C++ the adjustment/transition `progress_in` uniform).
 	/// [`render_graph_frame`] sets this for the duration of one adjustment
@@ -476,6 +487,8 @@ pub struct RenderEvalHooks {
 	pub layer_progress: Option<f64>,
 	adjustment: Option<AdjustmentInput>,
 	stack: Option<StackSample>,
+	sequence_stack: Option<StackSample>,
+	nested_frame: Option<Texture>,
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +554,15 @@ fn temporal_ranges_preserve_subframes_and_limit_work() {
 	);
 	assert!(temporal_samples([(0., 256.)]).is_err());
 	assert!(temporal_samples([(f64::NAN, 0.)]).is_err());
+}
+
+/// A local descriptor can rule out temporal requests without sending a
+/// planning job to the worker. Unknown instances still use the full planner.
+static TEMPORAL_QUERY: std::sync::OnceLock<fn(u64, &str) -> bool> = std::sync::OnceLock::new();
+
+/// Install the capability check with the OFX executor.
+pub fn set_plugin_temporal_query(query: fn(u64, &str) -> bool) {
+	let _ = TEMPORAL_QUERY.set(query);
 }
 
 /// Temporal planner installed by quercusplugin. It runs GetFramesNeeded and
@@ -731,6 +753,48 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		time: Rational,
 		row: &mut NodeValueRow,
 	) -> quercus_node::error::Result<()> {
+		if let Some(entry) = graph
+			.get(node)
+			.filter(|e| e.behavior.type_id() == "org.oakvideoeditor.composition")
+		{
+			let NodeValue::Text(ref key) = entry.core.standard_value("scene_id", -1) else {
+				return Err(quercus_node::error::Error::Failed(
+					"Missing scene key".into(),
+				));
+			};
+			self.nested_frame = Some(
+				crate::composition::timeline::sample(graph, key, time)
+					.map_err(quercus_node::error::Error::Failed)?,
+			);
+			return Ok(());
+		}
+		// ClipBlock already mapped the outer time through its trim and speed.
+		// A sequence is a composite source, so evaluate its tracks before
+		// running any effects attached to the outer clip.
+		if let Some(parent) = &self.sequence_stack {
+			if graph
+				.get(node)
+				.and_then(|e| e.behavior.as_any())
+				.is_some_and(|b| b.is::<quercus_node::sequence::SequenceBehavior>())
+			{
+				if parent.depth >= 16 || parent.viewer == node {
+					return Err(quercus_node::error::Error::Failed(
+						"Recursive sequence".into(),
+					));
+				}
+				let nested = StackSample {
+					viewer: node,
+					only_track: None,
+					stop_before: None,
+					captions: None,
+					depth: parent.depth + 1,
+					..parent.clone()
+				};
+				let texture = render_graph_stack(graph, time, self.frame_size.unwrap(), nested)
+					.map_err(|e| quercus_node::error::Error::Failed(e.to_string()))?;
+				self.nested_frame = Some(texture);
+			}
+		}
 		if let Some(input) = self.adjustment.as_mut().filter(|input| input.head == node) {
 			let texture = input
 				.sample(graph, time)
@@ -785,13 +849,25 @@ impl quercus_node::traverser::RenderHooks for RenderEvalHooks {
 		table: &mut NodeValueTable,
 		memo: &mut quercus_node::traverser::EvaluationMemo,
 	) {
+		if let Some(texture) = self.nested_frame.take() {
+			table.push(quercus_node::value::ValueType::Texture, texture_value(texture), None);
+			return;
+		}
 		// One pass over the table: every texture-channel value that boxes
 		// a job resolves in place (jobs nested in its inputs first). A
 		// job that produces no value leaves its box, so a later row
 		// probing the same box still sees the unresolved request.
 		let mut in_flight = HashSet::new();
 		for (_, value, _) in &mut table.rows {
+			let saved = if self.still_extent.is_some() && !self.still_path.contains(&node) {
+				self.still_extent.take()
+			} else {
+				None
+			};
 			self.resolve_value_in_graph(value, 0, &mut in_flight, Some((graph, node, &mut *memo)));
+			if saved.is_some() {
+				self.still_extent = saved;
+			}
 		}
 	}
 }
@@ -901,6 +977,43 @@ static DECODERS: std::sync::OnceLock<
 	>,
 > = std::sync::OnceLock::new();
 
+// Scoped to synchronous graph traversal, including nested effect samples.
+// None keeps existing exports and non-preview callers byte-compatible.
+thread_local! {
+	static PREVIEW_HDR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Render with SDR-relative linear light. Report whether any evaluated source
+/// was HDR, including cache hits and inputs underneath transparent overlays.
+pub fn preview_light<T>(render: impl FnOnce() -> T) -> (T, bool) {
+	struct Restore(Option<bool>);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			PREVIEW_HDR.set(self.0);
+		}
+	}
+	let _restore = Restore(PREVIEW_HDR.replace(Some(false)));
+	let result = render();
+	(result, PREVIEW_HDR.get() == Some(true))
+}
+
+/// SDR diffuse white relative to ST 2084's 10,000 nit peak.
+pub const PREVIEW_WHITE: f32 = 203.0 / 10000.0;
+
+fn preview_scale(trc: i32) -> f32 {
+	if PREVIEW_HDR.get().is_none() {
+		return 1.0;
+	}
+	let gain = match trc {
+		16 => 1.0 / PREVIEW_WHITE,
+		// HLG scene reference white at 75% signal.
+		18 => 1.0 / quercus_core::colormath::hlg_eotf(0.75),
+		_ => return 1.0,
+	};
+	PREVIEW_HDR.set(Some(true));
+	gain
+}
+
 /// Cap on cached decoder sessions per process (LRU beyond this). 16
 /// covers heavy multi-clip montages without reopen thrash; eviction only
 /// drops the map entry — an in-flight render keeps its Arc alive and the
@@ -942,28 +1055,43 @@ pub fn reset_decode_invocations() {
 /// the forward window from cache instead of thrashing the decoder: the
 /// window is sequential, so a short FIFO of recently decoded frames hits
 /// on every pre-render restart and on repeat plays).
+#[cfg(test)]
 const MAX_CACHED_FRAMES: usize = 24;
-
-/// Cap on cached PLANAR hardware frames (M5 audit): each planar entry
-/// pins a decoder surface through its keep-alive guard, and the driver's
-/// surface pool is finite. Planar textures only need to bridge the decode
-/// thread → resolve, so they get a much smaller budget than the general
-/// frame LRU. Eviction drops only the import; the decoder session cache
-/// still holds the raw frame, so a re-request re-imports (no re-decode).
+#[cfg(test)]
 const MAX_CACHED_PLANAR_FRAMES: usize = 4;
+/// Maximum estimated residency of cached planar hardware frames.
+const MAX_PLANAR_BYTES: u64 = 512 * 1024 * 1024;
+static PREVIEW_TRACK_COUNT: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(1);
+
+/// Set the number of video tracks used to size decode-ahead caches.
+pub fn set_preview_track_count(tracks: usize) {
+	PREVIEW_TRACK_COUNT.store(tracks.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn preview_track_count() -> usize {
+	PREVIEW_TRACK_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn planar_bytes(texture: &Texture) -> u64 {
+	let (width, height) = texture.size();
+	(width.max(0) as u64)
+		.saturating_mul(height.max(0) as u64)
+		.saturating_mul(3)
+}
 
 /// Decoded-frame LRU key: `(filename, stream, time, w, h)`. The size is
 /// part of the key: the same media at a different target resolution is a
 /// different frame (an interleaved source-monitor/proxy request must not
 /// reuse a wrongly-sized pixel buffer).
-type DecodedFrameKey = (String, i32, (i64, i64), i32, i32, bool);
+type DecodedFrameKey = (String, i32, (i64, i64), i32, i32, bool, bool, bool);
 
 /// Decoded-frame LRU map. Values are decoded textures (CPU frame, or the
 /// M5 imported planar texture when the hardware import took the frame)
 /// plus their LRU tick. Frame data is the expensive part (a 1080p F32
 /// frame ≈ 31 MB); the decoder session cache alone still re-decodes every
 /// `render_footage_frame`.
-type DecodedFrameCache = std::collections::HashMap<DecodedFrameKey, (Texture, u64)>;
+type DecodedFrameCache = std::collections::HashMap<DecodedFrameKey, (Texture, u64, i32)>;
 
 static DECODED_FRAMES: std::sync::OnceLock<std::sync::Mutex<DecodedFrameCache>> =
 	std::sync::OnceLock::new();
@@ -990,41 +1118,46 @@ fn insert_cached_frame(
 	key: DecodedFrameKey,
 	texture: Texture,
 	tick: u64,
+	trc: i32,
 ) {
 	if cache.contains_key(&key) {
 		return;
 	}
-	while cache.len() >= MAX_CACHED_FRAMES {
+	while cache.len() >= decode_lru_capacity(preview_track_count()) {
 		let Some(victim) = cache
 			.iter()
-			.filter(|(_, (_, t))| *t > 0)
-			.min_by_key(|(_, (_, t))| *t)
+			.filter(|(_, (_, t, _))| *t > 0)
+			.min_by_key(|(_, (_, t, _))| *t)
 			.map(|(k, _)| k.clone())
 		else {
 			break;
 		};
 		cache.remove(&victim);
 	}
-	if texture.is_planar() {
-		prune_planar_frames(cache, MAX_CACHED_PLANAR_FRAMES.saturating_sub(1));
+	let is_planar = texture.is_planar();
+	if is_planar {
+		prune_planar_frames(cache, planar_frame_capacity(preview_track_count()).saturating_sub(1));
 	}
-	cache.insert(key, (texture, tick));
+	cache.insert(key, (texture, tick, trc));
+	if is_planar {
+		prune_planar_frames(cache, planar_frame_capacity(preview_track_count()));
+	}
 }
 
 /// Evict the least-recently-used planar entries until at most `keep`
 /// remain (hardware-surface residency bound, M5 audit).
 fn prune_planar_frames(cache: &mut DecodedFrameCache, keep: usize) {
-	let mut planar: Vec<(DecodedFrameKey, u64)> = cache
+	let mut planar: Vec<(DecodedFrameKey, u64, u64)> = cache
 		.iter()
-		.filter(|(_, (t, _))| t.is_planar())
-		.map(|(k, (_, tick))| (k.clone(), *tick))
+		.filter(|(_, (t, _, _))| t.is_planar())
+		.map(|(k, (texture, tick, _))| (k.clone(), *tick, planar_bytes(texture)))
 		.collect();
-	if planar.len() <= keep {
-		return;
-	}
-	planar.sort_by_key(|(_, tick)| *tick);
-	for (key, _) in planar.drain(..planar.len() - keep) {
+	planar.sort_by_key(|(_, tick, _)| *tick);
+	let mut bytes = planar.iter().map(|(_, _, size)| *size).sum::<u64>();
+	while planar.len() > keep || (bytes > MAX_PLANAR_BYTES && planar.len() > 1) {
+		let (key, _, size) = planar.remove(0);
 		cache.remove(&key);
+		bytes = bytes.saturating_sub(size);
 	}
 }
 
@@ -1047,6 +1180,20 @@ fn decoders() -> std::sync::MutexGuard<
 		.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
+}
+
+/// Release process-wide inline decoder cache references. In-flight renders
+/// keep their own Arc. Stop new renders and wait for outstanding work before
+/// calling this to unlock media files for replacement on Windows.
+pub fn release_cached_decoders() {
+	preroll::drain();
+	static_layers::clear();
+	crate::composition::timeline::clear();
+	// Close FFmpeg handles outside the cache mutex.
+	let frames = std::mem::take(&mut *decoded_frames());
+	let retired = std::mem::take(&mut *decoders());
+	drop(frames);
+	drop(retired);
 }
 
 /// Pick the victim to evict under the LRU cap: the least-recently-used
@@ -1114,11 +1261,16 @@ fn open_decoder(
 	// could hit it, so every frame re-opened the decoder (~0.5 s each) and
 	// playback could never keep up (the [open] (request) log flood without
 	// a single CACHED hit).
-	let decoder: Arc<dyn quercus_codec::decoder::Decoder> = Arc::new(FFmpegDecoder::new());
-	let stream = CodecStream::with_block(filename.to_string(), stream_index, None);
-	decoder
-		.open(&stream)
-		.map_err(|e| Error::Failed(format!("footage decode open: {e:?}")))?;
+	let decoder: Arc<dyn quercus_codec::decoder::Decoder> = if let Some(ready) = preroll::take(&key) {
+		ready
+	} else {
+		let decoder: Arc<dyn quercus_codec::decoder::Decoder> = Arc::new(FFmpegDecoder::new());
+		let stream = CodecStream::with_block(filename.to_string(), stream_index, None);
+		decoder
+			.open(&stream)
+			.map_err(|e| Error::Failed(format!("footage decode open: {e:?}")))?;
+		decoder
+	};
 	let mut cache = decoders();
 	// LRU eviction: hardware-first (free the GPU memory a full cache of
 	// hardware sessions pins — the scarcity that breaks the next open);
@@ -1152,6 +1304,17 @@ pub fn render_footage_frame(
 ) -> Result<Texture> {
 	let started = std::time::Instant::now();
 	let decode = |allow_import: bool| -> Result<Texture> {
+		// Keep preview provenance on this traversal, not a shared decode worker.
+		if PREVIEW_HDR.get().is_some() {
+			return render_footage_frame_inner_opts(
+				filename,
+				stream_index,
+				time,
+				size,
+				format,
+				allow_import,
+			);
+		}
 		match crate::pipeline::decode_service() {
 			Some(service) => {
 				let request = crate::pipeline::DecodeRequest {
@@ -1318,17 +1481,21 @@ pub(crate) fn render_footage_frame_inner_opts(
 		cache_size.0,
 		cache_size.1,
 		allow_import,
+		PREVIEW_HDR.get().is_some(),
+		quercus_core::color::pipeline_working_space()
+			== quercus_core::colormath::WorkingColorSpace::SrgbLegacy,
 	);
 	{
 		let mut cache = decoded_frames();
 		let tick = DECODER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let texture = cache.get(&cache_key).map(|(f, _)| f.clone());
-		if let Some(texture) = texture {
+		let texture = cache.get(&cache_key).map(|(f, _, trc)| (f.clone(), *trc));
+		if let Some((texture, trc)) = texture {
 			// A planar entry cannot satisfy a staging request (the resolve
 			// step failed and asked for CPU pixels): treat it as a miss and
 			// decode through the scaler instead.
 			if allow_import || !texture.is_planar() {
-				cache.insert(cache_key.clone(), (texture.clone(), tick));
+				preview_scale(trc);
+				cache.insert(cache_key.clone(), (texture.clone(), tick, trc));
 				return Ok(texture);
 			}
 			cache.remove(&cache_key);
@@ -1439,7 +1606,13 @@ pub(crate) fn render_footage_frame_inner_opts(
 	{
 		let mut cache = decoded_frames();
 		let tick = DECODER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		insert_cached_frame(&mut cache, cache_key, texture.clone(), tick);
+		insert_cached_frame(
+			&mut cache,
+			cache_key,
+			texture.clone(),
+			tick,
+			decoded.params.as_ref().map_or(0, |p| p.color_transfer),
+		);
 	}
 	Ok(texture)
 }
@@ -1550,7 +1723,8 @@ fn footage_working_lut(
 	if quercus_core::color::pipeline_working_space() == WorkingColorSpace::SrgbLegacy {
 		return None;
 	}
-	let key = format!("footage/{color_primaries}/{color_trc}");
+	let gain = preview_scale(color_trc);
+	let key = format!("footage/{color_primaries}/{color_trc}/{}", gain.to_bits());
 	type Cache = std::sync::Mutex<
 		std::collections::HashMap<String, std::sync::Arc<quercus_core::lut::Lut3d>>,
 	>;
@@ -1562,7 +1736,12 @@ fn footage_working_lut(
 	if let Some(lut) = cache.get(&key) {
 		return Some((key, lut.clone()));
 	}
-	let lut = build_footage_working_lut(color_primaries, color_trc)?;
+	let mut lut = build_footage_working_lut(color_primaries, color_trc)?;
+	if gain != 1.0 {
+		for value in &mut std::sync::Arc::get_mut(&mut lut)?.data {
+			*value *= gain;
+		}
+	}
 	if cache.len() >= 16 {
 		cache.clear();
 	}
@@ -1646,6 +1825,7 @@ fn convert_decoded_to_working(dst: &mut Frame, decoded: &quercus_codec::frame::F
 			(source_primaries_from_av(2), source_transfer_from_av(2))
 		}
 	};
+	let gain = preview_scale(decoded.params.as_ref().map_or(0, |p| p.color_transfer));
 	let w = dst.width.max(0) as usize;
 	let h = dst.height.max(0) as usize;
 	if w == 0 || h == 0 {
@@ -1661,6 +1841,14 @@ fn convert_decoded_to_working(dst: &mut Frame, decoded: &quercus_codec::frame::F
 				primaries,
 				transfer,
 			);
+			if gain != 1.0 {
+				for px in row[..row_bytes].chunks_exact_mut(16) {
+					for c in px[..12].chunks_exact_mut(4) {
+						let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+						c.copy_from_slice(&(v * gain).to_ne_bytes());
+					}
+				}
+			}
 		}
 	});
 }
@@ -2027,7 +2215,7 @@ fn composite_tracks_cpu(frames: &[Texture], size: (i32, i32)) -> Texture {
 /// (the adjustment sweep needs `&mut` on the very same graph).
 enum TrackRenderStep {
 	/// The track's enabled clips covering the frame time.
-	Clips(Vec<quercus_node::id::NodeId>),
+	Clips(Vec<(quercus_node::id::NodeId, Rational)>),
 	/// The track's enabled transition block covering the frame time: the
 	/// two blocks it joins are evaluated at `time` and blended with the
 	/// transition's shader. `progress` is the block's position across its
@@ -2124,7 +2312,24 @@ fn evaluate_block_frame(
 		clip_metadata::block_interval(graph, block, hooks.project.sanitized().frame_rate);
 	let duration = hooks.project.effect_duration;
 	hooks.project.effect_duration = block_effect_duration(graph, block, duration);
+	hooks.still_extent = graph
+		.get(block)
+		.and_then(|n| n.behavior.as_any())
+		.and_then(|b| b.downcast_ref::<quercus_node::block::ClipBlockBehavior>())
+		.and_then(|clip| clip.core.still_extent);
+	if hooks.still_extent.is_some() {
+		let mut source = block;
+		while hooks.still_path.insert(source) {
+			let Some(entry) = graph.get(source) else { break };
+			let Some(next) = graph.connected_output(source, &entry.core.effect_input, -1) else {
+				break;
+			};
+			source = next;
+		}
+	}
 	let result = traverser.evaluate(graph, &request, hooks);
+	hooks.still_path.clear();
+	let extent = hooks.still_extent.take();
 	hooks.project.effect_duration = duration;
 	hooks.clip_interval = previous;
 	let table = result
@@ -2140,6 +2345,9 @@ fn evaluate_block_frame(
 	else {
 		return Ok(None);
 	};
+	if let Some(extent) = extent {
+		return hooks.place_still(texture, time, extent).map(Some);
+	}
 	Ok(Some(texture))
 }
 
@@ -2173,6 +2381,65 @@ fn blend_transition(
 	};
 	if from.is_none() && to.is_none() {
 		return Ok(None);
+	}
+
+	// A dip through opaque black is only appropriate between two clips.
+	// At a real track edge, fade the evaluated (possibly keyed) layer
+	// over the lower tracks without allocating a second, blank texture.
+	if shader == "fade" && (out_block.is_none() || in_block.is_none()) {
+		let coverage = if in_block.is_none() {
+			1.0 - progress
+		} else {
+			progress
+		};
+		let texture = from.or(to).unwrap();
+		if coverage >= 1.0 {
+			return Ok(Some(texture));
+		}
+		if coverage <= 0.0 {
+			return Ok(None);
+		}
+		let payload = ShaderJobPayload {
+			node_id: quercus_node::id::NodeId::INVALID,
+			time,
+			iterations: 1,
+			type_id: "org.olivevideoeditor.Olive.transition".to_string(),
+			shader_id: "edgefade".to_string(),
+			effect_input: String::new(),
+			params: NodeValueRow::from([
+				(
+					transitions::TEXTURE_INPUT.to_string(),
+					texture_value(texture.clone()),
+				),
+				(
+					transitions::PROGRESS_INPUT.to_string(),
+					NodeValue::Float(coverage),
+				),
+			]),
+			iterative_input: String::new(),
+		};
+		if let Some(output) = hooks.process_shader_job(&payload) {
+			return Ok(Some(output));
+		}
+		let mut frame = texture.to_frame()?;
+		if frame.format != PixelFormat::F32 || frame.channels != 4 {
+			return Err(Error::Invalid);
+		}
+		let stride = frame.linesize_bytes();
+		let width = frame.width as usize;
+		quercus_core::cpuparallel::for_each_row(
+			&mut frame.data,
+			stride,
+			frame.height as usize,
+			width,
+			|_, row| {
+				for pixel in row[..width * 16].chunks_exact_mut(16) {
+					let alpha = f32::from_le_bytes(pixel[12..].try_into().unwrap());
+					pixel[12..].copy_from_slice(&(alpha * coverage as f32).to_le_bytes());
+				}
+			},
+		);
+		return Ok(Some(Texture::wrap_frame(frame)));
 	}
 
 	// A single-sided transition blends against transparent black (a head
@@ -2503,21 +2770,23 @@ fn render_selected_tracks(
 		return Err(Error::Invalid);
 	}
 	let project_guard = project.lock().unwrap();
-	checked_plugins(false, || {
-		render_graph_stack(
-			&project_guard.graph,
-			time,
-			size,
-			StackSample {
-				captions,
-				only_track,
-				interactive,
-				viewer,
-				stop_before: None,
-				depth: 0,
-				remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
-			},
-		)
+	quercus_node::footage::with_preview_media(interactive, || {
+		checked_plugins(false, || {
+			render_graph_stack(
+				&project_guard.graph,
+				time,
+				size,
+				StackSample {
+					captions,
+					only_track,
+					interactive,
+					viewer,
+					stop_before: None,
+					depth: 0,
+					remaining: Arc::new(Mutex::new(adjustment_sample_limit(size))),
+				},
+			)
+		})
 	})
 }
 
@@ -2527,7 +2796,7 @@ fn needs_native_raster(graph: &quercus_node::graph::Graph, steps: &[TrackRenderS
 	let mut pending = Vec::new();
 	for step in steps {
 		match step {
-			TrackRenderStep::Clips(ids) => pending.extend(ids.iter().copied()),
+			TrackRenderStep::Clips(ids) => pending.extend(ids.iter().map(|(id, _)| *id)),
 			TrackRenderStep::Transition {
 				out_block,
 				in_block,
@@ -2586,6 +2855,7 @@ fn render_graph_stack(
 			.and_then(|a| a.downcast_ref::<quercus_node::sequence::SequenceBehavior>())
 			.ok_or(Error::NotFound)?;
 
+		let mut requested_track_found = stack.only_track.is_none();
 		let mut steps: Vec<TrackRenderStep> = Vec::new();
 		'lists: for tl_id in &sequence.track_lists {
 			let Some(tl) = graph.get(*tl_id) else {
@@ -2605,9 +2875,6 @@ fn render_graph_stack(
 				if stack.only_track.is_some_and(|id| id != *track_id) {
 					continue;
 				}
-				if stack.stop_before == Some(*track_id) {
-					break 'lists;
-				}
 				let Some(track) = graph.get(*track_id) else {
 					continue;
 				};
@@ -2618,6 +2885,10 @@ fn render_graph_stack(
 				else {
 					continue;
 				};
+				requested_track_found = true;
+				if stack.stop_before == Some(*track_id) {
+					break 'lists;
+				}
 				if track.muted {
 					continue;
 				}
@@ -2667,6 +2938,12 @@ fn render_graph_stack(
 						}) else {
 							continue;
 						};
+						if stack.depth == 0 && (stack.interactive || PREVIEW_HDR.get().is_some())
+							&& transition.core.enabled && transition.core.in_() > time
+							&& transition.core.in_() - time <= Rational::new(4, 5)
+						{
+							preroll::prepare(graph, *block_id, transition.core.in_(), stack.interactive);
+						}
 						if !(transition.core.enabled
 							&& time >= transition.core.in_()
 							&& time < transition.core.out())
@@ -2715,7 +2992,7 @@ fn render_graph_stack(
 					}
 				}
 				if step.is_none() {
-					let mut clips: Vec<quercus_node::id::NodeId> = Vec::new();
+					let mut clips = Vec::new();
 					for block_id in &track.blocks {
 						let Some(block) = graph.get(*block_id) else {
 							continue;
@@ -2734,9 +3011,12 @@ fn render_graph_stack(
 							if let Some(source) = multicam_source(graph, *block_id).filter(|id| {
 								graph.connected_output(*id, SEQUENCE_INPUT, -1).is_some()
 							}) {
-								clips.extend(active_sequence_clip(graph, source, time));
+								let local = clip.core.media_time(time);
+								if let Some(angle) = active_sequence_clip(graph, source, local) {
+									clips.push((angle, local));
+								}
 							} else {
-								clips.push(*block_id);
+								clips.push((*block_id, time));
 							}
 						}
 					}
@@ -2744,6 +3024,9 @@ fn render_graph_stack(
 				}
 				steps.push(step.unwrap());
 			}
+		}
+		if !requested_track_found {
+			return Err(Error::NotFound);
 		}
 		let sequence_size = sequence
 			.video_params
@@ -2790,6 +3073,7 @@ fn render_graph_stack(
 		return Ok(Texture::wrap_frame(dst));
 	}
 	hooks.project = project_metadata.for_ticket();
+	hooks.sequence_stack = Some(stack.clone());
 	hooks.frame_size = Some(size);
 	// The generators' `resolution_in` anchor (C++ NodeGlobals square
 	// resolution): the sequence's native size, so proxy-size playback and
@@ -2804,20 +3088,9 @@ fn render_graph_stack(
 	for step in steps {
 		match step {
 			TrackRenderStep::Clips(clips) => {
-				for clip in clips {
-					hooks.clip_interval =
-						clip_metadata::block_interval(graph, clip, project_metadata.frame_rate);
-					hooks.project.effect_duration =
-						block_effect_duration(graph, clip, project_metadata.effect_duration);
+				for (clip, time) in clips {
 					let clip_sw = perf.then(std::time::Instant::now);
-					let request = quercus_node::traverser::EvalRequest::new(clip, time);
-					let table = traverser
-						.evaluate(graph, &request, &mut hooks)
-						.map_err(|e| {
-							Error::Failed(format!(
-								"graph evaluation of clip {clip:?} failed: {e:?}"
-							))
-						})?;
+					let rendered = static_layers::render(graph, &mut traverser, &mut hooks, clip, time)?;
 					if perf {
 						perf_clip_hist.push((
 							"clip",
@@ -2831,17 +3104,7 @@ fn render_graph_stack(
 						perf_collect_ms += t0.elapsed().as_secs_f64() * 1000.0;
 						perf_collect = Some(std::time::Instant::now());
 					}
-					let Some(NodeValue::Texture(handle)) =
-						table.get(quercus_node::value::ValueType::Texture)
-					else {
-						continue;
-					};
-					if handle.ctx.is_null() {
-						continue;
-					}
-					let Some(texture) =
-						(unsafe { quercus_node::handle::get_checked::<Texture>(handle) }).cloned()
-					else {
+					let Some(texture) = rendered else {
 						continue;
 					};
 					frames.insert(0, texture);
@@ -3947,7 +4210,7 @@ fn apply_opacity_gpu(
 /// pipeline — GPU-resident on the normal path, a CPU frame on the
 /// worker/no-adapter path). `time` is the sequence time the frame is
 /// rendered at (the C++ node evaluation time).
-fn apply_montage_effect(
+pub(crate) fn apply_montage_effect(
 	src: Texture,
 	effect: &crate::ticket::MontageEffect,
 	time: Rational,
@@ -3977,7 +4240,7 @@ fn apply_effect_with_source(
 			src
 		} else {
 			match src.to_frame() {
-				Ok(frame) => Texture::Cpu(frame),
+				Ok(frame) => Texture::wrap_frame(frame),
 				Err(err) => {
 					plugin_failure(&effect.type_id, err);
 					return src;
@@ -3990,6 +4253,7 @@ fn apply_effect_with_source(
 				return texture;
 			}
 			// Match the shader on all four channels, including inverted bounds.
+			let frame = std::sync::Arc::make_mut(frame);
 			for channel in frame.data.chunks_exact_mut(4) {
 				let value = f32::from_le_bytes(channel[..].try_into().unwrap());
 				channel.copy_from_slice(&value.max(lo).min(hi).to_le_bytes());
@@ -4040,6 +4304,7 @@ fn apply_effect_with_source(
 		match &mut tex {
 			Texture::Cpu(frame) => {
 				let stride = frame.linesize_bytes();
+				let frame = std::sync::Arc::make_mut(frame);
 				scale_channels_in_place(&mut frame.data, stride, frame.width, frame.height, factor);
 			}
 			Texture::Planar(_) => {

@@ -152,7 +152,7 @@ pub type TextRenderBackend =
 /// * `render` - drawing hook, or `None` to uninstall it.
 pub fn set_text_backends(measure: Option<TextMeasureBackend>, render: Option<TextRenderBackend>) {
 	*MEASURE.lock().unwrap() = measure;
-	*RENDER.lock().unwrap() = render;
+	*RENDER.lock().unwrap() = (render, None);
 }
 
 /// The currently installed measure hook.
@@ -172,14 +172,45 @@ pub fn text_measure_backend() -> Option<TextMeasureBackend> {
 /// it). A `None` render hook means drawing is skipped and the already-cleared
 /// target buffer stays empty. Pairs with [`text_measure_backend`].
 pub fn text_render_backend() -> Option<TextRenderBackend> {
-	*RENDER.lock().unwrap()
+	RENDER.lock().unwrap().0
 }
 
 /// Installed measure hook (C++ global `g_text_measure_backend`).
 static MEASURE: sync::Mutex<Option<TextMeasureBackend>> = sync::Mutex::new(None);
 
 /// Installed render hook (C++ global `g_text_render_backend`).
-static RENDER: sync::Mutex<Option<TextRenderBackend>> = sync::Mutex::new(None);
+static RENDER: sync::Mutex<(Option<TextRenderBackend>, Option<AnimatedTextBackend>)> =
+	sync::Mutex::new((None, None));
+
+/// Title animation is evaluated in clip-local time before outline and glow.
+#[derive(Clone, Copy)]
+pub struct TitleAnimation {
+	/// Horizontal paragraph alignment, 0 left, 1 center, 2 right.
+	pub alignment: i64,
+	/// Animation preset shared with subtitle cues.
+	pub motion: quercus_captions::Motion,
+	/// Normalised progress, clamped to [0, 1].
+	pub progress: f64,
+}
+
+/// Optional title-aware companion to the ordinary text hook.
+pub type AnimatedTextBackend =
+	for<'a> fn(&TextLayoutRequest, &TextRenderTransform, TextRenderTarget<'a>, TitleAnimation);
+
+/// Install the native renderer. Replacing the regular hooks also clears its
+/// animation hook so custom backends never receive foreign layout state.
+pub fn set_animated_text_backends(
+	measure: TextMeasureBackend,
+	render: TextRenderBackend,
+	animated: AnimatedTextBackend,
+) {
+	*MEASURE.lock().unwrap() = Some(measure);
+	*RENDER.lock().unwrap() = (Some(render), Some(animated));
+}
+
+pub(super) fn animated_backend() -> Option<AnimatedTextBackend> {
+	RENDER.lock().unwrap().1
+}
 
 /// Serializes every test that installs the process-global text backends:
 /// the tests below and `textv3`'s installer tests share it, so none of

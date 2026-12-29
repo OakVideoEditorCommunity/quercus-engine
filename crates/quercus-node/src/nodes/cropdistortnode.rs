@@ -50,6 +50,9 @@ pub const BOTTOM_INPUT: &str = "bottom_in";
 /// `0.0`; properties: `min = 0.0`.
 pub const FEATHER_INPUT: &str = "feather_in";
 
+/// Zoom the remaining rectangle about its center until it covers the frame.
+pub const FILL_INPUT: &str = "fill_in";
+
 /// Number of crop point gizmos (C++ `k_gizmo_scale_count` from
 /// `node.h`: top-left, top-center, top-right, bottom-left,
 /// bottom-center, bottom-right, center-left, center-right).
@@ -70,9 +73,7 @@ pub struct CropDistortNode {
 	temp_resolution: (f64, f64),
 }
 
-/// Fragment shader (C++ loads the `:/shaders/crop.frag` resource in
-/// `get_shader_code`). Text copied verbatim from
-/// `engine/shaders/crop.frag`.
+/// Crop and optional fill share one sample in working space.
 const SHADER_FRAG: &str = r#"// Input variables
 uniform sampler2D tex_in;
 uniform float left_in;
@@ -80,6 +81,7 @@ uniform float top_in;
 uniform float right_in;
 uniform float bottom_in;
 uniform float feather_in;
+uniform bool fill_in;
 uniform vec2 resolution_in;
 
 // Input texture coordinate
@@ -87,6 +89,24 @@ in vec2 ove_texcoord;
 out vec4 frag_color;
 
 void main() {
+    vec2 uv = ove_texcoord;
+    vec2 sample_uv = uv;
+    if (fill_in) {
+        vec2 lo = vec2(left_in, top_in);
+        vec2 hi = vec2(1.0 - right_in, 1.0 - bottom_in);
+        float extent = min(hi.x - lo.x, hi.y - lo.y);
+        if (extent <= 0.0) {
+            frag_color = vec4(0.0);
+            return;
+        }
+        // Inverse of a uniform zoom. The longer dimension overflows equally
+        // on either side, including when the crop itself is asymmetric.
+        uv = (lo + hi) * 0.5 + (uv - vec2(0.5)) * extent;
+        // Keep bilinear taps inside cropped pixel edges. Evaluate feather
+        // against the continuous source coordinate, not this sampling clamp.
+        vec2 inset = min(vec2(0.5) / resolution_in, (hi - lo) * 0.5);
+        sample_uv = clamp(uv, lo + inset, hi - inset);
+    }
     float multiplier = 1.0;
 
     vec2 feather_normalized = vec2(feather_in / resolution_in.x, feather_in / resolution_in.y);
@@ -99,28 +119,28 @@ void main() {
     float bottom_adjustment;
 
     if (feather_in == 0.0) {
-        if (ove_texcoord.x < left_in
-            || ove_texcoord.x > (1.0-right_in)
-            || ove_texcoord.y < (top_in)
-            || ove_texcoord.y > (1.0-bottom_in)) {
+        if (uv.x < left_in
+            || uv.x > (1.0-right_in)
+            || uv.y < (top_in)
+            || uv.y > (1.0-bottom_in)) {
             multiplier = 0.0;
         }
     } else {
-        float left_adjustment = clamp((ove_texcoord.x - (left_in - feather_normalized.x*(1.0-left_in))) / feather_normalized.x, 0.0, 1.0);
+        float left_adjustment = clamp((uv.x - (left_in - feather_normalized.x*(1.0-left_in))) / feather_normalized.x, 0.0, 1.0);
         multiplier *= left_adjustment;
 
-        float right_adjustment = 1.0-clamp((ove_texcoord.x - ((1.0-right_in) - feather_normalized.x*(right_in))) / feather_normalized.x, 0.0, 1.0);
+        float right_adjustment = 1.0-clamp((uv.x - ((1.0-right_in) - feather_normalized.x*(right_in))) / feather_normalized.x, 0.0, 1.0);
         multiplier *= right_adjustment;
 
-        float top_adjustment = clamp((ove_texcoord.y - (top_in - feather_normalized.y*(1.0-top_in))) / feather_normalized.y, 0.0, 1.0);
+        float top_adjustment = clamp((uv.y - (top_in - feather_normalized.y*(1.0-top_in))) / feather_normalized.y, 0.0, 1.0);
         multiplier *= top_adjustment;
 
-        float bottom_adjustment = 1.0-clamp((ove_texcoord.y - ((1.0-bottom_in) - feather_normalized.y*(bottom_in))) / feather_normalized.y, 0.0, 1.0);
+        float bottom_adjustment = 1.0-clamp((uv.y - ((1.0-bottom_in) - feather_normalized.y*(bottom_in))) / feather_normalized.y, 0.0, 1.0);
         multiplier *= bottom_adjustment;
     }
 
     if (multiplier > 0.0) {
-        vec4 color = texture(tex_in, ove_texcoord) * multiplier;
+        vec4 color = texture(tex_in, sample_uv) * multiplier;
         frag_color = color;
     } else {
         frag_color = vec4(0.0);
@@ -168,6 +188,7 @@ impl NodeBehavior for CropDistortNode {
 			RIGHT_INPUT => "Right",
 			BOTTOM_INPUT => "Bottom",
 			FEATHER_INPUT => "Feather",
+			FILL_INPUT => "Scale to Fill",
 			_ => id,
 		}
 	}
@@ -214,6 +235,21 @@ impl NodeBehavior for CropDistortNode {
 		};
 
 		if left != 0.0 || right != 0.0 || top != 0.0 || bottom != 0.0 {
+			// Sparse rows may omit unconnected inputs. Forward the same evaluated
+			// values used by the bypass decision, including animated fill.
+			let mut params = inputs.clone();
+			for key in [
+				LEFT_INPUT,
+				TOP_INPUT,
+				RIGHT_INPUT,
+				BOTTOM_INPUT,
+				FEATHER_INPUT,
+				FILL_INPUT,
+			] {
+				if !params.contains_key(key) {
+					params.insert(key.to_string(), core.value_at_time(key, -1, time));
+				}
+			}
 			// The shader-job box (C++ `texture->toJob(job)`): the behavior's
 			// type id selects the fragment source, and the effect input key
 			// locates the main texture inside the params row.
@@ -227,7 +263,7 @@ impl NodeBehavior for CropDistortNode {
 						type_id: self.type_id().to_string(),
 						shader_id: String::new(),
 						effect_input: core.effect_input.clone(),
-						params: inputs.clone(),
+						params,
 						iterative_input: TEXTURE_INPUT.to_string(),
 					},
 				))),
@@ -312,6 +348,11 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 	);
 	feather.properties = vec![("min".to_string(), crate::value::NodeValue::Float(0.0))];
 	core.add_input(feather);
+	core.add_input(input::Input::new(
+		FILL_INPUT,
+		crate::value::ValueType::Boolean,
+		crate::value::NodeValue::Boolean(false),
+	));
 
 	// Gizmos, in C++ add order: the rectangle polygon gizmo first, then
 	// the eight edge/corner point gizmos in `k_gizmo_scale_*` order. Each
@@ -472,6 +513,7 @@ mod tests {
 		assert_eq!(n.input_name(RIGHT_INPUT), "Right");
 		assert_eq!(n.input_name(BOTTOM_INPUT), "Bottom");
 		assert_eq!(n.input_name(FEATHER_INPUT), "Feather");
+		assert_eq!(n.input_name(FILL_INPUT), "Scale to Fill");
 	}
 
 	#[test]
@@ -489,6 +531,10 @@ mod tests {
 		assert_eq!(
 			core.get_input(FEATHER_INPUT).unwrap().default,
 			NodeValue::Float(0.0)
+		);
+		assert_eq!(
+			core.get_input(FILL_INPUT).unwrap().default,
+			NodeValue::Boolean(false)
 		);
 		// Nine gizmos: one polygon + eight points.
 		assert_eq!(core.gizmos.len(), 9);
@@ -527,6 +573,7 @@ mod tests {
 	fn value_any_crop_pushes_shader_job_payload() {
 		let (mut core, behavior) = create();
 		core.set_standard_value(LEFT_INPUT, -1, NodeValue::Float(0.25));
+		core.set_standard_value(FILL_INPUT, -1, NodeValue::Boolean(true));
 		let inputs = crate::value::NodeValueRow::from([(TEXTURE_INPUT.to_string(), tex())]);
 		let mut table = NodeValueTable::default();
 		behavior.value(&core, &inputs, Rational::new(0, 1), &mut table);
@@ -542,6 +589,8 @@ mod tests {
 		assert_eq!(payload.effect_input, TEXTURE_INPUT);
 		assert_eq!(payload.time, Rational::new(0, 1));
 		assert!(payload.params.contains_key(TEXTURE_INPUT));
+		assert_eq!(payload.params[LEFT_INPUT], NodeValue::Float(0.25));
+		assert_eq!(payload.params[FILL_INPUT], NodeValue::Boolean(true));
 	}
 
 	#[test]

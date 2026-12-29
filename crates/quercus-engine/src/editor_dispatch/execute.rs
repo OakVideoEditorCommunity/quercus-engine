@@ -194,8 +194,10 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				(None, None, None, None) => None,
 				_ => return Err("sequence params must be all present or all absent".into()),
 			};
-			let id = ops::create_sequence_with_params(project, &name, params);
-			session.current_sequence = id;
+			let id = ops::create_sequence_edit(project, || {
+				Ok(ops::create_sequence_with_params(project, &name, params))
+			})?;
+			session.select_sequence(id);
 			Ok(EditResult {
 				primary: Some(id.identity()),
 				..EditResult::default()
@@ -580,12 +582,18 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 				..EditResult::default()
 			})
 		}
-		EditCommand::PasteClips { playhead_ts } => many(ops::paste_clips(
-			project,
-			sequence,
-			&session.clipboard,
+		EditCommand::PasteClips {
 			playhead_ts,
-		)),
+			target_track,
+		} => {
+			let target = if target_track == 0 {
+				NodeId::INVALID
+			} else {
+				NodeId::from_identity(target_track).ok_or("Missing target track")?
+			};
+			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
+			many(ops::paste_clips(project, sequence, &items, playhead_ts))
+		}
 		EditCommand::SetBlocksEnabled { clips, enabled } => {
 			empty(ops::set_blocks_enabled(project, &ids(&clips)?, enabled))
 		}
@@ -599,12 +607,23 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			crate::ofx::host::sync_private_data(project, Some(&ids(&clips)?))?;
 			many(ops::duplicate_clips(project, sequence, &ids(&clips)?))
 		}
-		EditCommand::PasteClipsInsert { playhead_ts } => many(ops::paste_clips_insert(
-			project,
-			sequence,
-			&session.clipboard,
+		EditCommand::PasteClipsInsert {
 			playhead_ts,
-		)),
+			target_track,
+		} => {
+			let target = if target_track == 0 {
+				NodeId::INVALID
+			} else {
+				NodeId::from_identity(target_track).ok_or("Missing target track")?
+			};
+			let items = ops::retarget_clipboard(project, sequence, &session.clipboard, target)?;
+			many(ops::paste_clips_insert(
+				project,
+				sequence,
+				&items,
+				playhead_ts,
+			))
+		}
 		EditCommand::NestClips { clips } => {
 			primary(ops::nest_clips(project, sequence, &ids(&clips)?))
 		}
@@ -724,6 +743,15 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			id(footage)?,
 			path::Path::new(&path),
 		)),
+		EditCommand::AlignMulticamAudio { clip } => {
+			empty(ops::align_multicam_audio(project, id(clip)?))
+		}
+		EditCommand::SetAudioRouting { node, gains } => {
+			empty(ops::set_audio_routing(project, id(node)?, gains))
+		}
+		EditCommand::MoveEntry { node, folder } => {
+			empty(ops::move_entry(project, id(node)?, id(folder)?))
+		}
 		EditCommand::DeleteEntry { node } => empty(ops::delete_entry(project, id(node)?)),
 		EditCommand::SetFootageProxyParams { footage, params } => empty(
 			ops::set_footage_proxy_params(project, id(footage)?, Some(params)),
@@ -731,9 +759,11 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 		EditCommand::ClearFootageProxyParams { footage } => {
 			empty(ops::set_footage_proxy_params(project, id(footage)?, None))
 		}
-		EditCommand::CreateSequenceFromFootage { footage, name } => primary(
-			ops::create_sequence_from_footage(project, id(footage)?, &name),
-		),
+		EditCommand::CreateSequenceFromFootage { footage, name } => {
+			primary(ops::create_sequence_edit(project, || {
+				ops::create_sequence_from_footage(project, id(footage)?, &name)
+			}))
+		}
 		EditCommand::DeleteProxy { footage } => {
 			if session.proxy_tasks.contains_key(&footage) {
 				return Err("cannot delete a proxy while it is generating".into());
@@ -758,6 +788,31 @@ fn execute_inner(session: &mut SessionState, command: EditCommand) -> Result<Edi
 			split_clip,
 			playhead.native(),
 		)),
+		EditCommand::CreateMulticamWithHost {
+			width,
+			height,
+			rate,
+			interlaced,
+			angles,
+			offsets,
+			name,
+		} => {
+			if width <= 0 || height <= 0 || rate.num <= 0 || rate.den <= 0 {
+				return Err("Invalid camera destination format".into());
+			}
+			let host = ops::create_multicam_with_host(
+				project,
+				(width, height, rate.native(), interlaced),
+				&ids(&angles)?,
+				&offsets,
+				&name,
+			)?;
+			session.select_sequence(host);
+			Ok(EditResult {
+				primary: Some(host.identity()),
+				..EditResult::default()
+			})
+		}
 		EditCommand::CreateMulticamSequence {
 			host_sequence,
 			angles,

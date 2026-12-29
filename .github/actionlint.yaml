@@ -1,0 +1,8 @@
+# actionlint configuration (dev tooling; not used by GitHub Actions).
+#
+# Additional labels for actionlint versions predating the VS 2026 image.
+self-hosted-runner:
+  labels:
+    - warp-macos-26-arm64-6x
+    - windows-2025-vs2026
+    - warp-macos-26-arm64-12x

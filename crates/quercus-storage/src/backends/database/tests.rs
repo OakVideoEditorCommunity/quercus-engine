@@ -133,6 +133,16 @@ fn parse_target_pg_conn_string() {
 }
 
 #[test]
+fn pg_connect_never_bootstraps_the_schema() {
+	// The regression guard at the policy level: opening a PostgreSQL
+	// connection must never run the schema bootstrap. The integration
+	// test `pg_client_never_creates_tables` proves it against a real
+	// server; this pins the connect-path decision itself.
+	assert!(DbKey::Sqlite("/tmp/lib.db".to_string()).bootstrap_on_connect());
+	assert!(!DbKey::Pg("user@host:5432/db".to_string()).bootstrap_on_connect());
+}
+
+#[test]
 fn parse_target_pg_invalid_rejected() {
 	// Empty / unparseable connection strings are E_INVALID (clean, no
 	// network touched), matching the sqlite relative-path rule.
@@ -297,4 +307,33 @@ fn cached_library_rejects_replacement_at_same_path() {
 	assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
 	drop(backend);
 	std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pg_project_selector_preserves_connection_options() {
+	for query in [
+		"sslmode=require&project=abc&application_name=oak",
+		"sslmode=require&application_name=oak&project=abc",
+	] {
+		let parsed = parse_target(&uri(&format!("quercusdb+pg://user@host/db?{query}"))).unwrap();
+		assert_eq!(
+			parsed,
+			DbTarget::Pg {
+				conn: "user@host/db?sslmode=require&application_name=oak".to_string(),
+				project: Some("abc".into()),
+			}
+		);
+	}
+	for query in ["project=", "project=a&project=b"] {
+		assert!(parse_target(&uri(&format!("quercusdb+pg://user@host/db?{query}"))).is_err());
+	}
+}
+
+#[test]
+fn postgres_ipv6_socket_host() {
+	let options = pg_options("oak@[fd00::a]:6543/db?sslmode=prefer").unwrap();
+	assert_eq!(options.get_host(), "fd00::a");
+	assert_eq!(options.get_port(), 6543);
+	assert_eq!(pg_options("[::1]/db").unwrap().get_host(), "::1");
+	assert_eq!(pg_options("db.example/db").unwrap().get_host(), "db.example");
 }

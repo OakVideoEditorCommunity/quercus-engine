@@ -861,6 +861,12 @@ pub fn block_in(project: &ProjectRef, block: NodeId) -> Rational {
 		.unwrap_or_else(|| Rational::new(0, 1))
 }
 
+/// Move an imported block without changing its source offset.
+pub(crate) fn position_block(project: &ProjectRef, block: NodeId, start: Rational) {
+	let mut guard = lock_project(project);
+	let _ = set_block_core(&mut guard.graph, block, |core| core.set_in(start));
+}
+
 /// The block's timeline length (`quercusnode_block_get_length`).
 pub fn block_length(project: &ProjectRef, block: NodeId) -> Rational {
 	let guard = lock_project(project);

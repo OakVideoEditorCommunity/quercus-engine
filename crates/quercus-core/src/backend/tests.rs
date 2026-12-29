@@ -722,6 +722,7 @@ fn cpu_blit_applies_color_and_copy() {
 	let Texture::Cpu(sf) = &mut src else {
 		unreachable!()
 	};
+	let sf = std::sync::Arc::make_mut(sf);
 	sf.data[0] = 0x11;
 	sf.data[4] = 0x22;
 	// Plain copy.
@@ -2332,4 +2333,50 @@ fn gpu_planar_matrix_creation_upload_and_pass_validation() {
 	for token in [y, uv, dst, wrong_dst] {
 		ctx.destroy_texture(token);
 	}
+}
+
+#[test]
+fn shutdown_rejects_lost_device() {
+	// The global retirement decision must not leak into unrelated tests.
+	const CHILD: &str = "QUERCUS_GPU_LOST_SHUTDOWN_CHILD";
+	if std::env::var_os(CHILD).is_none() {
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", "backend::tests::shutdown_rejects_lost_device"])
+			.env(CHILD, "1")
+			.status()
+			.unwrap();
+		assert!(status.success());
+		return;
+	}
+	let Some(context) = GpuContext::shared() else {
+		return;
+	};
+	context.mark_device_lost();
+	drop(context);
+	assert!(!GpuContext::shutdown_shared());
+	assert!(!GpuContext::shutdown_shared());
+	assert!(GpuContext::shared().is_none());
+}
+
+#[test]
+fn working_upload_requires_aligned_complete_frames() {
+	let _guard = GPU_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(ctx) = any_gpu() else {
+		return;
+	};
+	let odd = ctx.create_texture(17, 2).unwrap();
+	assert!(!ctx.stage_working_pixels(odd, |_| panic!("unaligned transfer")));
+	ctx.destroy_texture(odd);
+	let token = ctx.create_texture(16, 2).unwrap();
+	for value in [0.25f32, -0.5, 4.0] {
+		let data = value.to_le_bytes().repeat(16 * 2 * 4);
+		assert!(ctx.stage_working_pixels(token, |mut dst| {
+			dst.copy_from_slice(&data);
+			true
+		}));
+		assert!(!ctx.stage_working_pixels(token, |_| false));
+		assert_eq!(ctx.download(token).unwrap().data, data);
+	}
+	ctx.destroy_texture(token);
+	assert!(!ctx.stage_working_pixels(token, |_| panic!("invalid token")));
 }

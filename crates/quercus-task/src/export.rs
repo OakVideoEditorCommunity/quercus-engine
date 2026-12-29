@@ -42,11 +42,7 @@ use std::sync::Arc;
 
 use quercus_codec::encoder::{create_from_params, Encoder};
 use quercus_codec::encodingparams::EncodingParams as CodecEncodingParams;
-use quercus_core::backend::{
-	GpuContext, PackParams, PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-	PACK_TRANSFER_SRGB,
-};
-use quercus_core::colormath::PRIMARIES_AP1;
+use quercus_core::backend::{GpuContext, PackParams};
 use quercus_core::texture::Texture;
 use quercus_core::videoparams::VideoParams as CommonVideoParams;
 
@@ -67,12 +63,14 @@ pub struct ExportTask {
 	pub encoding_params: EncodingParams,
 	/// The opened encoder (direct quercuscodec trait object).
 	encoder: Option<Arc<dyn Encoder>>,
+	frames: Option<std::sync::mpsc::SyncSender<quercus_codec::frame::Frame>>,
 	/// GPU output packing (working F32 ACEScg → delivery RGB, 8/10-bit).
 	/// `None` falls back to the legacy CPU color transform path.
 	output_pack: Option<OutputPack>,
 	/// Frames packed on the GPU so far (diagnostics: logs the active path
 	/// once per export under `QUERCUS_PERF`).
 	pack_frames: u64,
+	output_origin: Rational,
 }
 
 /// The export boundary's GPU packing configuration: the working→delivery
@@ -183,18 +181,18 @@ impl ExportTask {
 			viewer_node: viewer,
 			encoding_params: params,
 			encoder: None,
+			frames: None,
 			output_pack: None,
 			pack_frames: 0,
+			output_origin: Rational::new(0, 1),
 		}
 	}
 
 	/// Build the codec `EncodingParams` POD for the encoder from the Rust
 	/// mirror (zeroed fields = disabled/defaults).
-	fn build_codec_params(&self) -> CodecEncodingParams {
+	fn build_codec_params(&self) -> Result<CodecEncodingParams> {
 		let mut params = CodecEncodingParams::default();
-		let bytes = self.encoding_params.filename.as_bytes();
-		let n = bytes.len().min(1023);
-		params.filename[..n].copy_from_slice(&bytes[..n]);
+		set_export_filename(&mut params, &self.encoding_params.filename)?;
 		params.format = self.encoding_params.format;
 		params.video_enabled = self.encoding_params.video_enabled as i32;
 		params.video_codec = self.encoding_params.video_codec;
@@ -251,7 +249,7 @@ impl ExportTask {
 			params.color_space = spec.gamut.av_color_space();
 			params.color_range = 1; // AVCOL_RANGE_MPEG (limited)
 		}
-		params
+		Ok(params)
 	}
 
 	/// Resolve the export range: the custom range when set, otherwise the
@@ -331,16 +329,8 @@ impl ExportTask {
 			DeliveryFormat::U10 | DeliveryFormat::U16 => 16u8,
 			_ => return None,
 		};
-		let matrix =
-			quercus_core::colormath::rgb_to_rgb_matrix(PRIMARIES_AP1, spec.gamut.primaries());
-		let transfer = match spec.transfer {
-			quercus_core::colormath::OutputTransfer::Srgb => PACK_TRANSFER_SRGB,
-			quercus_core::colormath::OutputTransfer::Gamma22 => PACK_TRANSFER_GAMMA22,
-			quercus_core::colormath::OutputTransfer::Pq => PACK_TRANSFER_PQ,
-			quercus_core::colormath::OutputTransfer::Hlg => PACK_TRANSFER_HLG,
-		};
 		Some(OutputPack {
-			params: PackParams { matrix, transfer },
+			params: quercus_render::eval::display::pack_params(spec),
 			bit_depth,
 		})
 	}
@@ -395,7 +385,7 @@ impl ExportTask {
 						"Render frame readback for the encoder failed: {e:?}"
 					))
 				})?;
-				Self::codec_frame_from_cpu(&frame)
+				Self::owned_codec_frame(frame)
 			}
 			// Unresolved planar frames never reach an encoder; the decode
 			// path resolves them before delivery.
@@ -403,6 +393,31 @@ impl ExportTask {
 				"unresolved planar texture for the encoder".into(),
 			)),
 		}
+	}
+
+	/// GPU downloads already own their RGBA storage. Move it into the
+	/// encoder when the row pitches match, including high-depth delivery.
+	fn owned_codec_frame(
+		mut frame: quercus_core::texture::Frame,
+	) -> Result<quercus_codec::frame::Frame> {
+		let format = quercus_core::ocioutils::PixelFormat::from_code(frame.format as i32);
+		let mut out = quercus_codec::frame::Frame::with_params(CommonVideoParams::new_basic(
+			frame.width,
+			frame.height,
+			format,
+			4,
+			1,
+			1,
+			0,
+			1,
+		));
+		if frame.linesize_bytes() != out.linesize_bytes() as usize {
+			return Self::codec_frame_from_cpu(&frame);
+		}
+		out.timestamp = frame.timestamp;
+		out.adopt_pixels(std::mem::take(&mut frame.data))
+			.map_err(|_| Error::Failed("Invalid GPU export buffer".into()))?;
+		Ok(out)
 	}
 
 	/// Wrap a CPU frame (F32 working-space, or the GPU pack pass's
@@ -450,18 +465,23 @@ impl ExportTask {
 	}
 }
 
+/// A truncated output path can resolve to an unrelated existing file.
+fn set_export_filename(params: &mut CodecEncodingParams, filename: &str) -> Result<()> {
+	let bytes = filename.as_bytes();
+	if bytes.is_empty() || bytes.len() >= params.filename.len() || bytes.contains(&0) {
+		return Err(Error::Failed("Invalid export filename".into()));
+	}
+	params.filename[..bytes.len()].copy_from_slice(bytes);
+	params.filename[bytes.len()] = 0;
+	Ok(())
+}
+
 impl TaskBehavior for ExportTask {
 	fn run(&mut self, task: &mut Task) -> Result<()> {
 		// Share the caller's cancellation atom with the inner render base.
 		self.render.base.cancel_atom = task.cancel_atom.clone();
 
-		if self.encoding_params.format == 5
-			&& (self.encoding_params.filename.len() >= 1024
-				|| self.encoding_params.filename.contains('\0'))
-		{
-			return Err(Error::Failed("Invalid PNG sequence filename".into()));
-		}
-		let mut codec_params = self.build_codec_params();
+		let mut codec_params = self.build_codec_params()?;
 		if codec_params.video_enabled != 0 {
 			codec_params.video_interlacing = self.render.export_field_order(self.export_range())?;
 		}
@@ -482,6 +502,7 @@ impl TaskBehavior for ExportTask {
 		}
 
 		let export_range = self.export_range();
+		self.output_origin = export_range.in_();
 		// Decided once per export: the GPU pack pass replaces the CPU color
 		// transform (and the F32→u8 conversion) at the encoder boundary.
 		self.output_pack = self.build_output_pack();
@@ -525,8 +546,48 @@ impl TaskBehavior for ExportTask {
 		// after, before the encoder flush below.
 		let mut render =
 			std::mem::replace(&mut self.render, crate::render::RenderTask::placeholder());
+		// Overlap the next graph evaluation and GPU readback with FFmpeg
+		// conversion/encoding. Audio is delivered first. Keep subtitle muxing
+		// synchronous and avoid queuing extra large high-depth frames.
+		let pipeline = self.encoding_params.video_enabled
+			&& !self.encoding_params.subtitles_enabled
+			&& self.output_pack.is_some_and(|pack| pack.bit_depth == 8);
+		let writer = if pipeline {
+			let (tx, rx) = std::sync::mpsc::sync_channel(1);
+			let output = encoder.clone();
+			let cancel = task.cancel_atom.clone();
+			let worker = std::thread::Builder::new()
+				.name("export-video".into())
+				.spawn(move || {
+					for frame in rx {
+						if cancel.is_cancelled() {
+							break;
+						}
+						write_frame(output.as_ref(), &frame)?;
+					}
+					Ok::<(), String>(())
+				});
+			if worker.is_ok() {
+				self.frames = Some(tx);
+			}
+			worker.ok()
+		} else {
+			None
+		};
 		let result = render.render(task, self);
 		self.render = render;
+		// Disconnect and join even after cancellation or failed renders. A
+		// writer failure must reach the caller before publication or flush.
+		self.frames = None;
+		if let Some(worker) = writer {
+			if let Err(message) = worker
+				.join()
+				.unwrap_or_else(|_| Err("Video encoder panicked".into()))
+			{
+				task.error = Some(message.clone());
+				return Err(Error::Failed(message));
+			}
+		}
 		result?;
 
 		// Flush the encoder and surface any trailing error.
@@ -591,7 +652,7 @@ impl RenderTaskBehavior for ExportTask {
 								cpu.height
 							);
 						}
-						Self::codec_frame_from_cpu(&cpu)?
+						Self::owned_codec_frame(cpu)?
 					}
 					None => {
 						let mut cpu_frame = Self::to_codec_frame(frame)?;
@@ -627,14 +688,14 @@ impl RenderTaskBehavior for ExportTask {
 				cpu_frame
 			}
 		};
-		if let Err(error) = encoder.write_video(&codec_frame) {
-			let detail = encoder.get_error();
-			let message = if detail.is_empty() {
-				format!("Failed to write frame: {error}")
-			} else {
-				format!("Failed to write frame: {detail}")
-			};
-			task.error = Some((&message).to_string());
+		// Render and caption lookup use sequence time. The audio encoder starts
+		// counting samples at zero, so rebase video only at the mux boundary.
+		codec_frame.timestamp = output_time(codec_frame.timestamp, self.output_origin);
+		if let Some(tx) = &self.frames {
+			tx.send(codec_frame)
+				.map_err(|_| Error::Failed("Video encoder stopped".into()))?;
+		} else if let Err(message) = write_frame(encoder.as_ref(), &codec_frame) {
+			task.error = Some(message.clone());
 			return Err(Error::Failed(message));
 		}
 		// Progress is reported by the render loop itself (native signalling).
@@ -680,5 +741,53 @@ impl RenderTaskBehavior for ExportTask {
 			return Err(Error::Failed("Failed to write subtitle".to_string()));
 		}
 		Ok(())
+	}
+}
+
+fn write_frame(
+	encoder: &dyn Encoder,
+	frame: &quercus_codec::frame::Frame,
+) -> std::result::Result<(), String> {
+	encoder.write_video(frame).map_err(|error| {
+		let detail = encoder.get_error();
+		if detail.is_empty() {
+			format!("Failed to write frame: {error}")
+		} else {
+			format!("Failed to write frame: {detail}")
+		}
+	})
+}
+
+fn output_time(timestamp: Rational, origin: Rational) -> Rational {
+	timestamp - origin
+}
+
+#[cfg(test)]
+mod export_tests {
+	use super::*;
+
+	#[test]
+	fn rebases_video_without_rounding_fractional_frames() {
+		let origin = Rational::new(1, 5);
+		let step = Rational::new(1001, 30000);
+		assert_eq!(output_time(origin, origin), Rational::new(0, 1));
+		assert_eq!(output_time(origin + step, origin), step);
+		assert_eq!(output_time(step, Rational::new(0, 1)), step);
+	}
+
+	#[test]
+	fn requires_complete_utf8_filename_and_terminator() {
+		let mut params = CodecEncodingParams::default();
+		let path = "字".repeat(341);
+		set_export_filename(&mut params, &path).unwrap();
+		assert_eq!(&params.filename[..1023], path.as_bytes());
+		assert_eq!(params.filename[1023], 0);
+		let saved = params.filename;
+		for invalid in ["", "one\0two", &format!("{path}x"), &"字".repeat(342)] {
+			assert!(set_export_filename(&mut params, invalid).is_err());
+			assert_eq!(params.filename, saved);
+		}
+		set_export_filename(&mut params, "a").unwrap();
+		assert_eq!(&params.filename[..2], b"a\0");
 	}
 }

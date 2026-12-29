@@ -434,17 +434,27 @@ fn single_sided_transitions_fade_from_and_to_black() {
 	if backend::shared_gpu_or_skip("single_sided_transitions_fade_from_and_to_black").is_none() {
 		return;
 	}
+	let has_ocio = color::set_up_default_config().is_ok();
 	let red = clip_path("edge_red");
 	testmedia::write_test_clip_solid(&red, 64, 64, 10, 10, [0.9, 0.1, 0.1, 1.0])
 		.expect("red clip generation");
 	let red_path = red.to_string_lossy().to_string();
+	let blue = clip_path("edge_blue");
+	testmedia::write_test_clip_solid(&blue, 64, 64, 20, 10, [0.1, 0.1, 0.9, 1.0])
+		.expect("blue clip generation");
+	let blue_path = blue.to_string_lossy().to_string();
 	let xs: Vec<usize> = (8..56).collect();
 	let ys: Vec<usize> = (8..56).collect();
 
-	let build = |start_edge: bool| {
+	let green = clip_path("edge_green");
+	testmedia::write_test_clip_solid(&green, 64, 64, 10, 10, [0.0, 1.0, 0.0, 1.0])
+		.expect("green clip generation");
+	let green_path = green.to_string_lossy().to_string();
+	let build = |start_edge: bool, background: bool, key_green: bool| {
 		pin_legacy_working_space();
 		let project = Project::new();
 		let seq;
+		let block;
 		{
 			let mut p = project.lock().unwrap();
 			let (score, sbehavior) = SequenceBehavior::create();
@@ -454,9 +464,71 @@ fn single_sided_transitions_fade_from_and_to_black() {
 			let (tcore, tbehavior) = TrackBehavior::create();
 			let v1 = p.graph.add_node(tcore, tbehavior);
 
-			let mut footage = FootageBehavior::new(&red_path);
+			// Full-length blue clip on a lower track, when requested.
+			let bg_track = background.then(|| {
+				let mut footage = FootageBehavior::new(&blue_path);
+				footage.probe().expect("probe the background clip");
+				let footage = p.graph.add_node(NodeCore::new(), Box::new(footage));
+				let (ccore, cbehavior) = quercus_node::block::clip_create();
+				let clip = p.graph.add_node(ccore, cbehavior);
+				p.graph
+					.connect(
+						footage,
+						clip,
+						quercus_node::block::clip_input::TEXTURE_INPUT,
+						-1,
+					)
+					.expect("connect footage to background clip");
+				p.graph
+					.get_mut(clip)
+					.unwrap()
+					.behavior
+					.as_any_mut()
+					.unwrap()
+					.downcast_mut::<ClipBlockBehavior>()
+					.expect("clip block")
+					.core
+					.range = TimeRange::new(Rational::new(0, 1), Rational::new(2, 1));
+				let (tcore, tbehavior) = TrackBehavior::create();
+				let bg = p.graph.add_node(tcore, tbehavior);
+				p.graph
+					.get_mut(bg)
+					.unwrap()
+					.behavior
+					.as_any_mut()
+					.unwrap()
+					.downcast_mut::<TrackBehavior>()
+					.expect("video track")
+					.append_block(clip);
+				bg
+			});
+
+			let mut footage = FootageBehavior::new(if key_green { &green_path } else { &red_path });
 			footage.probe().expect("probe the generated clip");
 			let footage = p.graph.add_node(NodeCore::new(), Box::new(footage));
+			let footage = if key_green {
+				let (core, behavior) = quercus_node::factory::Factory::global()
+					.create_any("org.olivevideoeditor.Olive.chromakey")
+					.unwrap();
+				let effect = p.graph.add_node(core, behavior);
+				// Keep the compressed green plate within the fully transparent region.
+				for (input, limit) in [("lower_tolerance_in", 12.0), ("upper_tolerance_in", 20.0)] {
+					p.graph.get_mut(effect).unwrap().core.set_standard_value(
+						input,
+						-1,
+						value::NodeValue::Float(limit),
+					);
+				}
+				p.graph.connect(footage, effect, "tex_in", -1).unwrap();
+				p.graph.get_mut(effect).unwrap().core.set_standard_value(
+					"color_key",
+					-1,
+					value::NodeValue::Color([0.0, 1.0, 0.0, 1.0]),
+				);
+				effect
+			} else {
+				footage
+			};
 			let (ccore, cbehavior) = quercus_node::block::clip_create();
 			let clip = p.graph.add_node(ccore, cbehavior);
 			p.graph
@@ -479,7 +551,7 @@ fn single_sided_transitions_fade_from_and_to_black() {
 				.range = TimeRange::new(Rational::new(0, 1), Rational::new(1, 1));
 
 			let (tcore, tbehavior) = quercus_node::block::transition_create();
-			let block = p.graph.add_node(tcore, tbehavior);
+			block = p.graph.add_node(tcore, tbehavior);
 			{
 				let t = p
 					.graph
@@ -530,16 +602,24 @@ fn single_sided_transitions_fade_from_and_to_black() {
 					track.append_block(block);
 				}
 			}
-			p.graph
-				.get_mut(tl)
-				.unwrap()
-				.behavior
-				.as_any_mut()
-				.unwrap()
-				.downcast_mut::<TrackListBehavior>()
-				.expect("video track list")
-				.tracks
-				.push(v1);
+			{
+				let tracks = &mut p
+					.graph
+					.get_mut(tl)
+					.unwrap()
+					.behavior
+					.as_any_mut()
+					.unwrap()
+					.downcast_mut::<TrackListBehavior>()
+					.expect("video track list")
+					.tracks;
+				// The background track is listed first (bottom); v1 renders
+				// over it.
+				if let Some(bg) = bg_track {
+					tracks.push(bg);
+				}
+				tracks.push(v1);
+			}
 			p.graph
 				.get_mut(seq)
 				.unwrap()
@@ -551,12 +631,12 @@ fn single_sided_transitions_fade_from_and_to_black() {
 				.track_lists
 				.push(tl);
 		}
-		(project, seq)
+		(project, seq, block)
 	};
 
 	// Head (fade-in): progress 0 = black, 0.5 = the half blend, 1 = the
 	// clip (and the plain clip beyond the span).
-	let (project, seq) = build(true);
+	let (project, seq, _) = build(true, false, false);
 	let full = render_frame(&project, seq, Rational::new(3, 4));
 	assert!(
 		channel_mean(&full, 0, &xs, &ys) > 0.5,
@@ -582,7 +662,7 @@ fn single_sided_transitions_fade_from_and_to_black() {
 
 	// Tail (fade-out): progress 0 = the clip, 0.5 = the half blend, 1 =
 	// black.
-	let (project, seq) = build(false);
+	let (project, seq, _) = build(false, false, false);
 	let full = render_frame(&project, seq, Rational::new(1, 4));
 	assert!(
 		channel_mean(&full, 0, &xs, &ys) > 0.5,
@@ -604,5 +684,53 @@ fn single_sided_transitions_fade_from_and_to_black() {
 		channel_mean(&end, 0, &xs, &ys)
 	);
 
+	// Style 1 (Fade) single-sided head/tail over a full blue background
+	// track: the fade is transparent at its open end (the blue track stays
+	// visible), straight-alpha at the midpoint (half of each side shows),
+	// and continuous at both edges.
+	let blue_only = build_project(
+		&[(&blue_path, Rational::new(0, 1), Rational::new(2, 1))],
+		None,
+	);
+	let blue_ref = render_frame(&blue_only.0, blue_only.1, Rational::new(1, 4));
+	let check = |data: &[u8], foreground: f32, tick: i64| {
+		for c in 0..3 {
+			let expected = foreground * channel_mean(&full, c, &xs, &ys)
+				+ (1.0 - foreground) * channel_mean(&blue_ref, c, &xs, &ys);
+			let got = channel_mean(data, c, &xs, &ys);
+			assert!(
+				(got - expected).abs() < 0.03,
+				"edge fade t={tick}/100 channel {c}: expected {expected}, got {got}"
+			);
+		}
+	};
+
+	for head in [true, false] {
+		let (project, seq, block) = build(head, true, false);
+		set_style(&project, block, 1);
+		for tick in [0, 1, 25, 49, 50, 51, 75, 99, 100] {
+			if head && tick == 100 {
+				continue;
+			}
+			let frame = render_frame(&project, seq, Rational::new(tick, 100));
+			let position = if head { tick } else { 100 - tick };
+			check(&frame, (position as f32 / 50.0).min(1.0), tick);
+		}
+	}
+
+	// Fully keyed pixels must leave the underlying plate untouched throughout.
+	if has_ocio {
+		let (project, seq, block) = build(false, true, true);
+		set_style(&project, block, 1);
+		for tick in [25, 51, 62, 75, 99] {
+			let keyed = render_frame(&project, seq, Rational::new(tick, 100));
+			check(&keyed, 0.0, tick);
+		}
+	} else {
+		eprintln!("skipping keyed fade check: no OCIO config");
+	}
+
 	let _ = fs::remove_file(&red);
+	let _ = fs::remove_file(&blue);
+	let _ = fs::remove_file(&green);
 }

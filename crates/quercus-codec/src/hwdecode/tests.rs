@@ -248,6 +248,9 @@ fn unimportable_hw_frames_prefer_software() {
 	assert!(!prefer_software_for(&key));
 	note_hw_import_unsupported(&key);
 	assert!(!prefer_software_for(&key), "one failure is not enough");
+	note_hw_import_success(&key);
+	note_hw_import_unsupported(&key);
+	assert!(!prefer_software_for(&key), "success resets the failure count");
 	note_hw_import_unsupported(&key);
 	assert!(
 		prefer_software_for(&key),

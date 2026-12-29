@@ -459,9 +459,25 @@ unsafe extern "C" fn clip_get_image(
 		let scale = render_ctx
 			.map(|ctx| ctx.scale)
 			.unwrap_or_else(crate::render_driver::graph_scale);
-		let image = c
-			.fetch_image(crate::suites::seconds(time), scale, region)
-			.map_err(|_| status::FAILED)?;
+		let cuda = render_ctx
+			.filter(|ctx| ctx.cuda_enabled)
+			.filter(|_| env::var_os("QUERCUS_OFX_TRACE").is_none())
+			.map(|ctx| ctx.cuda_stream.map(|s| s as *mut c_void));
+		let image = match c
+			.fetch_target(crate::suites::seconds(time), scale, region, true, cuda)
+			.map_err(|e| {
+				if matches!(e, crate::error::Error::NoMem) {
+					status::ERR_MEMORY
+				} else {
+					status::FAILED
+				}
+			})? {
+			crate::clip::Fetch::Cuda(image) => {
+				unsafe { *out = register_image(ImageBacking::Cuda(std::sync::Arc::new(image))) };
+				return Ok(());
+			}
+			crate::clip::Fetch::Cpu(image) => image,
+		};
 		if env::var_os("QUERCUS_OFX_TRACE").is_some() {
 			let p = image.data.as_slice();
 			let dump: Vec<f32> = p
@@ -992,6 +1008,72 @@ mod tests {
 				.unwrap_or_else(|e| e.into_inner())
 				.push(format!("clipReleaseImage returned {release}"));
 		}
+	}
+
+	#[test]
+	fn cuda_native_upload_matches_cpu_and_declines_nonfinite_or_rescaled_pixels() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		static COUNT: AtomicUsize = AtomicUsize::new(0);
+		let _factory = crate::host::CudaTestFactoryGuard::new(crate::host::CudaTestFactory {
+			capabilities: crate::host::CudaCapabilities {
+				render: true,
+				stream: false,
+			},
+			activate: || Ok(()),
+			from_bytes: |bytes, _| {
+				COUNT.fetch_add(1, Ordering::Relaxed);
+				std::sync::Arc::new(CountedCudaMemory {
+					bytes: bytes.to_vec(),
+					drops: Default::default(),
+				})
+			},
+			zeroed: fake_zeroed,
+			synchronize: |_| Ok(()),
+			stream_create: || Ok(None),
+		});
+		let source = crate::clip::ClipInstance::from_descriptor(
+			&crate::descriptor::ClipDescriptor::new("Source"),
+		);
+		let params = crate::render::VideoParams {
+			width: 1,
+			height: 1,
+			format: crate::render::PIXEL_FORMAT_F32,
+			..Default::default()
+		};
+		let install = |r: f32| {
+			let pixels: Vec<_> = [r, -0.25, 0.5, 1.0]
+				.into_iter()
+				.flat_map(f32::to_le_bytes)
+				.collect();
+			source.set_input_texture(
+				Some(crate::render::texture_create(&params, &pixels, 0).unwrap()),
+				0.,
+			);
+		};
+		let fetch = |x| {
+			source
+				.fetch_target(0., RenderScale { x, y: 1. }, None, true, Some(None))
+				.unwrap()
+		};
+		install(4.);
+		let crate::clip::Fetch::Cuda(device) = fetch(1.) else {
+			panic!("expected native upload")
+		};
+		let cpu = source
+			.fetch_image(0., RenderScale { x: 1., y: 1. }, None)
+			.unwrap();
+		assert_eq!(device.read_image(None).unwrap().data, cpu.data);
+		assert!(matches!(fetch(0.5), crate::clip::Fetch::Cpu(_)));
+		assert!(matches!(fetch(1.), crate::clip::Fetch::Cuda(_)));
+		assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+		install(2.);
+		assert!(matches!(fetch(1.), crate::clip::Fetch::Cuda(_)));
+		assert_eq!(COUNT.load(Ordering::Relaxed), 2);
+		install(f32::NAN);
+		let crate::clip::Fetch::Cpu(scrubbed) = fetch(1.) else {
+			panic!("expected scrubber")
+		};
+		assert_eq!(scrubbed.data[..4], 0f32.to_le_bytes());
 	}
 
 	#[test]

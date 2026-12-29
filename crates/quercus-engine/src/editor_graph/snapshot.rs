@@ -15,6 +15,7 @@ use crate::editor_commands::ProjectRef;
 // editor's media-chain filtering without depending on UI types.
 const TYPE_SEQUENCE: &str = "org.olivevideoeditor.Olive.sequence";
 const TYPE_CLIP: &str = "org.olivevideoeditor.Olive.clipblock";
+const TYPE_ADJUSTMENT: &str = "org.olivevideoeditor.Olive.adjustment";
 const TYPE_FOOTAGE: &str = "org.olivevideoeditor.Olive.footage";
 const TYPE_TRACK: &str = "org.olivevideoeditor.Olive.track";
 const TYPE_TRACK_LIST: &str = "org.olivevideoeditor.Olive.tracklist";
@@ -33,7 +34,7 @@ pub enum GraphRole {
 	Effect,
 	/// The sequence's output card. Full views synthesize clip links to it.
 	Sequence,
-	/// A timeline clip block carrying an effect chain.
+	/// A timeline clip or adjustment layer carrying an effect chain.
 	Clip,
 	/// A media-producing footage node.
 	Footage,
@@ -157,7 +158,7 @@ pub(crate) struct GraphSnapshot {
 fn role(type_id: &str) -> GraphRole {
 	match type_id {
 		TYPE_SEQUENCE => GraphRole::Sequence,
-		TYPE_CLIP => GraphRole::Clip,
+		TYPE_CLIP | TYPE_ADJUSTMENT => GraphRole::Clip,
 		TYPE_FOOTAGE => GraphRole::Footage,
 		GRAPH_INPUT_TYPE_ID => GraphRole::InputEndpoint,
 		GRAPH_OUTPUT_TYPE_ID => GraphRole::OutputEndpoint,
@@ -346,7 +347,7 @@ pub(crate) fn build(
 				});
 			}
 		}
-		if clip.is_none() && type_id(g, from) == TYPE_CLIP {
+		if clip.is_none() && role(&type_id(g, from)) == GraphRole::Clip {
 			edges.push(GraphEdge {
 				from,
 				to: sequence,
@@ -404,7 +405,7 @@ pub(crate) fn remember_branch(g: &mut Graph, source: NodeId, to: NodeId) -> Vec<
 		if !seen.insert(id) {
 			continue;
 		}
-		if type_id(g, id) == TYPE_CLIP {
+		if role(&type_id(g, id)) == GraphRole::Clip {
 			if let Some(entry) = g.get_mut(source) {
 				if !entry.core.context_contains(id) {
 					entry.core.set_context_position(id, 0., 0., false);
@@ -418,7 +419,7 @@ pub(crate) fn remember_branch(g: &mut Graph, source: NodeId, to: NodeId) -> Vec<
 					.context_positions
 					.iter()
 					.map(|c| c.0)
-					.filter(|&c| type_id(g, c) == TYPE_CLIP),
+					.filter(|&c| role(&type_id(g, c)) == GraphRole::Clip),
 			);
 			todo.extend(g.downstream(id));
 		}

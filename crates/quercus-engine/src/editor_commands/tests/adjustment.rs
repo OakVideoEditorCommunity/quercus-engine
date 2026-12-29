@@ -429,3 +429,70 @@ pub(crate) fn two_touching_clips(
 	let half = ts_to_rational(3, tb);
 	(project, seq, track, a, b, tb, half)
 }
+
+/// Adjustment layers are clip hosts, not effects in their own stack. Their
+/// implicit input is the composite underneath, not a footage node.
+#[test]
+fn adjustment_graph_keeps_effects_across_moves_and_disconnection() {
+	use crate::editor_graph::snapshot::{GraphRole, build};
+	let _guard = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let seq = create_sequence(&project, "Adjustment graph");
+	for _ in 0..2 {
+		add_track(&project, seq, TrackType::Video).unwrap();
+	}
+	let tracks = track_ids(&lock(&project).graph, seq, TrackType::Video);
+	let layer = create_adjustment_layer(&project, seq, tracks[0], 0, 30).unwrap();
+	let effect =
+		crate::effect::insert_impl(&project, layer, 0, "org.olivevideoeditor.Olive.opacity")
+			.unwrap();
+	let full = build(&project, seq, None).unwrap();
+	assert!(
+		full.nodes
+			.iter()
+			.any(|n| n.id == layer && n.role == GraphRole::Clip)
+	);
+	assert!(
+		full.edges
+			.iter()
+			.any(|e| e.synthetic && e.from == layer && e.to == seq)
+	);
+
+	move_clip_with_links(&project, layer, Some(tracks[1]), 15, &[]).unwrap();
+	assert_eq!(clip_track(&lock(&project).graph, layer), Some(tracks[1]));
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(clip_track(&lock(&project).graph, layer), Some(tracks[0]));
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(clip_track(&lock(&project).graph, layer), Some(tracks[1]));
+	assert_eq!(
+		crate::effect::full_chain(&lock(&project).graph, layer),
+		vec![effect]
+	);
+
+	let input = quercus_node::block::adjustment_input::TEXTURE_INPUT;
+	let mut disconnect = disconnect_command(&project, layer, input).unwrap();
+	disconnect.redo_now();
+	let detached = build(&project, seq, Some(layer)).unwrap();
+	assert!(
+		detached
+			.nodes
+			.iter()
+			.any(|n| n.id == effect && n.role == GraphRole::Effect)
+	);
+	assert!(
+		!detached
+			.edges
+			.iter()
+			.any(|e| e.from == effect && e.to == layer)
+	);
+	disconnect.undo_now();
+	let restored = build(&project, seq, Some(layer)).unwrap();
+	assert!(
+		restored
+			.edges
+			.iter()
+			.any(|e| e.from == effect && e.to == layer && !e.synthetic)
+	);
+	quercus_undo::global::clear().unwrap();
+}

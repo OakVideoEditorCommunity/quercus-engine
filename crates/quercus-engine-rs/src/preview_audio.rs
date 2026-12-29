@@ -394,4 +394,104 @@ mod tests {
 
 		let _ = fs::remove_file(media);
 	}
+
+	#[test]
+	fn disabled_clip_preview_and_export_are_silent_and_undo_restores_audio() {
+		let _guard = node::UNDO_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+		if !crate::render::manager_init(crate::render::RenderBackend::Threads) {
+			assert!(crate::render::manager_is_initialized());
+		}
+
+		let session = EditorSession::new().expect("session");
+		let sequence = session.create_sequence("Disabled Clip Audio").expect("sequence");
+		let media = test_support::make_test_clip_with_audio("disabled_clip_audio");
+		let footage = session.project().import_footage(&media).expect("footage");
+		session
+			.execute(edit::EditCommand::PlaceFootageClip {
+				footage,
+				kind: crate::editor::TrackKind::Audio,
+				track_index: 0,
+				in_ts: 0,
+				out_ts: 25,
+				media_in_ts: 0,
+			})
+			.expect("place audio");
+		let clip = session
+			.snapshot()
+			.sequences
+			.into_iter()
+			.find(|item| item.id == sequence)
+			.and_then(|item| {
+				item.tracks
+					.into_iter()
+					.find(|track| track.kind == Some(crate::editor::TrackKind::Audio))
+			})
+			.and_then(|track| track.clips.first().map(|clip| clip.id))
+			.expect("audio clip");
+
+		let preview_is_silent = || {
+			let preview_session =
+				EditorSession::from_project(session.project()).expect("preview session");
+			let program = preview::PreviewSession::program(preview_session, sequence, (16, 16))
+				.expect("program preview");
+			let request = program.request_audio(0.25).expect("preview audio request");
+			assert!(request.wait(), "preview audio failed");
+			request.take().expect("preview audio").block.levels().silence
+		};
+		let export_is_silent = |tag: &str| {
+			let wav_path = std::env::temp_dir()
+				.join(format!(
+					"quercus_disabled_clip_audio_{}_{tag}.wav",
+					std::process::id()
+				))
+				.to_string_lossy()
+				.into_owned();
+			let params = crate::task::EncodingParams {
+				format: crate::codec::Format::WAV as i32,
+				video_enabled: false,
+				audio_enabled: true,
+				audio_codec: crate::codec::Codec::PCM as i32,
+				audio_sample_rate: 48_000,
+				audio_channel_layout: 0x3,
+				export_length_num: 1,
+				export_length_den: 1,
+				..crate::task::EncodingParams::default()
+			};
+			let task = crate::task::export(&session.project(), sequence, &wav_path, &params)
+				.expect("export task");
+			assert!(task.wait(), "export failed: {}", task.error());
+			let exported = session
+				.project()
+				.import_footage(&wav_path)
+				.expect("import exported wav");
+			let range = crate::types::TimeRange::new(
+				crate::types::Rational::new(0, 1),
+				crate::types::Rational::new(1, 1),
+			);
+			let task = crate::task::render_audio(&session.project(), exported, range, 48_000, 0x3)
+				.expect("read exported wav");
+			assert!(task.wait(), "exported audio read failed: {}", task.error());
+			let silent = task.take_audio().expect("exported audio").levels().silence;
+			let _ = fs::remove_file(wav_path);
+			silent
+		};
+
+		assert!(!preview_is_silent(), "enabled clip must be audible");
+		assert!(!export_is_silent("enabled"), "enabled clip must export audio");
+
+		session
+			.execute(edit::EditCommand::SetBlocksEnabled {
+				clips: vec![clip],
+				enabled: false,
+			})
+			.expect("disable clip");
+		assert!(preview_is_silent(), "disabled clip preview must be silent");
+
+		assert!(node::undo(), "undo clip disable");
+		assert!(!preview_is_silent(), "undo must restore preview audio");
+		assert!(node::redo(), "redo clip disable");
+		assert!(preview_is_silent(), "redo must silence preview audio");
+		assert!(export_is_silent("disabled"), "disabled clip export must be silent");
+		let _ = fs::remove_file(media);
+	}
 }

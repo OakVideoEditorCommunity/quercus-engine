@@ -30,22 +30,22 @@
 //! the thin private helpers below (each annotated with its `// CPP-PARITY`
 //! source line).
 
+use crate::util::ParkedEntry;
 use quercus_core::{Rational, TimeRange};
-use quercus_node::graph::NodeEntry;
 use quercus_node::track;
 use quercus_undo::undocommand::UndoCommand;
 use std::cmp;
 
 use crate::common::MovementMode;
-use crate::undocommon::{block_can_be_removed, box_command, create_block_remove_command, Command};
+use crate::undocommon::{Command, block_can_be_removed, box_command, create_block_remove_command};
 use crate::util::{
-	block_add_to_graph, block_gap_create, block_in, block_kind, block_length, block_next,
-	block_out, block_previous, block_remove_from_graph, block_set_in,
-	block_set_length_and_media_in, block_set_length_and_media_out, block_set_length_keeping_out,
-	block_track, sequence_all_tracks, sequence_track_list, track_block_at,
+	BlockKind, NodeRef, block_gap_create, block_in, block_kind, block_length, block_next,
+	block_out, block_previous, block_set_in, block_set_length_and_media_in,
+	block_set_length_and_media_out, block_set_length_keeping_out, block_track, park_block,
+	restore_block, sequence_all_tracks, sequence_track_list, track_block_at,
 	track_insert_block_after, track_locked, track_nearest_block_after_or_at,
 	track_nearest_block_before_or_at, track_prepend_block, track_ripple_remove_block,
-	tracklist_track_at, tracklist_track_count, BlockKind, NodeRef,
+	tracklist_track_at, tracklist_track_count,
 };
 
 use super::undogeneral::BlockResizeCommand;
@@ -813,7 +813,7 @@ impl TrackListRippleToolCommand {
 					}
 					let gap = wd.created_gap.clone().expect("created above");
 
-					block_add_to_graph(&gap, wd.created_gap_entry.take());
+					restore_block(&gap, wd.created_gap_entry.take());
 
 					// C++ `quercusnode_track_insert_block_before(track, gap, b)`;
 					// insert after `b`'s predecessor (prepend when `b` is the
@@ -829,7 +829,7 @@ impl TrackListRippleToolCommand {
 				} else if let Some(gap) = &wd.created_gap {
 					track_ripple_remove_block(&track_copy, gap);
 					if wd.created_gap_entry.is_none() {
-						wd.created_gap_entry = block_remove_from_graph(gap);
+						wd.created_gap_entry = park_block(gap);
 					}
 				}
 			} else if (redo && new_block_length.is_null()) || (!redo && block_track(&b).is_none()) {
@@ -843,10 +843,10 @@ impl TrackListRippleToolCommand {
 					wd.removed_gap = Some(b.clone());
 					wd.removed_gap_after = block_previous(&b);
 					track_ripple_remove_block(&track_copy, &b);
-					wd.removed_gap_entry = block_remove_from_graph(&b);
+					wd.removed_gap_entry = park_block(&b);
 				} else if let Some(gap) = &wd.removed_gap {
 					// Restore gap to graph and track
-					block_add_to_graph(gap, wd.removed_gap_entry.take());
+					restore_block(gap, wd.removed_gap_entry.take());
 					track_insert_block_after(&track_copy, gap, wd.removed_gap_after.as_ref());
 
 					// The earliest point changes will happen is at the start of this block
@@ -896,11 +896,11 @@ pub struct WorkingData {
 	/// Gap created by the ripple.
 	created_gap: Option<NodeRef>,
 	/// Arena entry of `created_gap` while detached from the graph.
-	created_gap_entry: Option<NodeEntry>,
+	created_gap_entry: Option<ParkedEntry>,
 	/// Gap removed by the ripple.
 	removed_gap: Option<NodeRef>,
 	/// Arena entry of `removed_gap` while detached from the graph.
-	removed_gap_entry: Option<NodeEntry>,
+	removed_gap_entry: Option<ParkedEntry>,
 	/// Block that follows the removed gap.
 	removed_gap_after: Option<NodeRef>,
 	/// Track length before the edit.

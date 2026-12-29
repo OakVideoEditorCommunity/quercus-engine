@@ -90,6 +90,7 @@ fn blit_applies_ocio_in_float() {
 	let Texture::Cpu(sf) = &mut src else {
 		unreachable!()
 	};
+	let sf = std::sync::Arc::make_mut(sf);
 	let f32s: &mut [f32] = unsafe {
 		slice::from_raw_parts_mut(sf.data.as_mut_ptr() as *mut f32, sf.pixel_count() * 4)
 	};

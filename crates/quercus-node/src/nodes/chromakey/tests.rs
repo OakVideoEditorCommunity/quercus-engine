@@ -34,11 +34,11 @@ fn create_wires_inputs_flags_and_properties() {
 	);
 	assert_eq!(
 		core.get_input(LOWER_TOLERANCE_INPUT).unwrap().default,
-		NodeValue::Float(5.0)
+		NodeValue::Float(2.0)
 	);
 	assert_eq!(
 		core.get_input(UPPER_TOLERANCE_INPUT).unwrap().default,
-		NodeValue::Float(25.0)
+		NodeValue::Float(10.0)
 	);
 	assert_eq!(
 		core.get_input(HIGHLIGHTS_INPUT).unwrap().default,
@@ -67,12 +67,15 @@ fn create_wires_inputs_flags_and_properties() {
 }
 
 #[test]
-fn shader_code_replaces_stub_marker() {
+fn shader_code_replaces_stub_and_uses_unit_luminance_xyz() {
 	let n = ChromaKeyNode;
 	let stub = "float SceneLinearToCIEXYZ_d65(vec4 c){ return 0.0; }";
 	let code = n.shader_code(stub).unwrap();
 	assert!(!code.contains("%1"));
 	assert!(code.contains(stub));
+	assert!(code.contains("float Xn = 0.950489;"));
+	assert!(code.contains("float Yn = 1.0;"));
+	assert!(code.contains("float Zn = 1.088840;"));
 }
 
 #[test]
@@ -119,6 +122,8 @@ fn value_texture_pushes_shader_job_payload() {
 			COLOR_INPUT.to_string(),
 			NodeValue::Color([1.0, 0.0, 0.0, 1.0]),
 		),
+		(LOWER_TOLERANCE_INPUT.to_string(), NodeValue::Float(5.0)),
+		(UPPER_TOLERANCE_INPUT.to_string(), NodeValue::Float(25.0)),
 	]);
 	let mut table = NodeValueTable::default();
 	behavior.value(&core, &inputs, Rational::new(0, 1), &mut table);
@@ -136,6 +141,14 @@ fn value_texture_pushes_shader_job_payload() {
 	assert_eq!(
 		payload.params.get(COLOR_INPUT),
 		Some(&NodeValue::Color([1.0, 0.0, 0.0, 1.0]))
+	);
+	assert_eq!(
+		payload.params.get(LOWER_TOLERANCE_INPUT),
+		Some(&NodeValue::Float(5.0))
+	);
+	assert_eq!(
+		payload.params.get(UPPER_TOLERANCE_INPUT),
+		Some(&NodeValue::Float(25.0))
 	);
 	assert!(payload
 		.params

@@ -390,6 +390,7 @@ fn cached_frame(pts: Option<i64>) -> RefFrame {
 
 fn video_state(cache: Vec<RefFrame>, cache_at_zero: bool, cache_at_eof: bool) -> VideoDecodeState {
 	VideoDecodeState {
+		still: false,
 		scaler: None,
 		cache: cache.into(),
 		cache_at_zero,
@@ -579,13 +580,14 @@ fn convert_rgba8_to_f32_maps_unorm_channels() {
 #[test]
 fn export_codec_mapping_covers_every_code() {
 	use ffmpeg::codec::Id;
-	let cases: [(i32, Id); 15] = [
+	let cases: [(i32, Id); 16] = [
 		(0, Id::DNXHD),
 		(1, Id::H264),
 		(2, Id::H264),
 		(3, Id::HEVC),
 		(6, Id::PRORES),
 		(7, Id::CFHD),
+		(9, Id::VP9),
 		(10, Id::MPEG2VIDEO),
 		(11, Id::MP3),
 		(12, Id::AAC),
@@ -599,7 +601,7 @@ fn export_codec_mapping_covers_every_code() {
 	for (code, id) in cases {
 		assert_eq!(export_codec_to_id(code), Some(id), "code {code}");
 	}
-	for code in [4, 5, 8, 9, 19, -1, 99] {
+	for code in [4, 5, 8, 19, -1, 99] {
 		assert_eq!(export_codec_to_id(code), None, "unknown code {code}");
 	}
 }
@@ -622,10 +624,14 @@ fn default_encoder_formats_per_codec() {
 	));
 	assert!(matches!(
 		default_sample_format_for_codec(Id::FLAC),
-		Sample::I16(SampleType::Planar)
+		Sample::I16(SampleType::Packed)
 	));
 	assert!(matches!(
 		default_sample_format_for_codec(Id::MP3),
+		Sample::F32(SampleType::Planar)
+	));
+	assert!(matches!(
+		default_sample_format_for_codec(Id::OPUS),
 		Sample::F32(SampleType::Packed)
 	));
 	assert!(matches!(
@@ -2203,4 +2209,528 @@ fn audio_frame_position_rejects_extreme_timestamp_arithmetic() {
 	// The relative calculations fit, but advancing the absolute cursor does not.
 	assert!(audio_frame_position(i64::MAX, 100, 50).is_err());
 	assert!(audio_frame_position(0, i64::MIN, 1).is_err());
+}
+
+#[test]
+fn gbrap16_fallback_preserves_precision_plane_order_alpha_and_stride() {
+	let mut frame = ffmpeg::frame::Video::new(Pixel::GBRAP16LE, 3, 2);
+	for (plane, base) in [2000u16, 3000, 1000, 4000].into_iter().enumerate() {
+		let stride = frame.stride(plane);
+		for y in 0..2 {
+			for x in 0..3 {
+				let offset = y * stride + 2 * x;
+				let code = base + (3 * y + x) as u16;
+				frame.data_mut(plane)[offset..offset + 2].copy_from_slice(&code.to_le_bytes());
+			}
+		}
+	}
+	let bytes = convert_gbr_to_rgba_f32(&frame);
+	assert_eq!(bytes.len(), 6 * 16);
+	for (i, pixel) in bytes.chunks_exact(16).enumerate() {
+		for (channel, sample) in pixel.chunks_exact(4).enumerate() {
+			let value = f32::from_le_bytes(sample.try_into().unwrap());
+			assert_eq!((value * 65535.0).round() as usize, 1000 * (channel + 1) + i);
+		}
+	}
+}
+
+#[test]
+fn gbrp10_keeps_all_codes_and_opaque_alpha() {
+	for format in [Pixel::GBRP10LE, Pixel::GBRP10BE] {
+		let mut frame = ffmpeg::frame::Video::new(format, 1024, 2);
+		for plane in 0..3 {
+			let stride = frame.stride(plane);
+			for (y, row) in frame.data_mut(plane).chunks_exact_mut(stride).enumerate() {
+				for (x, sample) in row.chunks_exact_mut(2).take(1024).enumerate() {
+					let value = if y == 0 { x } else { 1023 - x } as u16;
+					sample.copy_from_slice(&if format == Pixel::GBRP10BE {
+						value.to_be_bytes()
+					} else {
+						value.to_le_bytes()
+					});
+				}
+			}
+		}
+		let mut cache = None;
+		let ctx = get_or_create_scaler(
+			&mut cache,
+			format,
+			1024,
+			2,
+			planar_rgb_output(format).unwrap(),
+			1024,
+			2,
+		)
+		.unwrap();
+		let mut out = ffmpeg::frame::Video::empty();
+		ctx.run(&frame, &mut out).unwrap();
+		let bytes = convert_gbr_to_rgba_f32(&out);
+		assert_eq!(
+			can_convert_native_gbr(&frame, 1024, 2, true),
+			format == Pixel::GBRP10LE
+		);
+		if format == Pixel::GBRP10LE {
+			assert_eq!(convert_gbr_to_rgba_f32(&frame), bytes);
+		}
+		assert_eq!(bytes.len(), 1024 * 2 * 16);
+		for (i, pixel) in bytes.chunks_exact(16).enumerate() {
+			let i = if i < 1024 { i } else { 2047 - i };
+			for (channel, sample) in pixel.chunks_exact(4).enumerate() {
+				let value = f32::from_le_bytes(sample.try_into().unwrap());
+				assert_eq!(value, if channel == 3 { 1.0 } else { i as f32 / 1023.0 });
+			}
+		}
+	}
+}
+
+#[test]
+fn missing_video_duration_uses_track_time_before_container() {
+	let tb = FfRational(1, 1000);
+	let tag = Some("00:00:00.100000000");
+	assert_eq!(
+		video_duration_ticks(0, Some("00:00:00.066666667"), None, tb),
+		67
+	);
+	assert_eq!(video_duration_ticks(84, tag, Some(800000), tb), 84);
+	assert_eq!(
+		video_duration_ticks(AV_NOPTS_VALUE, tag, Some(800000), tb),
+		100
+	);
+	assert_eq!(video_duration_ticks(0, None, Some(800000), tb), 800);
+	for bad in ["", "01:60:00", "00:00:NaN", "00:00:60", "00:00:00:00"] {
+		assert_eq!(video_duration_ticks(0, Some(bad), None, tb), 0);
+	}
+	assert_eq!(video_duration_ticks(0, tag, None, FfRational(0, 0)), 0);
+}
+
+#[test]
+fn decoded_rgba_uses_owned_storage_or_zero_padded_rows() {
+	let time = Rational::new(7, 60);
+	for width in [1usize, 31, 32, 33, 64] {
+		let row = width * PIXEL_F32_BYTES;
+		let bytes: Vec<_> = (0..row * 2).map(|i| (i % 251) as u8).collect();
+		let expected = bytes.clone();
+		let ptr = bytes.as_ptr();
+		let mut frame = rgba_f32_frame(width as u32, 2, bytes, time).unwrap();
+		assert_eq!(frame.timestamp, time);
+		assert_eq!((frame.width(), frame.height()), (width as i32, 2));
+		frame.convert().unwrap();
+		let stride = width.next_multiple_of(32) * PIXEL_F32_BYTES;
+		assert_eq!(frame.linesize_bytes() as usize, stride);
+		let data = frame.data().unwrap();
+		if stride == row {
+			assert_eq!(data.as_ptr(), ptr);
+		}
+		assert_eq!(data.len(), stride * 2);
+		for (src, dst) in expected.chunks_exact(row).zip(data.chunks_exact(stride)) {
+			assert_eq!(&dst[..row], src);
+			assert!(dst[row..].iter().all(|b| *b == 0));
+		}
+	}
+}
+
+#[test]
+fn decoded_rgba_rejects_invalid_layouts() {
+	for (w, h, size) in [
+		(0, 1, 0),
+		(1, 0, 0),
+		(1, 1, 15),
+		(32, 1, 513),
+		(u32::MAX, u32::MAX, 0),
+	] {
+		assert!(rgba_f32_frame(w, h, vec![0; size], Rational::new(0, 1)).is_err());
+	}
+}
+
+#[test]
+fn encoder_packs_float_rows_at_negotiated_depth() {
+	let mut frame = f32_frame(514, 2, Rational::new(0, 1));
+	let stride = frame.linesize_bytes() as usize;
+	for y in 0..2 {
+		for x in 0..514 {
+			let code = (y * 514 + x).min(1023);
+			let offset = y * stride + x * 16;
+			frame.data_mut().unwrap()[offset..offset + 4]
+				.copy_from_slice(&(code as f32 / 1023.0).to_le_bytes());
+		}
+	}
+	for id in [
+		ffmpeg::codec::Id::PRORES,
+		ffmpeg::codec::Id::DNXHD,
+		ffmpeg::codec::Id::H264,
+	] {
+		let src = encoder_source(&frame, default_pixel_format_for_codec(id)).unwrap();
+		let wide = id != ffmpeg::codec::Id::H264;
+		assert_eq!(
+			src.format(),
+			if wide { Pixel::RGBA64LE } else { Pixel::RGBA }
+		);
+		for y in 0..2 {
+			let row = &src.data(0)[y * src.stride(0)..];
+			for x in 0..514 {
+				let code = (y * 514 + x).min(1023);
+				if wide {
+					let v = u16::from_le_bytes([row[x * 8], row[x * 8 + 1]]);
+					assert_eq!((usize::from(v) * 1023 + 32767) / 65535, code);
+				} else {
+					assert_eq!(usize::from(row[x * 4]), code * 255 / 1023);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn encoder_respects_both_packed_row_strides() {
+	assert!(encoder_source(&Frame::new(), Pixel::YUV420P).is_err());
+	for (format, bytes) in [(PixelFormat::U8, 4), (PixelFormat::U16, 8)] {
+		let params = VideoParams::new_basic(
+			34,
+			3,
+			QuercusPixelFormat::from_code(format as i32),
+			4,
+			1,
+			1,
+			0,
+			1,
+		);
+		let mut frame = Frame::with_params(params);
+		frame.allocate().unwrap();
+		let stride = frame.linesize_bytes() as usize;
+		for (y, row) in frame
+			.data_mut()
+			.unwrap()
+			.chunks_exact_mut(stride)
+			.enumerate()
+		{
+			row[..34 * bytes].fill(y as u8 + 1);
+		}
+		let src = encoder_source(&frame, Pixel::YUV422P10LE).unwrap();
+		for y in 0..3 {
+			assert!(src.data(0)[y * src.stride(0)..][..34 * bytes]
+				.iter()
+				.all(|&b| b == y as u8 + 1));
+		}
+		for row in src.data(0).chunks_exact(src.stride(0)) {
+			assert!(row[34 * bytes..].iter().all(|b| *b == 0));
+		}
+		frame.params.as_mut().unwrap().format =
+			QuercusPixelFormat::from_code(if bytes == 8 { 0 } else { 2 });
+		assert!(encoder_source(&frame, Pixel::YUV420P).is_err());
+		frame.params.as_mut().unwrap().format = QuercusPixelFormat::from_code(format as i32);
+		frame.params.as_mut().unwrap().height = 4;
+		assert!(encoder_source(&frame, Pixel::YUV420P).is_err());
+	}
+}
+
+#[test]
+fn native_gbr_requires_packed_unscaled_full_range_planes() {
+	let mut frame = ffmpeg::frame::Video::new(Pixel::GBRAP16LE, 256, 2);
+	assert!(can_convert_native_gbr(&frame, 256, 2, true));
+	assert!(!can_convert_native_gbr(&frame, 256, 2, false));
+	assert!(!can_convert_native_gbr(&frame, 128, 2, true));
+	assert!(!can_convert_native_gbr(&frame, 256, 4, true));
+	// SAFETY: modify only the stride metadata of this private frame.
+	// No plane slices are formed while the stride is invalid.
+	unsafe {
+		(*frame.as_mut_ptr()).linesize[3] = -512;
+	}
+	assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+	unsafe {
+		(*frame.as_mut_ptr()).linesize[3] = 512;
+	}
+	for format in [Pixel::YUV444P10LE, Pixel::GBRP10BE, Pixel::RGBA] {
+		let other = ffmpeg::frame::Video::new(format, 256, 2);
+		assert!(!can_convert_native_gbr(&other, 256, 2, true));
+	}
+	let padded = ffmpeg::frame::Video::new(Pixel::GBRP10LE, 3, 2);
+	assert!(!can_convert_native_gbr(&padded, 3, 2, true));
+}
+
+#[test]
+fn native_gbrap14_matches_scaler_including_alpha() {
+	let format = Pixel::GBRAP14LE;
+	let mut frame = ffmpeg::frame::Video::new(format, 256, 2);
+	for plane in 0..4 {
+		for (i, sample) in frame.data_mut(plane).chunks_exact_mut(2).enumerate() {
+			let code = (plane * 2048 + i + 1) as u16;
+			sample.copy_from_slice(&code.to_le_bytes());
+		}
+	}
+	assert!(can_convert_native_gbr(&frame, 256, 2, true));
+	let mut cache = None;
+	let ctx = get_or_create_scaler(&mut cache, format, 256, 2, format, 256, 2).unwrap();
+	let mut out = ffmpeg::frame::Video::empty();
+	ctx.run(&frame, &mut out).unwrap();
+	let direct = convert_gbr_to_rgba_f32(&frame);
+	assert_eq!(direct, convert_gbr_to_rgba_f32(&out));
+	for (i, pixel) in direct.chunks_exact(16).enumerate() {
+		for (plane, sample) in [2, 0, 1, 3].into_iter().zip(pixel.chunks_exact(4)) {
+			assert_eq!(
+				f32::from_le_bytes(sample.try_into().unwrap()),
+				(plane * 2048 + i + 1) as f32 / 16383.0
+			);
+		}
+	}
+	// SAFETY: restore the private header before freeing the frame. The
+	// eligibility check must not create slices from these invalid planes.
+	unsafe {
+		let raw = frame.as_mut_ptr();
+		let alpha = (*raw).data[3];
+		(*raw).data[3] = std::ptr::null_mut();
+		assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+		(*raw).data[3] = alpha;
+		(*raw).linesize[3] = 0;
+		assert!(!can_convert_native_gbr(&frame, 256, 2, true));
+		(*raw).linesize[3] = 512;
+	}
+}
+
+/// Encode a single solid `width`x`height` PNG image into raw encoded packet bytes.
+fn encode_png_bytes(width: u32, height: u32) -> Vec<u8> {
+	let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PNG).expect("png encoder");
+	let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+		.encoder()
+		.video()
+		.expect("png video encoder");
+	enc.set_width(width);
+	enc.set_height(height);
+	enc.set_format(Pixel::RGB24);
+	enc.set_time_base(FfRational(1, 1));
+	let mut opened = enc.open_as(codec).expect("open png encoder");
+
+	let mut frame = ffmpeg::frame::Video::new(Pixel::RGB24, width, height);
+	frame.set_pts(Some(0));
+	frame.data_mut(0).fill(128);
+	opened.send_frame(&frame).expect("send png frame");
+	opened.send_eof().expect("png eof");
+
+	let mut pkt = ffmpeg::Packet::empty();
+	opened.receive_packet(&mut pkt).expect("receive png packet");
+	pkt.data().expect("png packet bytes").to_vec()
+}
+
+/// Mux an MP4 container with optional audio (`PCM_S16LE`), optional real video
+/// (`MPEG2VIDEO` 64x64), and an embedded `AV_DISPOSITION_ATTACHED_PIC` PNG
+/// stream (32x32) added either first or last.
+fn write_mp4_with_attached_pic(
+	path: &std::path::Path,
+	include_audio: bool,
+	include_video: bool,
+	attached_pic_first: bool,
+	png_bytes: &[u8],
+) {
+	let mut output = ffmpeg::format::output(path).expect("output mp4");
+
+	let add_pic = |output: &mut ffmpeg::format::context::Output| -> usize {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PNG).expect("png codec");
+		let mut stream = output.add_stream(codec).expect("add pic stream");
+		let idx = stream.index();
+		unsafe {
+			let s = stream.as_mut_ptr();
+			(*s).disposition |= sys::AV_DISPOSITION_ATTACHED_PIC as i32;
+			let par = (*s).codecpar;
+			(*par).codec_type = sys::AVMediaType::AVMEDIA_TYPE_VIDEO;
+			(*par).codec_id = sys::AVCodecID::AV_CODEC_ID_PNG;
+			(*par).width = 32;
+			(*par).height = 32;
+			(*par).format = sys::AVPixelFormat::AV_PIX_FMT_RGB24 as i32;
+		}
+		stream.set_time_base(FfRational(1, 90_000));
+		idx
+	};
+
+	let mut pic_idx = None;
+	if attached_pic_first {
+		pic_idx = Some(add_pic(&mut output));
+	}
+
+	let audio_stream_idx = if include_audio {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::PCM_S16LE).expect("pcm_s16le");
+		let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+			.encoder()
+			.audio()
+			.expect("pcm encoder");
+		enc.set_rate(48_000);
+		enc.set_format(ffmpeg::format::Sample::I16(
+			ffmpeg::format::sample::Type::Packed,
+		));
+		enc.set_channel_layout(ffmpeg::ChannelLayout::STEREO);
+		enc.set_time_base(FfRational(1, 48_000));
+		let opened = enc.open_as(codec).expect("open pcm");
+		let mut stream = output.add_stream(codec).expect("add audio stream");
+		stream.set_parameters(&opened);
+		stream.set_time_base(FfRational(1, 48_000));
+		Some((stream.index(), opened))
+	} else {
+		None
+	};
+
+	let video_stream_idx = if include_video {
+		let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MPEG2VIDEO).expect("mpeg2video");
+		let mut enc = ffmpeg::codec::Context::new_with_codec(codec)
+			.encoder()
+			.video()
+			.expect("mpeg2 encoder");
+		enc.set_width(64);
+		enc.set_height(64);
+		enc.set_format(Pixel::YUV420P);
+		enc.set_time_base(FfRational(1, 10));
+		enc.set_frame_rate(Some(FfRational(10, 1)));
+		let opened = enc.open_as(codec).expect("open mpeg2");
+		let mut stream = output.add_stream(codec).expect("add video stream");
+		stream.set_parameters(&opened);
+		stream.set_time_base(FfRational(1, 10));
+		Some((stream.index(), opened))
+	} else {
+		None
+	};
+
+	if !attached_pic_first {
+		pic_idx = Some(add_pic(&mut output));
+	}
+
+	output.write_header().expect("write mp4 header");
+
+	if let Some(idx) = pic_idx {
+		let mut pkt = ffmpeg::Packet::copy(png_bytes);
+		pkt.set_stream(idx);
+		pkt.set_pts(Some(0));
+		pkt.set_dts(Some(0));
+		pkt.set_flags(ffmpeg::packet::Flags::KEY);
+		pkt.write_interleaved(&mut output)
+			.expect("write attached pic packet");
+	}
+
+	if let Some((idx, mut opened)) = video_stream_idx {
+		let dst_tb = stream_time_base_after_header(&output, idx).expect("video tb");
+		for i in 0..4i64 {
+			let mut frame = ffmpeg::frame::Video::new(Pixel::YUV420P, 64, 64);
+			frame.set_pts(Some(i));
+			frame.data_mut(0).fill(80);
+			frame.data_mut(1).fill(128);
+			frame.data_mut(2).fill(128);
+			opened.send_frame(&frame).expect("send video frame");
+			let mut pkt = ffmpeg::Packet::empty();
+			while opened.receive_packet(&mut pkt).is_ok() {
+				pkt.set_stream(idx);
+				pkt.rescale_ts(FfRational(1, 10), dst_tb);
+				pkt.write_interleaved(&mut output)
+					.expect("write video packet");
+			}
+		}
+		opened.send_eof().expect("video eof");
+		let mut pkt = ffmpeg::Packet::empty();
+		while opened.receive_packet(&mut pkt).is_ok() {
+			pkt.set_stream(idx);
+			pkt.rescale_ts(FfRational(1, 10), dst_tb);
+			pkt.write_interleaved(&mut output)
+				.expect("write flushed video packet");
+		}
+	}
+
+	if let Some((idx, mut opened)) = audio_stream_idx {
+		let dst_tb = stream_time_base_after_header(&output, idx).expect("audio tb");
+		let mut frame = ffmpeg::frame::Audio::new(
+			ffmpeg::format::Sample::I16(ffmpeg::format::sample::Type::Packed),
+			1024,
+			ffmpeg::ChannelLayout::STEREO,
+		);
+		frame.set_rate(48_000);
+		frame.set_pts(Some(0));
+		frame.data_mut(0).fill(0);
+		opened.send_frame(&frame).expect("send audio frame");
+		opened.send_eof().expect("audio eof");
+		let mut pkt = ffmpeg::Packet::empty();
+		while opened.receive_packet(&mut pkt).is_ok() {
+			pkt.set_stream(idx);
+			pkt.rescale_ts(FfRational(1, 48_000), dst_tb);
+			pkt.write_interleaved(&mut output)
+				.expect("write audio packet");
+		}
+	}
+
+	output.write_trailer().expect("write mp4 trailer");
+}
+
+#[test]
+fn probe_skips_attached_pic_preserves_video_stream_index_and_keeps_standalone_images() {
+	let _guard = crate::lock_tests();
+	let png_bytes = encode_png_bytes(32, 32);
+	let d = FFmpegDecoder::new();
+
+	// 1. Audio (stream 0) + real video 64x64 (stream 1) + attached_pic 32x32:
+	//    probe must ignore the attached picture, expose only the 64x64 video
+	//    with its non-zero container stream_index, and decode it cleanly.
+	let av_pic = temp_file("attached_pic_av", "mp4");
+	write_mp4_with_attached_pic(&av_pic, true, true, true, &png_bytes);
+	{
+		let input = mediaio::open_input(&av_pic.to_string_lossy(), None).expect("open av_pic");
+		let has_attached = (0..input.nb_streams()).any(|i| {
+			input.stream(i as usize).is_some_and(|s| unsafe {
+				((*s.as_ptr()).disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0
+			})
+		});
+		assert!(
+			has_attached,
+			"test fixture must contain an AV_DISPOSITION_ATTACHED_PIC stream"
+		);
+	}
+	let desc = d
+		.probe(&av_pic.to_string_lossy(), None)
+		.expect("probe av_pic");
+	assert_eq!(desc.video_stream_count(), 1);
+	assert_eq!(desc.audio_stream_count(), 1);
+	let video = desc.get_video_stream(0).expect("real video stream");
+	assert_eq!((video.width, video.height), (64, 64));
+	assert!(
+		video.stream_index > 0,
+		"expected non-zero container stream_index for real video, got {}",
+		video.stream_index
+	);
+	d.open(&clip_stream(&av_pic, video.stream_index))
+		.expect("open real video stream by container index");
+	let mut rp = video_params();
+	rp.time = Rational::new(0, 1);
+	let decoded = d
+		.retrieve_video_frame(&rp)
+		.expect("decode real video frame");
+	assert_eq!((decoded.width(), decoded.height()), (64, 64));
+	d.close().expect("close");
+	let _ = std::fs::remove_file(&av_pic);
+
+	// 2. Audio + attached_pic cover art only: must report 0 video streams.
+	let audio_cover = temp_file("attached_pic_audio_cover", "mp4");
+	write_mp4_with_attached_pic(&audio_cover, true, false, false, &png_bytes);
+	{
+		let input =
+			mediaio::open_input(&audio_cover.to_string_lossy(), None).expect("open audio_cover");
+		let has_attached = (0..input.nb_streams()).any(|i| {
+			input.stream(i as usize).is_some_and(|s| unsafe {
+				((*s.as_ptr()).disposition & sys::AV_DISPOSITION_ATTACHED_PIC as i32) != 0
+			})
+		});
+		assert!(
+			has_attached,
+			"audio cover fixture must contain an AV_DISPOSITION_ATTACHED_PIC stream"
+		);
+	}
+	let desc = d
+		.probe(&audio_cover.to_string_lossy(), None)
+		.expect("probe audio_cover");
+	assert_eq!(desc.video_stream_count(), 0);
+	assert_eq!(desc.audio_stream_count(), 1);
+	let _ = std::fs::remove_file(&audio_cover);
+
+	// 3. Standalone PNG image (no AV_DISPOSITION_ATTACHED_PIC flag): must still
+	//    probe as a 1-video-stream image.
+	let standalone_png = temp_file("standalone_still", "png");
+	std::fs::write(&standalone_png, &png_bytes).expect("write standalone png");
+	let desc = d
+		.probe(&standalone_png.to_string_lossy(), None)
+		.expect("probe standalone png");
+	assert_eq!(desc.video_stream_count(), 1);
+	let img = desc.get_video_stream(0).expect("standalone image stream");
+	assert_eq!((img.width, img.height), (32, 32));
+	let _ = std::fs::remove_file(&standalone_png);
 }

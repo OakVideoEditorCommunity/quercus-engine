@@ -59,11 +59,11 @@ fn version_gates() {
 #[test]
 fn format_names() {
 	assert_eq!(
-		format_name(Rational::new(1, 30)),
+		format_name(Rational::new(1, 30), 1920, 1080),
 		"FFVideoFormat1920x1080p30"
 	);
 	assert_eq!(
-		format_name(Rational::new(1001, 30000)),
+		format_name(Rational::new(1001, 30000), 1920, 1080),
 		"FFVideoFormat1920x1080p29_97"
 	);
 }
@@ -215,4 +215,29 @@ fn clip_without_media_reference_writes_without_ref() {
 fn file_io_errors() {
 	assert!(from_fcpxml_file("/nonexistent/quercusotio-test.fcpxml").is_err());
 	assert!(to_fcpxml_file(&[], std::env::temp_dir()).is_err());
+}
+
+#[test]
+fn equal_rate_different_canvases() {
+	let mut a = Timeline::new("Portrait");
+	let mut b = Timeline::new("Landscape");
+	a.set_canvas(720, 1280);
+	b.set_canvas(1280, 720);
+	let xml = to_fcpxml_string(&[a, b]).unwrap();
+	let result = from_fcpxml_string(&xml).unwrap();
+	assert_eq!(result[0].canvas(), Some((720, 1280)));
+	assert_eq!(result[1].canvas(), Some((1280, 720)));
+}
+
+#[test]
+fn missing_timecode_keeps_sequence_rate() {
+	let xml = r#"<fcpxml version="1.10"><resources>
+		<format id="r1" frameDuration="1/25s"/>
+		<format id="r2" frameDuration="1/30s"/>
+		<asset id="r3" format="r2" src="other.mov" duration="5s"/>
+		</resources><library><event><project><sequence format="r1">
+		<spine><asset-clip ref="r3" duration="5s"/></spine>
+		</sequence></project></event></library></fcpxml>"#;
+	let timelines = from_fcpxml_string(xml).unwrap();
+	assert_eq!(sequence_rate_of(&timelines[0]), Rational::new(25, 1));
 }

@@ -50,6 +50,7 @@ unsafe extern "C" {
 	fn quercus_effect_factory_dynamic_count() -> i32;
 	fn quercus_effect_factory_dynamic_type_id_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_effect_factory_dynamic_name_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
+	fn quercus_effect_factory_dynamic_grouping_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_effect_factory_dynamic_sub_category_at(
 		index: i32,
 		buf: *mut u8,
@@ -200,6 +201,14 @@ pub fn factory_name(type_id: &str) -> Option<String> {
 		.map(|e| e.name)
 }
 
+/// Read the plugin-authored grouping path at a registration-order index
+/// in [`dynamic_factory_entries`]. An empty path denotes an ungrouped plugin.
+/// This is independent of its render context (such as Filter or General).
+pub fn dynamic_factory_grouping(index: usize) -> Option<String> {
+	let index = i32::try_from(index).ok()?;
+	string_out(|buf, len| unsafe { quercus_effect_factory_dynamic_grouping_at(index, buf, len) })
+}
+
 /// The runtime-registered (OpenFX plugin) factory table, in registration
 /// order. Empty until `crate::ofx::scan` + `register_plugin_nodes` ran.
 pub fn dynamic_factory_entries() -> Vec<DynamicFactoryEntry> {
@@ -336,7 +345,9 @@ mod tests {
 			.count();
 		assert!(video_effects > 10, "the video effects ({video_effects})");
 		// No dynamic entries without a plugin scan, but the call answers.
-		let _ = dynamic_factory_entries();
+		let entries = dynamic_factory_entries();
+		assert_eq!(dynamic_factory_grouping(entries.len()), None);
+		assert_eq!(dynamic_factory_grouping(usize::MAX), None);
 	}
 
 	/// The chain edits through the wrapper: insert (clamped), walk,

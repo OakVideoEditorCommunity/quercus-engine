@@ -1202,6 +1202,50 @@ fn track_audio_effects_parity_isolation_ordering_and_mute_solo() {
 }
 
 #[test]
+fn audio_keyframe_snapshots_roundtrip_exactly_through_ove() {
+	use KeyframeInterpolation::{Bezier, Hold, Linear};
+
+	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+	init_render();
+	let src = write_constant_wav_fixture("kf_read_src", 48_000, 0x3, 0.5);
+	let (session, _, clip) = setup_audio_sequence("KeyframeRead", &src.0);
+	assert!(session.add_clip_audio_effect(clip, AUDIO_VOLUME_ID, 0));
+	assert!(session.add_clip_audio_effect(clip, AUDIO_PAN_ID, 1));
+	let targets = [
+		(None, "audio_gain", Rational::new(0, 1), 0.875, Hold),
+		(
+			Some(0),
+			"volume_in",
+			Rational::new(1001, 30_000),
+			1.234567890123,
+			Bezier,
+		),
+		(Some(1), "panning_in", Rational::new(13, 7), -0.625, Linear),
+	];
+	let bezier_in = (-0.125, 0.25);
+	let bezier_out = (0.375, -0.5);
+	for (index, input, time, value, mode) in targets {
+		assert!(session.upsert_clip_audio_keyframe(
+			clip, index, input, time, value, mode, bezier_in, bezier_out,
+		));
+	}
+	let (_ove, reopened, _, clip) =
+		save_and_reopen_sequence_and_clip(session, "kf_read_proj", "KeyframeRead");
+	for (index, input, time, value, mode) in targets {
+		let keys = reopened
+			.clip_audio_keyframes(clip, index, input)
+			.expect(input);
+		assert_eq!(keys.len(), 1, "{input}");
+		let key = &keys[0];
+		assert_eq!(key.time, time, "{input}");
+		assert_eq!(key.value.pod.unwrap().f[0], value, "{input}");
+		assert_eq!(key.interpolation, mode, "{input}");
+		assert_eq!(key.bezier_in, bezier_in, "{input}");
+		assert_eq!(key.bezier_out, bezier_out, "{input}");
+	}
+}
+
+#[test]
 fn audio_keyframe_base_gain_ramp_persists_and_matches_across_render_paths() {
 	let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 	init_render();

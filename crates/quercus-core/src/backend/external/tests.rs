@@ -333,3 +333,19 @@ fn exportable_texture_exports_opaque_fd() {
 	assert!(fd.as_raw_fd() >= 0);
 	ctx.destroy_texture(token);
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn exportable_graph_memory_skips_first_compatible_host_type() {
+	use ash::vk::{MemoryPropertyFlags as Flags, PhysicalDeviceMemoryProperties};
+	let mut props = PhysicalDeviceMemoryProperties {
+		memory_type_count: 4,
+		..Default::default()
+	};
+	props.memory_types[1].property_flags = Flags::DEVICE_LOCAL;
+	props.memory_types[2].property_flags = Flags::HOST_VISIBLE;
+	props.memory_types[3].property_flags = Flags::DEVICE_LOCAL | Flags::HOST_VISIBLE;
+	assert_eq!(local_types(&props, u32::MAX).collect::<Vec<_>>(), [1, 3]);
+	assert_eq!(local_types(&props, 0b1101).collect::<Vec<_>>(), [3]);
+	assert_eq!(local_types(&props, 0b0101).next(), None);
+}

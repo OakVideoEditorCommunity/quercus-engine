@@ -188,9 +188,11 @@ pub(crate) fn open_input(
 	filename: &str,
 	options: Option<ffmpeg::Dictionary>,
 ) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
-	if provider_handles(filename) {
+	let mapped = quercus_core::pathmapping::resolve_path(std::path::Path::new(filename));
+	let filename = mapped.to_string_lossy();
+	if provider_handles(&filename) {
 		if let Some(provider) = current_provider() {
-			let stream = provider.open(filename).map_err(|error| {
+			let stream = provider.open(&filename).map_err(|error| {
 				eprintln!(
 					"mediaio: provider '{}' could not open '{}': {}",
 					provider.name(),
@@ -210,11 +212,14 @@ pub(crate) fn open_input(
 						);
 						error
 					})?;
-			return ffmpeg::format::input_from_stream(stream_io, Some(filename), options);
+			return ffmpeg::format::input_from_stream(stream_io, Some(filename.as_ref()), options);
 		}
 	}
 
-	ffmpeg::format::input_with_dictionary(filename, options.unwrap_or_else(ffmpeg::Dictionary::new))
+	ffmpeg::format::input_with_dictionary(
+		mapped.as_path(),
+		options.unwrap_or_else(ffmpeg::Dictionary::new),
+	)
 }
 
 #[cfg(test)]

@@ -352,6 +352,7 @@ fn add_node_command(
 	p: &ProjectRef,
 	entry: quercus_node::graph::NodeEntry,
 ) -> (UndoCommand, AddNodeState) {
+	let reservation = sync::Arc::new(());
 	let state: AddNodeState = sync::Arc::new(sync::Mutex::new((Some(entry), None)));
 	let (s1, s2) = (state.clone(), state.clone());
 	let (p1, p2) = (p.clone(), p.clone());
@@ -375,7 +376,7 @@ fn add_node_command(
 					return;
 				};
 				let mut g = lock(&p2);
-				st.0 = g.graph.take_node(id);
+				st.0 = g.graph.take_for_undo(id, &reservation);
 			},
 		),
 		state,
@@ -401,9 +402,26 @@ pub(crate) fn chain_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
 	connected_node(graph, first, &effect_input_of(graph, first)?)
 }
 
+/// Text generators expose an optional background socket, so the editable
+/// chain can include the generator itself. Clipboard and subtitle operations
+/// need the actual source without changing effect insertion indices.
+pub(crate) fn media_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
+	chain_source(graph, clip).or_else(|| {
+		chain(graph, clip).first().copied().filter(|&id| {
+			graph.get(id).is_some_and(|entry| {
+				entry
+					.behavior
+					.categories()
+					.contains(&quercus_node::node::Category::Generator)
+			})
+		})
+	})
+}
+
 pub(crate) fn snapshot_chain(graph: &Graph, clip: NodeId) -> Vec<CopiedEffect> {
-	chain(graph, clip)
+	full_chain(graph, clip)
 		.into_iter()
+		.skip(1)
 		.filter_map(|id| {
 			let entry = graph.get(id)?;
 			let mut core = entry.core.clone();
@@ -431,7 +449,7 @@ pub(crate) fn prepare_chain(
 	start: f64,
 	end: f64,
 ) -> Result<Vec<PreparedEffect>, String> {
-	if editor_commands::footage_behavior(&lock(p).graph, item.footage).is_none() {
+	if !lock(p).graph.is_valid(item.footage) {
 		return Err("The copied source is no longer available".into());
 	}
 	if item.effects.is_empty() {
@@ -544,7 +562,10 @@ pub(crate) fn create_impl(
 	x: f64,
 	y: f64,
 ) -> Result<NodeId, String> {
-	let Some((core, behavior)) = Factory::global().create_any(type_id) else {
+	if !lock(p).graph.is_valid(context) {
+		return Err("set position: node not found".to_string());
+	}
+	let Some((mut core, behavior)) = Factory::global().create_any(type_id) else {
 		if Factory::global().find_dynamic(type_id).is_some() {
 			return Err(format!(
 				"Plugin {type_id} refused creation. Check its instance limit or configuration."
@@ -552,26 +573,23 @@ pub(crate) fn create_impl(
 		}
 		return Err(format!("unknown node type id \"{type_id}\""));
 	};
+	// The new entry owns its initial position. Taking the entry out on
+	// undo also removes that position, so this is one command even when
+	// the caller groups node creation with timeline placement.
+	core.set_context_position(context, x, y, false);
 	let entry = quercus_node::graph::NodeEntry {
 		core,
 		behavior,
 		generation: 0,
 		vacant: false,
 	};
-	grouped("Add Node", || {
-		let (add, state) = add_node_command(p, entry);
-		push(add, "Add Node")?;
-		let fresh = state
-			.lock()
-			.unwrap_or_else(|e| e.into_inner())
-			.1
-			.ok_or_else(|| "the add-node command produced no id".to_string())?;
-		push(
-			editor_commands::set_context_position_command(p, fresh, context, x, y)?,
-			"Add Node",
-		)?;
-		Ok(fresh)
-	})
+	let (add, state) = add_node_command(p, entry);
+	push(add, "Add Node")?;
+	state
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.1
+		.ok_or_else(|| "the add-node command produced no id".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +984,23 @@ pub extern "C" fn quercus_effect_factory_dynamic_name_at(
 	copy_str_out(&entries[index as usize].name, buf, buf_len)
 }
 
+/// Copy the OpenFX descriptor grouping path at a dynamic factory index.
+/// Returns the full UTF-8 byte count, zero for ungrouped, or -1 for an
+/// invalid index. A null buffer queries the required length.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_effect_factory_dynamic_grouping_at(
+	index: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let entries = Factory::global().dynamic_entries();
+	let Some(entry) = entries.get(index as usize) else {
+		return -1;
+	};
+	let path = quercus_ofx_plugin::node_factory::plugin_grouping(&entry.type_id);
+	copy_str_out(&path, buf, buf_len)
+}
+
 /// The sub-category (the OFX context display name, e.g. "Filter") of the
 /// dynamic entry at `index`, snprintf-style; -1 when out of range.
 #[unsafe(no_mangle)]
@@ -1281,10 +1316,56 @@ mod tests {
 		// accessors must answer cleanly.
 		let dyn_count = quercus_effect_factory_dynamic_count();
 		assert!(dyn_count >= 0);
+		for index in [-1, dyn_count] {
+			assert_eq!(
+				quercus_effect_factory_dynamic_grouping_at(index, buf.as_mut_ptr(), buf.len()),
+				-1
+			);
+		}
 		assert_eq!(
 			quercus_effect_factory_dynamic_type_id_at(0, buf.as_mut_ptr(), buf.len()),
 			-1 * (dyn_count == 0) as i32
 		);
+	}
+
+	#[test]
+	fn positioned_node_joins_caller_group_and_preserves_position() {
+		let _guard = undo_lock();
+		global::clear().unwrap();
+		let (project, host) = project_with_clip();
+		let p = unsafe { &*project }.project().clone();
+		let context = NodeId::from_identity(host).unwrap();
+		let ty = some_effect_type();
+		let baseline = global::count().unwrap();
+		global::group_begin("Place generator").unwrap();
+		let first = create_impl(&p, context, &ty, 2., -3.).unwrap();
+		let second = create_impl(&p, context, &ty, 4., 0.).unwrap();
+		global::group_end().unwrap();
+		assert_eq!(global::count().unwrap(), baseline + 1);
+		global::undo().unwrap();
+		assert!(!lock(&p).graph.is_valid(first));
+		assert!(!lock(&p).graph.is_valid(second));
+		assert!(create_impl(&p, first, &ty, 0., 0.).is_err());
+		global::redo().unwrap();
+		assert!(
+			lock(&p)
+				.graph
+				.get(first)
+				.unwrap()
+				.core
+				.context_positions
+				.contains(&(context, (2., -3.), false))
+		);
+		global::group_begin("Cancel").unwrap();
+		let cancelled = create_impl(&p, context, &ty, 0., 0.).unwrap();
+		global::group_abort().unwrap();
+		assert!(!lock(&p).graph.is_valid(cancelled));
+		let standalone = create_impl(&p, context, &ty, 0., 0.).unwrap();
+		assert_eq!(global::count().unwrap(), baseline + 2);
+		global::undo().unwrap();
+		assert!(!lock(&p).graph.is_valid(standalone));
+		global::clear().unwrap();
+		unsafe { crate::node::quercus_project_release(project) };
 	}
 
 	/// The chain walk, insert (with clamping), remove, move and enable

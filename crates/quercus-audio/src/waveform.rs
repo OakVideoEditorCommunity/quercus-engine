@@ -776,6 +776,31 @@ pub fn extract(
 	stream_index: i32,
 	samples_per_point: i32,
 ) -> Result<ExtractOutcome> {
+	extract_cancellable(filename, stream_index, samples_per_point, || false)
+}
+
+/// Like [`extract`], checking for cancellation between decoder requests.
+/// No partial envelope is returned if the caller withdraws its request.
+pub fn extract_cancellable(
+	filename: &CStr,
+	stream_index: i32,
+	samples_per_point: i32,
+	cancelled: impl FnMut() -> bool,
+) -> Result<ExtractOutcome> {
+	extract_prefix(filename, stream_index, samples_per_point, None, cancelled)
+}
+
+/// Decode only the requested leading seconds for bounded sync searches.
+pub fn extract_prefix(
+	filename: &CStr,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: Option<u32>,
+	mut cancelled: impl FnMut() -> bool,
+) -> Result<ExtractOutcome> {
+	if samples_per_point <= 0 || stream_index < 0 {
+		return Err(Box::new(Error::Invalid));
+	}
 	// Probe for the stream's native rate/layout with the in-process decoder
 	// registry (the Rust equivalent of the former quercuscodec decoder probe
 	// C ABI call).
@@ -824,6 +849,7 @@ pub fn extract(
 		)));
 	}
 	let duration_sec = duration_ts as f64 * f64::from(time_base_num) / f64::from(time_base_den);
+	let duration_sec = max_seconds.map_or(duration_sec, |s| duration_sec.min(f64::from(s)));
 	let total_frames = (duration_sec * f64::from(sample_rate)).round() as i64;
 	let layout_mask = if channel_layout != 0 {
 		channel_layout
@@ -840,6 +866,12 @@ pub fn extract(
 	let mut result: Result<()> = Ok(());
 	let mut offset = 0i64;
 	while offset < total_frames {
+		if cancelled() {
+			result = Err(Box::new(Error::Failed(
+				"waveform extraction cancelled".into(),
+			)));
+			break;
+		}
 		let frames = (total_frames - offset).min(CHUNK_FRAMES);
 		let range = TimeRange::new(
 			Rational::new(offset, i64::from(sample_rate)),

@@ -23,6 +23,8 @@
 //!
 //! CPP-PARITY: src/task/src/proxy/proxy.h
 
+mod process;
+use quercus_core::cancelatom::CancelAtom;
 use quercus_core::configstore;
 use quercus_core::miscutils;
 use std::collections;
@@ -217,14 +219,25 @@ impl ProxyTask {
 	/// 探测本机可用的硬件 H.264 编码器（每进程每 ffmpeg 路径缓存一次：
 	/// `ffmpeg -hide_banner -encoders` 的输出里按平台优先级找）。
 	pub fn probe_hw_encoder(ffmpeg_path: &str) -> HwEncoder {
+		Self::probe_encoder(ffmpeg_path, None)
+	}
+
+	fn probe_encoder(ffmpeg_path: &str, cancel: Option<&CancelAtom>) -> HwEncoder {
 		static CACHE: sync::OnceLock<sync::Mutex<collections::HashMap<String, HwEncoder>>> =
 			sync::OnceLock::new();
 		let cache = CACHE.get_or_init(|| sync::Mutex::new(collections::HashMap::new()));
-		let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(enc) = cache.get(ffmpeg_path) {
+		if let Some(enc) = cache
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.get(ffmpeg_path)
+		{
 			return *enc;
 		}
-		let enc = Self::probe_hw_encoder_uncached(ffmpeg_path);
+		let enc = Self::probe_hw_encoder_uncached(ffmpeg_path, cancel);
+		if cancel.is_some_and(CancelAtom::is_cancelled) {
+			return enc;
+		}
+		let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
 		cache.insert(ffmpeg_path.to_string(), enc);
 		enc
 	}
@@ -240,15 +253,15 @@ impl ProxyTask {
 	/// the machine may not support. Returns [`HwEncoder::Software`] when ffmpeg
 	/// cannot be spawned, lists nothing, or every candidate fails. Prefer the
 	/// cached [`ProxyTask::probe_hw_encoder`] in production.
-	fn probe_hw_encoder_uncached(ffmpeg_path: &str) -> HwEncoder {
+	fn probe_hw_encoder_uncached(ffmpeg_path: &str, cancel: Option<&CancelAtom>) -> HwEncoder {
 		let mut command = Command::new(ffmpeg_path);
 		command.args(["-hide_banner", "-encoders"]);
 		miscutils::hide_console_window(&mut command);
-		let out = command.output();
+		let out = process::probe(&mut command, cancel);
 		let Ok(out) = out else {
 			return HwEncoder::Software;
 		};
-		let text = String::from_utf8_lossy(&out.stdout);
+		let text = String::from_utf8_lossy(&out);
 		let has = |name: &str| text.contains(name);
 		// 平台优先级：macOS 只走 VideoToolbox；Windows NVENC → QSV →
 		// AMF；Linux NVENC → QSV → AMF（VAAPI 需要 hwupload 帧上传链，
@@ -270,7 +283,7 @@ impl ProxyTask {
 			// through to the next candidate and finally to software (the
 			// old list-only check made proxy generation fail outright on
 			// GPU-less Windows machines with such a build).
-			if has(name) && Self::encoder_usable(ffmpeg_path, name) {
+			if has(name) && Self::encoder_usable(ffmpeg_path, name, cancel) {
 				return *enc;
 			}
 		}
@@ -279,7 +292,7 @@ impl ProxyTask {
 
 	/// Whether `encoder` can initialize and encode one tiny frame; see the
 	/// caller for why the `-encoders` list is not enough.
-	fn encoder_usable(ffmpeg_path: &str, encoder: &str) -> bool {
+	fn encoder_usable(ffmpeg_path: &str, encoder: &str, cancel: Option<&CancelAtom>) -> bool {
 		let mut command = Command::new(ffmpeg_path);
 		command.args([
 			"-hide_banner",
@@ -298,8 +311,8 @@ impl ProxyTask {
 			"-",
 		]);
 		miscutils::hide_console_window(&mut command);
-		let out = command.output();
-		matches!(out, Ok(out) if out.status.success())
+		let out = process::probe(&mut command, cancel);
+		out.is_ok()
 	}
 
 	/// Map a libx264 preset name to NVENC's numbered preset `p1`..`p7`.
@@ -531,7 +544,7 @@ impl TaskBehavior for ProxyTask {
 
 		// 硬件加速（能用硬编就一定用；探测不到回退 libx264）+ 线程
 		// 预算（后台任务不把机器打满）。
-		let encoder = Self::probe_hw_encoder(&ffmpeg_path);
+		let encoder = Self::probe_encoder(&ffmpeg_path, Some(&task.cancel_atom));
 		let threads = Self::transcode_thread_budget(Self::proxy_max_concurrent());
 		let args = Self::build_transcode_arguments(
 			&self.source_filename,
@@ -543,7 +556,11 @@ impl TaskBehavior for ProxyTask {
 		);
 
 		// Probe the source duration for progress scaling (0 when unknown).
-		self.duration_seconds = probe_source_duration_seconds(&ffmpeg_path, &self.source_filename);
+		self.duration_seconds =
+			probe_source_duration_seconds(&ffmpeg_path, &self.source_filename, &task.cancel_atom);
+		if task.is_cancelled() {
+			return Err(Error::Cancelled);
+		}
 
 		// Unix 上降优先级跑（nice 10：代理是后台任务，不能和前台
 		// 抢系统）；Windows 没有 nice，线程预算已限制占用。
@@ -561,7 +578,7 @@ impl TaskBehavior for ProxyTask {
 			.stderr(Stdio::piped());
 		// A GUI Quercus spawning a console child would flash a console window.
 		miscutils::hide_console_window(&mut command);
-		let mut child = match command.spawn() {
+		let mut child = match process::spawn(&mut command) {
 			Ok(child) => child,
 			Err(_) => {
 				task.error = Some(("Failed to start ffmpeg for proxy generation").to_string());
@@ -587,33 +604,12 @@ impl TaskBehavior for ProxyTask {
 			});
 		}
 
-		let stdout = child.stdout.take();
-		let mut last_progress = 0.0_f64;
-		if let Some(stdout) = stdout {
-			let reader = BufReader::new(stdout);
-			for line in reader.lines() {
-				match line {
-					Ok(line) => {
-						if let Some(progress) = Self::parse_progress(&line, self.duration_seconds) {
-							if progress >= 0.0 && progress - last_progress > 0.001 {
-								last_progress = progress;
-								task.emit_progress(progress);
-							}
-						}
-					}
-					Err(_) => break,
-				}
-				if task.is_cancelled() {
-					let _ = child.kill();
-					let _ = child.wait();
-					let _ = fs::remove_file(&working_filename);
-					task.error = Some(("Proxy generation was cancelled").to_string());
-					return Err(Error::Cancelled);
-				}
-			}
+		let exit_status = process::transcode(&mut child, task, self.duration_seconds);
+		if task.is_cancelled() {
+			let _ = fs::remove_file(&working_filename);
+			task.error = Some("Proxy generation was cancelled".to_string());
+			return Err(Error::Cancelled);
 		}
-
-		let exit_status = child.wait();
 		if !matches!(exit_status, Ok(status) if status.success()) {
 			let _ = fs::remove_file(&working_filename);
 			let detail = stderr_tail
@@ -654,7 +650,11 @@ impl TaskBehavior for ProxyTask {
 /// `source_filename` is passed to it unchanged. Returns 0.0 when `ffprobe` is
 /// missing, exits unsuccessfully, or prints something that does not parse — the
 /// transcode then reports no intermediate progress, only the final 1.0.
-fn probe_source_duration_seconds(ffmpeg_path: &str, source_filename: &str) -> f64 {
+fn probe_source_duration_seconds(
+	ffmpeg_path: &str,
+	source_filename: &str,
+	cancel: &CancelAtom,
+) -> f64 {
 	let ffprobe = path::Path::new(ffmpeg_path).with_file_name("ffprobe");
 	if !ffprobe.exists() {
 		return 0.0;
@@ -670,10 +670,10 @@ fn probe_source_duration_seconds(ffmpeg_path: &str, source_filename: &str) -> f6
 		source_filename,
 	]);
 	miscutils::hide_console_window(&mut command);
-	let output = command.output();
+	let output = process::probe(&mut command, Some(cancel));
 	match output {
-		Ok(out) if out.status.success() => {
-			let text = String::from_utf8_lossy(&out.stdout);
+		Ok(out) => {
+			let text = String::from_utf8_lossy(&out);
 			text.trim().parse().unwrap_or(0.0)
 		}
 		_ => 0.0,

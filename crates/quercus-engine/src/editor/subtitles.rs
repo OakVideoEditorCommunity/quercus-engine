@@ -126,8 +126,8 @@ pub extern "C" fn quercus_editor_subtitle_style_default() -> QuercusSubtitleStyl
 
 /// Applies `style` to the Text clip `clip` as one undoable "Subtitle Style"
 /// edit. Returns false for a null session/style, an invalid clip, a clip
-/// whose direct texture source is not a text3 generator, or invalid style
-/// values.
+/// whose texture effect chain does not start at a text3 generator, or invalid
+/// style values.
 ///
 /// # Safety
 /// A non-null `session` must point to a live editor session handle; a

@@ -540,6 +540,8 @@ fn unload_is_binary_scoped_and_blocks_later_entries() {
 	);
 }
 
+static FAILED_DESCRIBE_UNLOADS: AtomicUsize = AtomicUsize::new(0);
+
 unsafe extern "C" fn entry_load_then_fail_describe(
 	action: *const c_char,
 	_: *const c_void,
@@ -550,14 +552,14 @@ unsafe extern "C" fn entry_load_then_fail_describe(
 		return status::ERR_FATAL;
 	}
 	if action_is(action, ACTION_UNLOAD) {
-		UNLOAD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		FAILED_DESCRIBE_UNLOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 	}
 	status::OK
 }
 
 #[test]
 fn successful_load_is_recorded_before_describe_failure() {
-	UNLOAD_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+	FAILED_DESCRIBE_UNLOADS.store(0, std::sync::atomic::Ordering::SeqCst);
 	let cache = test_cache();
 	let api = CString::new("OfxImageEffectPluginAPI").unwrap();
 	let identifier = CString::new("test.describe.unload").unwrap();
@@ -580,7 +582,7 @@ fn successful_load_is_recorded_before_describe_failure() {
 	assert!(plugin.is_none());
 	assert_eq!(loaded.len(), 1);
 	notify_binary_unload(&loaded);
-	assert_eq!(UNLOAD_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+	assert_eq!(FAILED_DESCRIBE_UNLOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -749,7 +751,7 @@ fn load_bundle_loads_fixture_plugins_and_dedupes() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle);
-	let expected = 18 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 19 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(
 		cache.count(),
 		expected,
@@ -802,7 +804,7 @@ fn load_bundle_ignores_duplicate_plugin_identifiers() {
 	};
 	let cache = test_cache();
 	cache.load_bundle(&bundle1);
-	let expected = 18 + usize::from(crate::host::Host::global().cuda_capabilities().render);
+	let expected = 19 + usize::from(crate::host::Host::global().cuda_capabilities().render);
 	assert_eq!(cache.count(), expected);
 	// Every identifier in the second bundle is a duplicate → ignored, but the
 	// binary is registered twice.
@@ -1309,5 +1311,79 @@ fn single_instance_lease_and_obsolete_enumeration() {
 			host.create_instance("single.bad", None),
 			Err(error::Error::Failed(_))
 		))
+	}
+}
+
+#[test]
+fn closed_enum_plugins_receive_an_independent_context_list() {
+	let main = global_ofx_host();
+	let compat = host_for_plugin("net.sf.openfx.Shadertoy");
+	assert_ne!(main, compat);
+	assert_eq!(compat, host_for_plugin("net.sf.cimg.CImgBilateral"));
+	assert_eq!(main, host_for_plugin("org.quercus.test-plugin"));
+	let contexts = |host: *mut OfxHost| {
+		// SAFETY: both fixtures point to process-lifetime hosts with a PropertySet.
+		unsafe { read_contexts(&*(*host).host.cast::<PropertySet>()) }
+	};
+	let mut expected = contexts(main);
+	assert!(expected.iter().any(|s| s == TRACKER));
+	expected.retain(|s| s != TRACKER);
+	assert_eq!(contexts(compat), expected);
+	assert!(contexts(main).iter().any(|s| s == TRACKER));
+}
+
+#[test]
+fn registration_respects_the_contexts_advertised_to_each_plugin() {
+	unsafe extern "C" fn entry(
+		_: *const c_char,
+		handle: *const c_void,
+		_: *mut c_void,
+		_: *mut c_void,
+	) -> c_int {
+		if !handle.is_null() {
+			// SAFETY: build_plugin supplies a live descriptor on Describe.
+			let props = unsafe { &*crate::suites::tag::strip(handle as *mut c_void) };
+			props.define(
+				PROP_SUPPORTED_CONTEXTS,
+				vec![
+					Value::String(cs(TRACKER)),
+					Value::String(cs("OfxImageEffectContextFilter")),
+				],
+			);
+			props.set_one(
+				PROP_OVERLAY_INTERACT_V1,
+				Value::Pointer(entry_ok as *const () as *mut c_void),
+			);
+		}
+		status::OK
+	}
+	let cache = test_cache();
+	let api = cs("OfxImageEffectPluginAPI");
+	for (name, tracker) in [
+		("net.sf.openfx.test", false),
+		("net.sf.cimg.test", false),
+		("org.quercus.test", true),
+	] {
+		let identifier = cs(name);
+		let mut ofx = raw_ofx_plugin(
+			Some(&api),
+			1,
+			Some(&identifier),
+			Some(noop_set_host),
+			Some(entry),
+		);
+		let plugin = unsafe {
+			cache.build_plugin(
+				&mut ofx,
+				std::ptr::null_mut(),
+				Path::new("contexts.ofx.bundle"),
+			)
+		}
+		.unwrap();
+		assert!(plugin
+			.contexts
+			.iter()
+			.any(|s| s == "OfxImageEffectContextFilter"));
+		assert_eq!(plugin.contexts.iter().any(|s| s == TRACKER), tracker);
 	}
 }

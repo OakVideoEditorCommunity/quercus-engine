@@ -61,7 +61,7 @@ Legend:
 | `kOfxActionPurgeCaches` | Full | Best-effort fan-out to all live instances on local and isolated-host cache eviction |
 | `kOfxActionSyncPrivateData` | Full | Project-scoped, deduplicated sync before path/bytes/editor/storage serialization |
 | `kOfxActionUnload` | Full | Once per binary after instance destruction and before `dlclose`, including post-Load rejection paths |
-| `kOfxActionDialog` | Missing | No `OfxDialogSuite` (see §9) |
+| `kOfxActionDialog` | Implemented | UI thread dispatch for registered effect instances (see §9) |
 
 Lifecycle ordering and failure semantics:
 
@@ -291,7 +291,7 @@ The host renders a single view. A second live overlay on the same instance is re
 | `OfxMessageSuite` v1/v2 | Full | Persistent messages implemented |
 | `OfxProgressSuite` v1/v2 | Full | |
 | `OfxTimeLineSuite` | Supported | After attaching a viewer, poll once to enable seeks. Snapshot-only clients return Unsupported. gotoTime updates the active viewer snapshot and queues a seek in seconds for quercus_ofx_take_viewer_seek. Call quercus_ofx_clear_viewer on detach. Headless and render calls return Unsupported. |
-| `OfxDialogSuite` | Intentionally absent | fetchSuite returns NULL. There is no UI dialog dispatcher or ActionDialog. |
+| `OfxDialogSuite` | V1/V2, optional | Bind with `quercus_ofx_dialog_bind` before scanning, then call `quercus_ofx_dialog_pump` in the UI loop. V1 uses the current effect action. V2 uses the explicit effect handle. Headless processes omit the suite. |
 | `OfxOpenCLProgramSuite` | Supported | Opt-in, requires GPU queue |
 | `OfxImageEffectOpenGLRenderSuite` | Full | See §7 |
 | `OfxInteractSuite` | Full | |
@@ -317,7 +317,7 @@ The host renders a single view. A second live overlay on the same instance is re
 **P2 — feature breadth**
 
 10. Native non-Float GL textures.
-13. Dialog and Metal rendering.
+13. Metal rendering.
 SingleInstance creation returns kOfxStatErrExists for a second live instance. Obsolete descriptors are hidden from enumeration and remain available by identifier for existing projects.
 
 ## 11. Issue tracking
@@ -337,7 +337,7 @@ The functional gaps above are tracked in the upstream repository:
 | Byte/Short/Half pixel depths | Implemented for [#40](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/40) |
 | `KeyRepeat` / `drawText` | Implemented for [#41](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/41) |
 | OpenCL render / `OfxOpenCLProgramSuite` | Buffer support for [#42](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/42) |
-| `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Dialog, Bytes | See [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
+| `propReset`, `gotoTime`, `SingleInstance`/`Obsolete`, Bytes | See [#43](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/43) |
 | Field rendering / draft-interactive flags / multi-view | Single-view implementation for [#44](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/44) |
 | CUDA / Metal render suites | [#7](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/7), [#8](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/8) |
 | Dynamic parameter properties and advanced track behavior | [#9](https://github.com/OakVideoEditorCommunity/quercus-engine/issues/9) |

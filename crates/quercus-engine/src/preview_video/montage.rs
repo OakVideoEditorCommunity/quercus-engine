@@ -3,7 +3,6 @@
 use crate::effect;
 use quercus_codec::proxymanager;
 use quercus_core::Rational;
-use quercus_core::configstore;
 use quercus_node::block::{AdjustmentBlockBehavior, ClipBlockBehavior, clip_input};
 use quercus_node::footage::FootageBehavior;
 use quercus_node::id::NodeId;
@@ -20,25 +19,9 @@ use crate::editor_commands as ops;
 
 /// Returns preview video media after proxy and source-stream selection.
 pub(crate) fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> {
-	let first = footage.streams.iter().find(|stream| stream.is_video);
-	let original = first
-		.map(|stream| (footage.filename.clone(), stream.index))
-		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 0)))?;
-	let use_proxy = configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
-	if !use_proxy || !footage.proxy_enabled || footage.proxy.is_empty() {
-		return Some(original);
-	}
-	if proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
-		!= proxymanager::ProxyState::Ready
-	{
-		return Some(original);
-	}
-	match first {
-		Some(stream) if footage.proxy_video_stream_index == stream.index => {
-			Some((footage.proxy.clone(), 0))
-		}
-		_ => Some(original),
-	}
+	footage
+		.video_media(true)
+		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 0)))
 }
 
 /// Collect the effect descriptors applied to `clip` at `time`.
@@ -141,15 +124,17 @@ fn covering_adjustment(
 fn multicam_media(
 	project: &Project,
 	multicam: NodeId,
-	host_in: Rational,
+	host: &quercus_node::block::BlockCore,
 	time: Rational,
 ) -> Option<(String, i32, Rational)> {
-	let block = active_sequence_clip(&project.graph, multicam, time)?;
+	let local = host.media_time(time);
+	let block = active_sequence_clip(&project.graph, multicam, local)?;
 	let clip = ops::clip_behavior(&project.graph, block)?;
 	let footage_id = ops::find_input_footage(&project.graph, block)?;
 	let footage = ops::footage_behavior(&project.graph, footage_id)?;
 	let (filename, stream_index) = preview_media(footage)?;
-	let media_in = clip.core.media_in + (host_in - clip.core.in_());
+	// The montage sampler adds the elapsed host time to media_in.
+	let media_in = clip.core.media_time(local) - (time - host.in_());
 	Some((filename, stream_index, media_in))
 }
 
@@ -223,7 +208,7 @@ pub(crate) fn video_montage_with_adjustments(
 				let (filename, stream_index, media_in) =
 					match multicam_source(&project.graph, *block_id) {
 						Some(multicam) => {
-							let Some(media) = multicam_media(project, multicam, in_time, time)
+							let Some(media) = multicam_media(project, multicam, &clip.core, time)
 							else {
 								continue;
 							};
@@ -256,8 +241,11 @@ pub(crate) fn video_montage_with_adjustments(
 					pan: audio.pan,
 					fade_in: audio.fade_in,
 					fade_out: audio.fade_out,
+					nested_clock: None,
+					fade_span: None,
 					gain_keyframes: audio.gain_keyframes,
 					effects: clip_effects(project, sequence, *block_id, time),
+					routing: None,
 					audio_effects: audio.effects,
 				});
 			}
@@ -270,12 +258,29 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 	use quercus_node::nodes::plugin::PluginNode;
 	use quercus_ofx_plugin::node_factory;
 
+	// A flattened montage always resizes footage to its output dimensions.
+	if ops::clip_behavior(&project.graph, block).is_some_and(|c| c.core.still_extent.is_some()) {
+		return true;
+	}
 	effect::full_chain(&project.graph, block)
 		.into_iter()
 		.any(|id| {
 			let Some(entry) = project.graph.get(id) else {
 				return false;
 			};
+			if !effect::is_enabled(&project.graph, id) {
+				return false;
+			}
+			// A multi-input source terminates the linear chain. Following a
+			// footage ancestor would silently discard the other branches.
+			if entry.core.inputs.iter().any(|input| {
+				input.value_type == ValueType::Texture
+					&& (entry.core.effect_input.is_empty()
+						|| (input.id != entry.core.effect_input
+							&& project.graph.is_input_connected(id, &input.id, -1)))
+			}) {
+				return true;
+			}
 			let Some(plugin) = entry
 				.behavior
 				.as_any()
@@ -284,31 +289,29 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 				// The montage compositor implements only opacity natively.
 				// Other built-ins require their graph shader, not OFX lookup.
 				return !entry.core.effect_input.is_empty()
-					&& entry.behavior.type_id() != "org.olivevideoeditor.Olive.opacity"
-					&& effect::is_enabled(&project.graph, id);
+					&& entry.behavior.type_id() != "org.olivevideoeditor.Olive.opacity";
 			};
 			// Worker-only instances may have no descriptor in this process.
-			effect::is_enabled(&project.graph, id)
-				&& (node_factory::instance_from_id(plugin.instance_handle().0)
-					.is_none_or(|instance| instance.value.uses_temporal_access())
-					|| project.graph.get(id).is_some_and(|entry| {
-						entry
-							.core
-							.keyframes
-							.iter()
-							.any(|(_, _, track)| !track.keys().is_empty())
-							|| entry.core.inputs.iter().any(|input| {
-								if input
-									.properties
-									.iter()
-									.any(|(key, _)| key == "ofx_native_raster")
-								{
-									return true;
-								}
-								input.properties.iter().any(|(key, _)| key == "ofx_mask")
-									&& project.graph.is_input_connected(id, &input.id, -1)
-							})
-					}))
+			node_factory::instance_from_id(plugin.instance_handle().0)
+				.is_none_or(|instance| instance.value.uses_temporal_access())
+				|| project.graph.get(id).is_some_and(|entry| {
+					entry
+						.core
+						.keyframes
+						.iter()
+						.any(|(_, _, track)| !track.keys().is_empty())
+						|| entry.core.inputs.iter().any(|input| {
+							if input
+								.properties
+								.iter()
+								.any(|(key, _)| key == "ofx_native_raster")
+							{
+								return true;
+							}
+							input.properties.iter().any(|(key, _)| key == "ofx_mask")
+								&& project.graph.is_input_connected(id, &input.id, -1)
+						})
+				})
 		})
 }
 
@@ -381,6 +384,17 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				continue;
 			}
 			for block_id in &track.blocks {
+				// A montage samples just one clip per track. A transition needs both
+				// neighbors (or transparent black at an open edge).
+				if project
+					.graph
+					.get(*block_id)
+					.and_then(|entry| entry.behavior.as_any())
+					.and_then(|a| a.downcast_ref::<quercus_node::block::TransitionBlockBehavior>())
+					.is_some_and(|t| t.core.enabled && time >= t.core.in_() && time < t.core.out())
+				{
+					return true;
+				}
 				if let Some(adjustment) = project
 					.graph
 					.get(*block_id)
@@ -408,6 +422,17 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 					continue;
 				}
 				if needs_effect_graph(project, *block_id) {
+					return true;
+				}
+				// A montage flattens a camera to its footage path and carries
+				// only the host effects. Preserve the active angle's own stack
+				// (including opacity) by evaluating the graph in source time.
+				if let Some(camera) = multicam_source(&project.graph, *block_id)
+					&& let Some(angle) =
+						active_sequence_clip(&project.graph, camera, clip.core.media_time(time))
+					&& (!effect::chain(&project.graph, angle).is_empty()
+						|| needs_effect_graph(project, angle))
+				{
 					return true;
 				}
 				let has_texture_source = project
@@ -503,8 +528,11 @@ pub(crate) fn single_track_video_montage(
 			pan: audio.pan,
 			fade_in: audio.fade_in,
 			fade_out: audio.fade_out,
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: audio.gain_keyframes,
 			effects: clip_effects(project, sequence, *block_id, time),
+			routing: None,
 			audio_effects: audio.effects,
 		});
 	}

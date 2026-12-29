@@ -181,6 +181,25 @@ fn gl_plugin_renders_through_real_gl_path() {
 		let (out, _rois) =
 			render_driver::render_frame(&inst.value, &job).expect("GL render_frame should succeed");
 
+		// Restrict the fixture to one GL depth at a time. Target and
+		// source stay F32 outside the plugin, including on a byte-only pass.
+		for (name, tolerance) in [
+			("OfxBitDepthHalf", 0.0003),
+			("OfxBitDepthShort", 0.00002),
+			("OfxBitDepthByte", 0.002),
+			("OfxBitDepthFloat", 0.00001),
+		] {
+			inst.value.plugin.descriptor.props.set_one(
+				"OfxOpenGLPropPixelDepth",
+				quercus_ofx_plugin::property::Value::String(std::ffi::CString::new(name).unwrap()),
+			);
+			let (frame, _) = render_driver::render_frame(&inst.value, &job).unwrap();
+			assert_eq!(frame.format(), PixelFormat::F32);
+			for (got, expected) in first_pixel(&frame).into_iter().zip([0.1, 0.2, 0.3, 1.0]) {
+				assert!((got - expected).abs() < tolerance, "{name}: {got} vs {expected}");
+			}
+		}
+
 		node_factory::unregister_instance(reg);
 		suites::message::set_handler(None, ptr::null_mut());
 		Host::global().shutdown();

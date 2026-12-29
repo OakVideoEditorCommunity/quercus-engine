@@ -38,13 +38,13 @@ pub const MASK_ONLY_INPUT: &str = "mask_only_in";
 pub const INVERT_INPUT: &str = "invert_in";
 
 /// Upper tolerance input id (C++ `k_upper_tolerance_input`). Type:
-/// float; default `25.0`; properties: `base = 0.1` (the `min` property
+/// float; default `10.0`; properties: `base = 0.1` (the `min` property
 /// tracking the lower tolerance is present but disabled in C++ — see
 /// the FIXME in the constructor).
 pub const UPPER_TOLERANCE_INPUT: &str = "upper_tolerance_in";
 
 /// Lower tolerance input id (C++ `k_lower_tolerance_input`). Type:
-/// float; default `5.0`; properties: `min = 0.0`, `base = 0.1`.
+/// float; default `2.0`; properties: `min = 0.0`, `base = 0.1`.
 pub const LOWER_TOLERANCE_INPUT: &str = "lower_tolerance_in";
 
 /// Garbage matte texture input id (C++ `k_garbage_matte_input`). Type:
@@ -77,10 +77,9 @@ pub const HIGHLIGHTS_INPUT: &str = "highlights_in";
 pub struct ChromaKeyNode;
 
 /// Fragment shader (C++ loads the `:/shaders/chromakey.frag` resource
-/// in `get_shader_code`). Text copied verbatim from
-/// `engine/shaders/chromakey.frag`, except the tolerance uniforms,
-/// which are spelled `upper_tolerance_in`/`lower_tolerance_in` to
-/// match the input ids: the renderer binds uniforms by matching the
+/// in `get_shader_code`). Text follows `engine/shaders/chromakey.frag`,
+/// with tolerance uniforms spelled `upper_tolerance_in`/`lower_tolerance_in`
+/// to match the input ids: the renderer binds uniforms by matching the
 /// shader-declared name against the job's value keys, so the C++
 /// misspelling (`upper_tolerence_in`) never receives the renamed
 /// input's value and the tolerances stay 0. `// CPP-PARITY: the C++
@@ -89,7 +88,8 @@ pub struct ChromaKeyNode;
 /// the fix is applied here only.` The `%1` marker is replaced with
 /// the OCIO-generated shader stub (`request.stub`) at request time;
 /// the shader calls `SceneLinearToCIEXYZ_d65`, which the stub must
-/// define.
+/// define. OCIO's XYZ interchange space uses unit luminance, so the D65
+/// reference white and the resulting CIE Lab distances use that same scale.
 const SHADER_FRAG: &str = r#"// Main texture input
 uniform sampler2D tex_in;
 uniform vec4 color_key;
@@ -114,10 +114,10 @@ out vec4 frag_color;
 // Program will replace this with OCIO's auto-generated shader code
 %1
 
-// Assume D65 white point
-float Xn = 95.0489;
-float Yn = 100.0;
-float Zn = 108.8840;
+// D65 white point at OCIO's unit-luminance XYZ scale
+float Xn = 0.950489;
+float Yn = 1.0;
+float Zn = 1.088840;
 float delta = 0.20689655172; // 6/29
 
 float func(float t) {
@@ -358,7 +358,7 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 	let mut lower = input::Input::new(
 		LOWER_TOLERANCE_INPUT,
 		crate::value::ValueType::Float,
-		crate::value::NodeValue::Float(5.0),
+		crate::value::NodeValue::Float(2.0),
 	);
 	lower.properties = vec![
 		("min".to_string(), crate::value::NodeValue::Float(0.0)),
@@ -369,7 +369,7 @@ pub fn create() -> (NodeCore, Box<dyn NodeBehavior>) {
 	let mut upper = input::Input::new(
 		UPPER_TOLERANCE_INPUT,
 		crate::value::ValueType::Float,
-		crate::value::NodeValue::Float(25.0),
+		crate::value::NodeValue::Float(10.0),
 	);
 	upper.properties = vec![("base".to_string(), crate::value::NodeValue::Float(0.1))];
 	core.add_input(upper);

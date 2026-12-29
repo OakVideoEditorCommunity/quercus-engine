@@ -458,7 +458,8 @@ pub fn reprobe_unprobed_footage(project: &ProjectRef) {
 				} else {
 					dir.as_ref()?.join(path)
 				};
-				resolved.is_file().then_some((id, resolved))
+				(quercus_task::project::loadotio::is_local(&resolved) && resolved.is_file())
+					.then_some((id, resolved))
 			})
 			.collect()
 	};

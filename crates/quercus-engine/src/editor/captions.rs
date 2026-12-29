@@ -155,7 +155,9 @@ unsafe fn replace(
 			ops::find_or_create_track_list(&p, seq, TrackType::Subtitle).ok_or(Error::Invalid)?;
 		// Keep detached nodes for redo, retaining graph identities and heights.
 		let detached = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+		let reservation = std::sync::Arc::new(());
 		let write = |doc: Captions, enabled: bool| {
+			let reservation = reservation.clone();
 			let items = items.clone();
 			let project = p.clone();
 			let detached = detached.clone();
@@ -203,7 +205,7 @@ unsafe fn replace(
 					order.push(id);
 				}
 				for (key, id) in existing {
-					if let Some(entry) = g.take_node(id) {
+					if let Some(entry) = g.take_for_undo(id, &reservation) {
 						saved.insert(key, (id, entry));
 					}
 				}
@@ -226,6 +228,8 @@ unsafe fn replace(
 
 #[test]
 fn captions_in_worker_snapshot() {
+	let _guard = crate::editor_commands::test_lock();
+	quercus_undo::global::clear().unwrap();
 	let p = quercus_node::project::Project::new();
 	ops::lock(&p).initialize().unwrap();
 	let seq = ops::create_sequence(&p, "snapshot");
@@ -254,6 +258,14 @@ fn captions_in_worker_snapshot() {
 			b.len(),
 		)
 	});
+	let tracks = || ops::track_ids(&ops::lock(&p).graph, seq, TrackType::Subtitle);
+	let original = tracks();
+	quercus_undo::global::undo().unwrap();
+	assert!(tracks().is_empty());
+	ops::create_sequence(&p, "intervening allocation");
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(tracks(), original);
+	quercus_undo::global::clear().unwrap();
 	let store = quercus_render::worker::GraphSnapshotStore::new();
 	let path = store.acquire(&p, 1).unwrap();
 	let loaded = quercus_node::serializer::load(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -436,4 +448,259 @@ pub unsafe extern "C" fn quercus_editor_convert_text_v1(
 		return false;
 	}
 	unsafe { replace(session, sequence, old, old_len, new_doc, new_len, items) }
+}
+
+fn interchange_result(
+	output: Result<serde_json::Value, String>,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let value = output.unwrap_or_else(|error| serde_json::json!({"error":error}));
+	let json = value.to_string();
+	if i32::try_from(json.len()).is_err() {
+		return -1;
+	}
+	crate::codec::copy_str_out(&json, buf, buf_len)
+}
+
+/// Preview UTF-8 srt, vtt or ass (extension without dot) on new lanes.
+/// Timebase is seconds per frame. Returns UTF-8 JSON {document,warnings}
+/// or {error}. Only apply the filled result with editor_replace_captions_v1.
+/// Returns byte count excluding NUL. Pass null for sizing, then allocate count + 1.
+/// Returns -1 without writing if the output exceeds i32::MAX bytes.
+/// # Safety
+/// Supply readable input slices and a separate writable output buffer or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_preview_subtitles_v1(
+	doc: *const u8,
+	doc_len: usize,
+	data: *const u8,
+	data_len: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	unsafe {
+		quercus_editor_preview_subtitles_v2(
+			doc,
+			doc_len,
+			data,
+			data_len,
+			ext,
+			ext_len,
+			tb_num,
+			tb_den,
+			-1,
+			b"und".as_ptr(),
+			3,
+			0,
+			buf,
+			buf_len,
+		)
+	}
+}
+
+/// Preview import into an existing zero-based track or -1 for new tracks.
+/// # Safety
+/// As for v1, with an additional readable UTF-8 language slice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_preview_subtitles_v2(
+	doc: *const u8,
+	doc_len: usize,
+	data: *const u8,
+	data_len: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	track_index: i32,
+	language: *const u8,
+	language_len: usize,
+	offset: i64,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let result = (|| -> Result<_, String> {
+		if data_len > 16 * 1024 * 1024 {
+			return Err("16 MiB maximum".into());
+		}
+		let ext = unsafe { str_arg(ext, ext_len) }.ok_or("Invalid extension")?;
+		let data = unsafe { str_arg(data, data_len) }.ok_or("Expected UTF-8 subtitles")?;
+		let before = Captions::decode(
+			unsafe { str_arg(doc, doc_len) }
+				.ok_or("Invalid document")?
+				.as_bytes(),
+		)?;
+		let mut import = quercus_captions::parse_subtitles(
+			data.as_bytes(),
+			ext,
+			(tb_num.into(), tb_den.into()),
+		)?;
+		if offset < 0 {
+			return Err("Negative subtitle offset".into());
+		}
+		let (destination, language) = if track_index == -1 {
+			(
+				None,
+				unsafe { str_arg(language, language_len) }.ok_or("Expected UTF-8 language")?,
+			)
+		} else {
+			let index = usize::try_from(track_index).map_err(|_| "Invalid destination")?;
+			let track = before.tracks.get(index).ok_or("Missing destination")?;
+			(Some(track.id), track.language.as_str())
+		};
+		for cue in &mut import.cues {
+			cue.start = cue
+				.start
+				.checked_add(offset)
+				.ok_or("Subtitle start overflow")?;
+			cue.end = cue.end.checked_add(offset).ok_or("Subtitle end overflow")?;
+		}
+		let after = before.imported(import.cues, destination, language)?;
+		Ok(serde_json::json!({"document":after,"warnings":import.warnings}))
+	})();
+	interchange_result(result, buf, buf_len)
+}
+
+/// Serialize one zero-based track to srt, vtt or ass (extension without dot).
+/// Timebase is seconds per frame. No file I/O. Returns UTF-8 JSON {text}
+/// or {error}. Returns byte count excluding NUL. Reserve count + 1 bytes.
+/// Returns -1 without writing if the output exceeds i32::MAX bytes.
+/// # Safety
+/// Supply readable input slices and a separate writable output buffer or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_serialize_subtitles_v1(
+	doc: *const u8,
+	doc_len: usize,
+	track_index: usize,
+	ext: *const u8,
+	ext_len: usize,
+	tb_num: i32,
+	tb_den: i32,
+	width: u32,
+	height: u32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let result = (|| -> Result<_, String> {
+		let ext = unsafe { str_arg(ext, ext_len) }
+			.ok_or("Invalid extension")?
+			.to_ascii_lowercase();
+		if !matches!(ext.as_str(), "srt" | "vtt" | "ass") {
+			return Err("Choose SRT, WebVTT or ASS".into());
+		}
+		let doc = Captions::decode(
+			unsafe { str_arg(doc, doc_len) }
+				.ok_or("Invalid document")?
+				.as_bytes(),
+		)?;
+		let track = doc.tracks.get(track_index).ok_or("Missing track")?;
+		let delivery = quercus_captions::Delivery {
+			sidecars: vec![track.id],
+			..Default::default()
+		};
+		let path = format!("track.{ext}");
+		let mut files = doc.subtitle_files(
+			&delivery,
+			std::path::Path::new(&path),
+			(tb_num.into(), tb_den.into()),
+			(width, height),
+		)?;
+		let (_, text) = files.pop().ok_or("Missing subtitle data")?;
+		Ok(serde_json::json!({"text":text}))
+	})();
+	interchange_result(result, buf, buf_len)
+}
+
+#[test]
+fn subtitle_buffer_contract() {
+	let run = |buf, n| unsafe {
+		quercus_editor_preview_subtitles_v1(
+			std::ptr::null(),
+			0,
+			std::ptr::null(),
+			0,
+			std::ptr::null(),
+			0,
+			1,
+			25,
+			buf,
+			n,
+		)
+	};
+	let count = run(std::ptr::null_mut(), 0);
+	assert!(count > 2);
+	let mut short = [255; 3];
+	assert_eq!(run(short.as_mut_ptr(), 2), count);
+	assert_eq!(short, [b'{', 0, 255]);
+	let mut result = vec![255; count as usize + 1];
+	assert_eq!(run(result.as_mut_ptr(), result.len()), count);
+	assert_eq!(result.pop(), Some(0));
+	assert!(serde_json::from_slice::<serde_json::Value>(&result).unwrap()["error"].is_string());
+}
+
+/// Read the hidden presentation override directly from the Text generator.
+/// Returns 1 for a nonempty design, 0 for plain text, -1 for invalid nodes.
+/// # Safety
+/// Supply a live editor session or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_text_has_caption_design(
+	session: *const EditorSessionHandle,
+	node: u64,
+) -> i32 {
+	let (Some(s), Some(id)) = (unsafe { session.as_ref() }, NodeId::from_identity(node)) else {
+		return -1;
+	};
+	let project = s.project();
+	let guard = ops::lock(&project);
+	let Some(entry) = guard.graph.get(id) else {
+		return -1;
+	};
+	if entry.behavior.type_id() != ops::TEXT_FOOTAGE_TYPE_ID {
+		return -1;
+	}
+	match &entry.core.standard_value("caption_design_v1", -1) {
+		quercus_node::value::NodeValue::Text(value) => i32::from(!value.is_empty()),
+		_ => -1,
+	}
+}
+
+/// Measure a text generator's evaluated box in native sequence pixels.
+/// Returns 1 on success or 0 for invalid arguments. Time is clip-local.
+/// # Safety
+/// Supply a live editor session and writable width/height pointers or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_text_extent(
+	session: *const EditorSessionHandle,
+	node: u64,
+	time: crate::coretypes::QuercusRational,
+	width: *mut i32,
+	height: *mut i32,
+) -> i32 {
+	use crate::handle::NativeMirror;
+	let (Some(s), Some(id)) = (unsafe { session.as_ref() }, NodeId::from_identity(node)) else {
+		return 0;
+	};
+	if width.is_null() || height.is_null() || time.den <= 0 {
+		return 0;
+	}
+	let project = s.project();
+	let guard = ops::lock(&project);
+	let Some(entry) = guard.graph.get(id) else {
+		return 0;
+	};
+	if entry.behavior.type_id() != ops::TEXT_FOOTAGE_TYPE_ID {
+		return 0;
+	}
+	quercus_render::textengine::install();
+	let (w, h) = quercus_node::nodes::TextGeneratorV3::extent(&entry.core, time.to_native());
+	// SAFETY: the caller provides valid writable output pointers.
+	unsafe {
+		*width = w;
+		*height = h;
+	}
+	1
 }

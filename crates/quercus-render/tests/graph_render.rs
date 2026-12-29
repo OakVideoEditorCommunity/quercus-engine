@@ -707,6 +707,16 @@ fn chromakey_job_keys_green_with_ociobased_stub() {
 					-1,
 					value::NodeValue::Color(key),
 				);
+				p.graph.get_mut(effect).unwrap().core.set_standard_value(
+					"lower_tolerance_in",
+					-1,
+					value::NodeValue::Float(10.0),
+				);
+				p.graph.get_mut(effect).unwrap().core.set_standard_value(
+					"upper_tolerance_in",
+					-1,
+					value::NodeValue::Float(25.0),
+				);
 				effect
 			},
 		);

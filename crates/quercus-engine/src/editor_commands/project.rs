@@ -268,6 +268,103 @@ pub fn create_sequence_with_params(
 	seq
 }
 
+/// Record explicit editor creation as one edit. The low-level factory is
+/// also used for initial project setup where no history entry is wanted.
+/// Creation runs under the editor session lock. Capture just the new graph
+/// slots before the caller can place any clips or create additional tracks.
+pub fn create_sequence_edit(
+	project: &ProjectRef,
+	create: impl FnOnce() -> Result<NodeId, String>,
+) -> Result<NodeId, String> {
+	let root = lock(project).root;
+	create_bin_edit(project, root, "New Sequence", create)
+}
+
+/// Record a new subtree as one edit, including clip links stripped on detach.
+pub(crate) fn create_bin_edit(
+	project: &ProjectRef,
+	root: NodeId,
+	label: &str,
+	create: impl FnOnce() -> Result<NodeId, String>,
+) -> Result<NodeId, String> {
+	let before: std::collections::HashSet<_> = lock(project).graph.node_ids().into_iter().collect();
+	let id = create()?;
+	let guard = lock(project);
+
+	let nodes: Vec<_> = guard
+		.graph
+		.node_ids()
+		.into_iter()
+		.filter(|n| !before.contains(n))
+		.collect();
+	let edges: Vec<_> = nodes
+		.iter()
+		.flat_map(|&to| {
+			guard
+				.graph
+				.input_connections(to)
+				.into_iter()
+				.map(move |(from, key, index)| (from, to, key, index))
+		})
+		.collect();
+	let links: Vec<_> = nodes
+		.iter()
+		.flat_map(|&id| {
+			guard
+				.graph
+				.links_of(id)
+				.into_iter()
+				.map(move |other| (id, other))
+		})
+		.collect();
+	drop(guard);
+	let parked = Arc::new(Mutex::new(Vec::<(NodeId, NodeEntry)>::new()));
+	let reservation = Arc::new(());
+	let saved = parked.clone();
+	let p = project.clone();
+	let undo = move || {
+		let mut guard = lock(&p);
+		if let Some(folder) = guard
+			.graph
+			.get_mut(root)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<FolderBehavior>())
+		{
+			folder.remove_child(id);
+		}
+		let mut entries = saved.lock().unwrap_or_else(|e| e.into_inner());
+		for &node in &nodes {
+			if let Some(entry) = guard.graph.take_for_undo(node, &reservation) {
+				entries.push((node, entry));
+			}
+		}
+	};
+	let p = project.clone();
+	let redo = move || {
+		let mut guard = lock(&p);
+		for (node, entry) in parked.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+			guard.graph.add_entry(entry, node);
+		}
+		for &(a, b) in &links {
+			guard.graph.link(a, b);
+		}
+		for (from, to, key, index) in &edges {
+			let _ = guard.graph.connect(*from, *to, key, *index);
+		}
+		if let Some(folder) = guard
+			.graph
+			.get_mut(root)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<FolderBehavior>())
+		{
+			folder.add_child(id);
+		}
+	};
+	let command = quercus_undo::undocommand::UndoCommand::from_closures(redo, undo);
+	quercus_undo::global::push_pre_executed(command, label).map_err(|e| e.to_string())?;
+	Ok(id)
+}
+
 /// Create a folder under the project's root (the C++ File > New Folder
 /// action). The "New Folder" command is pushed to the undo stack — an
 /// explicit user action, unlike sequence creation.
@@ -279,7 +376,8 @@ pub fn create_folder(project: &ProjectRef, name: &str) -> Result<NodeId, String>
 		}
 		guard.root
 	};
-	let (core, behavior) = quercus_node::folder::create(name);
+	let (mut core, behavior) = quercus_node::folder::create(name);
+	core.label = name.to_owned();
 	let id = {
 		let mut guard = lock(project);
 		guard.graph.add_node(core, behavior)
@@ -327,6 +425,14 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		));
 	};
 	core.label = TEXT_FOOTAGE_LABEL.to_string();
+	core.set_standard_value(
+		"auto_size_in",
+		-1,
+		quercus_node::value::NodeValue::Boolean(true),
+	);
+	for axis in ["halign_in", "valign_in"] {
+		core.set_standard_value(axis, -1, quercus_node::value::NodeValue::Combo(1));
+	}
 	// The eager insert gives the caller an id for the bin entry before the
 	// command is built; the undo parks the entry here between runs.
 	let id = {
@@ -334,6 +440,7 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		guard.graph.add_node(core, behavior)
 	};
 	let detached: Arc<Mutex<Option<NodeEntry>>> = Arc::new(Mutex::new(None));
+	let reservation = std::sync::Arc::new(());
 	let (redo_detached, undo_detached) = (detached.clone(), detached.clone());
 	let (redo_project, undo_project) = (project.clone(), project.clone());
 	let redo = move || {
@@ -374,7 +481,7 @@ pub fn create_text_footage_node(project: &ProjectRef) -> Result<NodeId, String> 
 		if let Some(entry) = guard.graph.get_mut(id) {
 			entry.core.bin_folder = None;
 		}
-		let taken = guard.graph.take_node(id);
+		let taken = guard.graph.take_for_undo(id, &reservation);
 		*undo_detached.lock().unwrap_or_else(|e| e.into_inner()) = taken;
 	};
 	let cmd = quercus_undo::undocommand::UndoCommand::from_closures(redo, undo);
@@ -403,16 +510,26 @@ pub fn ensure_sequences_mounted(project: &ProjectRef) {
 	let (root, orphans) = {
 		let guard = lock(project);
 		let root = guard.root;
-		let children = guard
-			.graph
-			.get(root)
-			.and_then(|e| e.behavior.as_any())
-			.and_then(|a| a.downcast_ref::<FolderBehavior>())
-			.map(|f| f.children.clone())
-			.unwrap_or_default();
+		// A stale bin_folder field alone does not prove a mount. Follow the
+		// actual tree, including subfolders, once even on malformed cycles.
+		let mut mounted = std::collections::HashSet::new();
+		let mut pending = vec![root];
+		while let Some(id) = pending.pop() {
+			if !mounted.insert(id) {
+				continue;
+			}
+			if let Some(folder) = guard
+				.graph
+				.get(id)
+				.and_then(|e| e.behavior.as_any())
+				.and_then(|a| a.downcast_ref::<FolderBehavior>())
+			{
+				pending.extend(folder.children.iter().copied());
+			}
+		}
 		let orphans = sequence_ids(&guard)
 			.into_iter()
-			.filter(|&id| !children.contains(&id))
+			.filter(|id| !mounted.contains(id))
 			.collect::<Vec<_>>();
 		(root, orphans)
 	};
@@ -423,52 +540,6 @@ pub fn ensure_sequences_mounted(project: &ProjectRef) {
 		)
 		.redo_now();
 	}
-}
-
-/// Apply new display name and video parameters to a sequence (the
-/// sequence-properties dialog's commit; mirrors the CLI's
-/// `set_sequence_video_params`, plus the label). Not undoable, like the
-/// CLI setter.
-pub fn set_sequence_parameters(
-	project: &ProjectRef,
-	seq: NodeId,
-	name: &str,
-	width: i32,
-	height: i32,
-	rate: Rational,
-	interlaced: bool,
-) -> Result<(), String> {
-	let mut guard = lock(project);
-	let entry = guard
-		.graph
-		.get_mut(seq)
-		.ok_or_else(|| "sequence no longer exists".to_string())?;
-	entry.core.label = name.to_string();
-	let Some(s) = entry
-		.behavior
-		.as_any_mut()
-		.and_then(|a| a.downcast_mut::<SequenceBehavior>())
-	else {
-		return Err("entry is not a sequence".to_string());
-	};
-	if s.video_params.is_empty() {
-		s.video_params.push(VideoParams {
-			width,
-			height,
-			frame_rate: rate,
-			pixel_format: 4, // f32
-			channels: 4,
-			interlaced,
-			..Default::default()
-		});
-	} else {
-		let v = &mut s.video_params[0];
-		v.width = width;
-		v.height = height;
-		v.frame_rate = rate;
-		v.interlaced = interlaced;
-	}
-	Ok(())
 }
 
 /// The label of the node behind `id` (empty when the id is stale).

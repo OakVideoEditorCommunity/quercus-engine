@@ -30,8 +30,8 @@ use std::path;
 use std::process;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use quercus_core::texture::{Frame, Texture};
 use quercus_core::Rational;
+use quercus_core::texture::Texture;
 use quercus_node::footage::FootageBehavior;
 use quercus_node::id::NodeId;
 use quercus_node::node::NodeCore;
@@ -243,7 +243,7 @@ fn download_hooks_are_no_ops() {
 	);
 	let mut driver = Task::new("precache", None);
 
-	let frame = Texture::Cpu(Frame::dummy());
+	let frame = Texture::dummy();
 	assert!(task.frame_downloaded(&mut driver, &frame).is_ok());
 	let audio = AudioSamples {
 		samples: vec![0.0; 8],

@@ -413,6 +413,10 @@ fn render_real_plugin_smoke(identifier: &str) {
 
 /// Builds a minimal instance containing only a push-button parameter (registered directly in the registry).
 fn instance_with_push_button() -> u64 {
+	instance_with_entry(recording_entry)
+}
+
+fn instance_with_entry(entry: crate::host::EntryPoint) -> u64 {
 	use crate::descriptor::EffectDescriptor;
 	use crate::handle::RefBox;
 	use crate::host::Plugin;
@@ -426,7 +430,7 @@ fn instance_with_push_button() -> u64 {
 		contexts: vec![],
 		descriptor: EffectDescriptor::new(),
 		lib: std::ptr::null_mut(),
-		entry: recording_entry,
+		entry,
 		ofx_plugin: std::ptr::null_mut(),
 		unloaded: std::sync::atomic::AtomicBool::new(false),
 	});
@@ -1731,4 +1735,81 @@ fn fixture_plugin_renders_through_the_executor() {
 		return;
 	}
 	with_trace(|| render_real_plugin_smoke("org.quercus.test-plugin"));
+}
+
+#[test]
+fn persistence_is_opt_out_per_parameter() {
+	let _g = PUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let id = instance_with_push_button();
+	let inst = instance_from_id(id).unwrap();
+	let gain = inst.value.params.find("gain").unwrap();
+	assert_eq!(build_core(&inst.value).input_flags("gain") & input_flags::TRANSIENT, 0);
+	gain.def.props.set_one(ofx::P_PERSISTANT, PropValue::Int(0));
+	let core = build_core(&inst.value);
+	assert_ne!(core.input_flags("gain") & input_flags::TRANSIENT, 0);
+	assert_eq!(core.input_flags("button") & input_flags::TRANSIENT, 0);
+	unregister_instance(id);
+}
+
+#[test]
+fn dialog_requests_are_deferred_to_the_ui_thread_and_cancelled_on_removal() {
+	use crate::suites::{dialog, fetch_suite, status};
+	use std::ptr::null_mut;
+	static EVENTS: std::sync::Mutex<Vec<(usize, std::thread::ThreadId)>> =
+		std::sync::Mutex::new(Vec::new());
+	unsafe extern "C" fn entry(
+		action: *const c_char,
+		handle: *const c_void,
+		args: *mut c_void,
+		_: *mut c_void,
+	) -> i32 {
+		match unsafe { std::ffi::CStr::from_ptr(action) }.to_bytes() {
+			b"OfxActionInstanceChanged" => {
+				if (dialog::V1_TABLE.request)(1usize as *mut c_void) != status::OK {
+					return status::FAILED;
+				}
+				(dialog::V2_TABLE.request)(handle.cast_mut(), args, 2usize as *mut c_void)
+			}
+			b"OfxActionDialog" => {
+				let args = unsafe { &*args.cast::<PropertySet>() };
+				let Some(PropValue::Pointer(cookie)) = args.get("OfxPropInstanceData", 0) else {
+					return status::FAILED;
+				};
+				EVENTS.lock().unwrap().push((cookie as usize, std::thread::current().id()));
+				status::OK
+			}
+			_ => status::REPLY_DEFAULT,
+		}
+	}
+	let _g = PUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	assert!(fetch_suite("OfxDialogSuite", 1).is_none());
+	assert!(dialog::bind());
+	for version in [1, 2] {
+		assert!(fetch_suite("OfxDialogSuite", version).is_some());
+	}
+	assert_eq!((dialog::V1_TABLE.request)(null_mut()), status::FAILED);
+	assert_eq!((dialog::V2_TABLE.request)(null_mut(), null_mut(), null_mut()), status::FAILED);
+	assert_eq!((dialog::V1_TABLE.redraw)(), status::REPLY_DEFAULT);
+	assert_eq!((dialog::V2_TABLE.redraw)(null_mut(), null_mut()), status::REPLY_DEFAULT);
+	let id = instance_with_entry(entry);
+	std::thread::spawn(move || {
+		push_button_clicked(id, "button").unwrap();
+		assert!(!dialog::pump());
+	}).join().unwrap();
+	assert!(EVENTS.lock().unwrap().is_empty());
+	let inst = instance_from_id(id).unwrap();
+	let busy = inst.value.render_lock.lock().unwrap();
+	assert!(!dialog::pump());
+	drop(busy);
+	assert!(dialog::pump());
+	assert!(dialog::pump());
+	assert!(!dialog::pump());
+	let owner = std::thread::current().id();
+	assert_eq!(*EVENTS.lock().unwrap(), vec![(1, owner), (2, owner)]);
+	push_button_clicked(id, "button").unwrap();
+	unregister_instance(id);
+	assert!(!dialog::pump());
+	assert!(!dialog::pump());
+	dialog::shutdown();
+	assert!(fetch_suite("OfxDialogSuite", 2).is_none());
 }

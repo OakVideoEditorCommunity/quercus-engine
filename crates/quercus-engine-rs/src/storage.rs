@@ -37,11 +37,77 @@ unsafe extern "C" {
 		uri_len: usize,
 		options: u32,
 	) -> i32;
+	fn quercus_storage_library_open_at(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected_head: i64,
+		seq: i64,
+	) -> *mut c_void;
+	fn quercus_storage_library_revision(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: *mut i64,
+	) -> i64;
+	fn quercus_storage_library_lease(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+		session: *const u8,
+		session_len: usize,
+		owner: *const u8,
+		owner_len: usize,
+		operation: i32,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i64;
+	fn quercus_storage_library_save_leased(
+		project: *const c_void,
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+		session: *const u8,
+		session_len: usize,
+	) -> i64;
+	fn quercus_storage_library_save_at(
+		project: *const c_void,
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		row_id: i64,
+		expected: i64,
+	) -> i64;
 	fn quercus_storage_uri_is_valid(uri: *const u8, uri_len: usize) -> bool;
 	fn quercus_storage_backend_count() -> i32;
 	fn quercus_storage_backend_name_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_storage_backend_scheme_at(index: i32, buf: *mut u8, buf_len: usize) -> i32;
 	fn quercus_storage_backend_for_uri(
+		uri: *const u8,
+		uri_len: usize,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_len: usize) -> i32;
+	fn quercus_storage_library_details_json(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		buf: *mut u8,
+		buf_len: usize,
+	) -> i32;
+	fn quercus_storage_library_list_json(
 		uri: *const u8,
 		uri_len: usize,
 		buf: *mut u8,
@@ -75,6 +141,48 @@ unsafe extern "C" {
 		uuid_len: usize,
 		new_name: *const u8,
 		new_name_len: usize,
+	) -> i32;
+	fn quercus_storage_library_delete_if_named(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+	) -> i32;
+	fn quercus_storage_library_delete_at(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		row: i64,
+		sequence: i64,
+	) -> i32;
+	fn quercus_storage_library_rename_if_named(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		new_name: *const u8,
+		new_name_len: usize,
+	) -> i32;
+	fn quercus_storage_library_rename_leased(
+		uri: *const u8,
+		uri_len: usize,
+		uuid: *const u8,
+		uuid_len: usize,
+		expected: *const u8,
+		expected_len: usize,
+		new_name: *const u8,
+		new_name_len: usize,
+		row: i64,
+		sequence: i64,
+		session: *const u8,
+		session_len: usize,
 	) -> i32;
 	fn quercus_storage_is_sqlite_library(path: *const u8, path_len: usize) -> bool;
 	fn quercus_storage_default_library_uri(buf: *mut u8, buf_len: usize) -> i32;
@@ -1119,6 +1227,75 @@ pub struct LibraryProject {
 	pub footage_count: i32,
 }
 
+/// Close the cached connection for an exclusively owned SQLite copy.
+/// Release all its projects first. Unopened copies are a no-op.
+///
+/// # Errors
+///
+/// Invalid library root or database close failure.
+pub fn close_sqlite_copy(uri: &str) -> Result<(), StorageError> {
+	let code = unsafe { quercus_storage_close_sqlite_copy(uri.as_ptr(), uri.len()) };
+	if code == 0 {
+		Ok(())
+	} else {
+		Err(StorageError(code))
+	}
+}
+
+/// Fetch one project’s manager statistics and modification time on demand.
+/// Use a private copy if opening the library must not migrate its schema.
+///
+/// # Errors
+///
+/// Returns a storage error when the project is missing or cannot be read.
+pub fn library_details_json(uri: &str, uuid: &str) -> Result<String, StorageError> {
+	// Five numeric fields with fixed ASCII keys, including two signed i64s.
+	let mut buf = [0; 512];
+	let len = unsafe {
+		quercus_storage_library_details_json(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			buf.as_mut_ptr(),
+			buf.len(),
+		)
+	};
+	if len < 0 {
+		return Err(StorageError(len));
+	}
+	if len as usize >= buf.len() {
+		return Err(StorageError(-1));
+	}
+	String::from_utf8(buf[..len as usize].to_vec()).map_err(|_| StorageError(-1))
+}
+
+/// List UUIDs, names and `modified_at` timestamps (Unix seconds) as JSON in backend order.
+/// First access can create or migrate a database and cache a connection.
+/// Use a private copy if the original must remain unchanged.
+///
+/// # Errors
+///
+/// Returns a storage error if listing fails or changes size repeatedly.
+pub fn library_list_json(uri: &str) -> Result<String, StorageError> {
+	let mut buf = vec![0; 65536];
+	for _ in 0..3 {
+		let len = unsafe {
+			quercus_storage_library_list_json(uri.as_ptr(), uri.len(), buf.as_mut_ptr(), buf.len())
+		};
+		if len < 0 {
+			return Err(StorageError(len));
+		}
+		let len = len as usize;
+		if len < buf.len() {
+			buf.truncate(len);
+			return String::from_utf8(buf).map_err(|_| StorageError(-1));
+		}
+		buf.resize(len + 1, 0);
+	}
+	Err(StorageError(-1))
+}
+
 /// Lists the project rows of the library at `uri`.
 ///
 /// `uri` is a library URI (`quercusdb+sqlite:///…`, or any scheme whose
@@ -1194,6 +1371,227 @@ pub fn library_rename(uri: &str, uuid: &str, new_name: &str) -> Result<(), Stora
 			uuid.len(),
 			new_name.as_ptr(),
 			new_name.len(),
+		)
+	})
+}
+
+/// Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+pub fn library_delete_if_named(uri: &str, uuid: &str, expected: &str) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_delete_if_named(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+		)
+	})
+}
+
+/// Delete the backed-up row only while its identity, name and revision still match.
+pub fn library_delete_at(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	row: i64,
+	sequence: i64,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_delete_at(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+			row,
+			sequence,
+		)
+	})
+}
+
+/// Rename only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+pub fn library_rename_if_named(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	new_name: &str,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_rename_if_named(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+			new_name.as_ptr(),
+			new_name.len(),
+		)
+	})
+}
+
+/// Rename the current library row without releasing its writer lease or changing its journal revision.
+pub fn library_rename_leased(
+	uri: &str,
+	uuid: &str,
+	expected: &str,
+	new_name: &str,
+	revision: (i64, i64),
+	session: &str,
+) -> Result<(), StorageError> {
+	check(unsafe {
+		quercus_storage_library_rename_leased(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.as_ptr(),
+			expected.len(),
+			new_name.as_ptr(),
+			new_name.len(),
+			revision.0,
+			revision.1,
+			session.as_ptr(),
+			session.len(),
+		)
+	})
+}
+
+fn revision_result(value: i64) -> Result<i64, StorageError> {
+	if value < 0 {
+		Err(StorageError(value as i32))
+	} else {
+		Ok(value)
+	}
+}
+
+/// Read a retained library revision only if the row and head still match.
+/// Returns None if the journal is incomplete or the read fails.
+pub fn library_open_at(uri: &str, uuid: &str, expected: (i64, i64), seq: i64) -> Option<Project> {
+	let ptr = unsafe {
+		quercus_storage_library_open_at(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			seq,
+		)
+	};
+	(!ptr.is_null()).then(|| Project::from_raw(ptr))
+}
+
+/// Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.
+pub fn library_revision(uri: &str, uuid: &str) -> Result<(i64, i64), StorageError> {
+	let mut row = 0;
+	revision_result(unsafe {
+		quercus_storage_library_revision(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			&mut row,
+		)
+	})
+	.map(|seq| (row, seq))
+}
+
+/// Save a matching project at the expected revision, returning the resulting revision or a negative storage error. A stale or deleted row returns E_STATE and must not be retried with a refreshed token.
+pub fn library_save_at(
+	project: &Project,
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+) -> Result<i64, StorageError> {
+	revision_result(unsafe {
+		quercus_storage_library_save_at(
+			project.as_raw(),
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+		)
+	})
+}
+
+/// Writer lease operation on a single SQLite or PostgreSQL library project.
+pub enum WriterAction {
+	/// Claim an available project for the supplied editing session.
+	Acquire,
+	/// Extend the current session's unexpired lease.
+	Renew,
+	/// Give up this session's lease so another editor can write immediately.
+	Release,
+}
+
+/// Acquire (0), renew (1) or release (2) a 90 second database writer lease.
+/// Returns None on success, or the public owner and remaining seconds on
+/// contention. Each open requires a fresh session ID of 32 hex digits.
+pub fn library_lease(
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+	session: &str,
+	owner: &str,
+	action: WriterAction,
+) -> Result<Option<(String, i64)>, StorageError> {
+	let mut buf = [0u8; 257];
+	let op = match action {
+		WriterAction::Acquire => 0,
+		WriterAction::Renew => 1,
+		WriterAction::Release => 2,
+	};
+	let left = revision_result(unsafe {
+		quercus_storage_library_lease(
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			session.as_ptr(),
+			session.len(),
+			owner.as_ptr(),
+			owner.len(),
+			op,
+			buf.as_mut_ptr(),
+			buf.len(),
+		)
+	})?;
+	if left == 0 {
+		return Ok(None);
+	}
+	let len = buf.iter().position(|b| *b == 0).ok_or(StorageError(-1))?;
+	Ok(Some((
+		String::from_utf8_lossy(&buf[..len]).into_owned(),
+		left,
+	)))
+}
+
+/// Save at the specified row and journal revision only if the writer lease is still valid.
+pub fn library_save_leased(
+	project: &Project,
+	uri: &str,
+	uuid: &str,
+	expected: (i64, i64),
+	session: &str,
+) -> Result<i64, StorageError> {
+	revision_result(unsafe {
+		quercus_storage_library_save_leased(
+			project.as_raw(),
+			uri.as_ptr(),
+			uri.len(),
+			uuid.as_ptr(),
+			uuid.len(),
+			expected.0,
+			expected.1,
+			session.as_ptr(),
+			session.len(),
 		)
 	})
 }

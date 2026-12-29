@@ -54,6 +54,13 @@ pub(crate) struct KeyframeRaw {
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	pub(crate) fn quercus_editor_clip_audio_keyframes_snapshot(
+		session: *const c_void,
+		clip: u64,
+		effect_index: i32,
+		input_id: *const u8,
+		input_id_len: usize,
+	) -> *mut c_void;
 	pub(crate) fn quercus_editor_params_snapshot(session: *mut c_void, node: u64) -> *mut c_void;
 	pub(crate) fn quercus_editor_params_release(params: *const c_void);
 	pub(crate) fn quercus_editor_params_revision(params: *const c_void) -> i64;
@@ -122,6 +129,15 @@ unsafe extern "C" {
 		params: *const c_void,
 		param: i32,
 		element: i32,
+	) -> i32;
+	pub(crate) fn quercus_editor_clip_audio_effect_keys(
+		session: *const c_void,
+		clip: u64,
+		index: i32,
+		input: *const u8,
+		input_len: usize,
+		out: *mut KeyframeRaw,
+		capacity: usize,
 	) -> i32;
 	pub(crate) fn quercus_editor_params_keyframe_at(
 		params: *const c_void,
