@@ -60,6 +60,30 @@ fn node_label_and_sequence_params() {
 	assert_eq!(project.sequence_frame_rate(seq), Rational::new(24, 1));
 	assert_eq!(project.sequence_geometry(seq), Some((1920, 1080)));
 	assert!(!project.sequence_set_video_params(NodeId::INVALID, 1, 1, 1, 1));
+
+	// Default audio params (48 kHz stereo) + 5.1 round-trip and validation.
+	let default_audio = project.sequence_audio_params(seq).expect("default audio");
+	assert_eq!(default_audio.sample_rate, 48_000);
+	assert_eq!(
+		default_audio.channel_layout,
+		crate::audio::CHANNEL_LAYOUT_STEREO
+	);
+	assert!(project.sequence_set_audio_params(seq, 44_100, crate::audio::CHANNEL_LAYOUT_5POINT1));
+	let surround = project.sequence_audio_params(seq).expect("5.1 audio");
+	assert_eq!(surround.sample_rate, 44_100);
+	assert_eq!(
+		surround.channel_layout,
+		crate::audio::CHANNEL_LAYOUT_5POINT1
+	);
+	assert!(!project.sequence_set_audio_params(seq, 0, crate::audio::CHANNEL_LAYOUT_5POINT1));
+	assert!(!project.sequence_set_audio_params(seq, 48_000, 0));
+	assert!(!project.sequence_set_audio_params(seq, 48_000, 1u64 << 63));
+	assert!(!project.sequence_set_audio_params(
+		folder,
+		48_000,
+		crate::audio::CHANNEL_LAYOUT_5POINT1
+	));
+	assert_eq!(project.sequence_audio_params(folder), None);
 	assert!(undo_clear());
 }
 

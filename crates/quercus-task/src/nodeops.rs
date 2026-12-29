@@ -437,7 +437,18 @@ pub fn sequence_audio_params(project: &ProjectRef, sequence: NodeId) -> (i32, u6
 		return (48000, 0x3);
 	};
 	match seq.audio_params.first() {
-		Some(a) => (a.sample_rate, a.channel_layout),
+		Some(a) => (
+			if a.sample_rate > 0 {
+				a.sample_rate
+			} else {
+				48000
+			},
+			if a.channel_layout != 0 {
+				a.channel_layout
+			} else {
+				0x3
+			},
+		),
 		None => (48000, 0x3),
 	}
 }

@@ -480,15 +480,38 @@ impl PreviewSession {
 		})
 	}
 
-	/// Requests an audio block beginning at the current preview time. The block
-	/// uses 48 kHz stereo and the same captured range for result correlation.
+	/// Requests an audio block beginning at the current preview time.
+	///
+	/// Uses the sequence's configured sample rate and channel layout for
+	/// program preview (or the footage's first audio stream for source
+	/// preview), falling back to 48 kHz stereo when unspecified.
 	pub fn request_audio(&self, duration_seconds: f64) -> Option<PreviewAudioRequest> {
 		if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
 			return None;
 		}
+		let project = self.session.project();
+		let audio_params = match self.kind {
+			PreviewKind::Program => project.sequence_audio_params(self.viewer),
+			PreviewKind::Source => project.footage_audio_params(self.viewer, 0),
+		};
+		let (sample_rate, channel_layout) = match audio_params {
+			Some(params) => (
+				if params.sample_rate > 0 {
+					params.sample_rate
+				} else {
+					48_000
+				},
+				if params.channel_layout != 0 {
+					params.channel_layout
+				} else {
+					audio::CHANNEL_LAYOUT_STEREO
+				},
+			),
+			None => (48_000, audio::CHANNEL_LAYOUT_STEREO),
+		};
 		let range = TimeRange::new(self.time, self.time + Rational::from_f64(duration_seconds));
 		let task =
-			crate::task::render_audio(&self.session.project(), self.viewer, range, 48_000, 0x3)?;
+			crate::task::render_audio(&project, self.viewer, range, sample_rate, channel_layout)?;
 		Some(PreviewAudioRequest {
 			task,
 			range,

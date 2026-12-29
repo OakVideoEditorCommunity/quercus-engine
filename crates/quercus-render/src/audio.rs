@@ -16,14 +16,17 @@
 
 //! Audio loudness analysis and the sequence master-bus effect setting.
 //!
-//! [`measure_loudness`] approximates EBU R128 / ITU-R BS.1770 integrated
-//! loudness from an interleaved f32 buffer: K-weighting (high shelf +
-//! high pass), 400 ms blocks with 75 % overlap, the -70 LUFS absolute gate
-//! and the -10 dB relative gate, then the gated mean power. It is a
-//! measurement approximation, not a certified R128 meter:
+//! [`measure_loudness`] and [`measure_loudness_with_layout`] approximate
+//! EBU R128 / ITU-R BS.1770 integrated loudness from an interleaved f32
+//! buffer: K-weighting (high shelf + high pass), 400 ms blocks with 75 %
+//! overlap, the -70 LUFS absolute gate and the -10 dB relative gate, then
+//! the gated mean power. It is a measurement approximation, not a certified
+//! R128 meter:
 //!
-//! - channel weights are all 1.0 because the API receives a channel count,
-//!   not a channel layout (surround weights are therefore omitted);
+//! - [`measure_loudness`] uses uniform 1.0 channel weights because it takes
+//!   only a channel count; [`measure_loudness_with_layout`] applies
+//!   BS.1770-4 per-channel weights (LFE = 0.0, surround Ls/Rs = 1.41,
+//!   front/center = 1.0) from an FFmpeg native channel-layout bitmask;
 //! - the reported peak is a 4x oversampled cubic-interpolation peak, not a
 //!   spec-compliant 4x FIR true-peak meter;
 //! - a buffer shorter than one 400 ms block is measured as one block
@@ -370,8 +373,40 @@ fn k_weighting(rate: f64) -> (Biquad, Biquad) {
 	(shelf, high_pass)
 }
 
+/// FFmpeg native channel-mask bits for ITU-R BS.1770-4 loudness weighting.
+const AV_CH_LOW_FREQUENCY: u64 = 1 << 3;
+const AV_CH_BACK_LEFT: u64 = 1 << 4;
+const AV_CH_BACK_RIGHT: u64 = 1 << 5;
+const AV_CH_SIDE_LEFT: u64 = 1 << 9;
+const AV_CH_SIDE_RIGHT: u64 = 1 << 10;
+const AV_CH_LOW_FREQUENCY_2: u64 = 1 << 35;
+
+/// Derive ITU-R BS.1770-4 per-channel power weights in FFmpeg native ascending
+/// bit order for `channel_layout`: LFE channels get `0.0` (excluded from
+/// integrated loudness), surround left/right (`BL`/`BR`/`SL`/`SR`) get `1.41`
+/// (~+1.5 dB), and front/center/other channels get `1.0`.
+fn bs1770_channel_weights(channel_layout: u64) -> Vec<f64> {
+	let mut weights = Vec::with_capacity(channel_layout.count_ones() as usize);
+	let mut remaining = channel_layout;
+	while remaining != 0 {
+		let bit = remaining & remaining.wrapping_neg();
+		let weight = if (bit & (AV_CH_LOW_FREQUENCY | AV_CH_LOW_FREQUENCY_2)) != 0 {
+			0.0
+		} else if (bit & (AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT | AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT))
+			!= 0
+		{
+			1.41
+		} else {
+			1.0
+		};
+		weights.push(weight);
+		remaining &= remaining - 1;
+	}
+	weights
+}
+
 /// Approximate integrated loudness (LUFS) and true peak (dBFS) of an
-/// interleaved f32 buffer.
+/// interleaved f32 buffer with uniform channel weights (`1.0`).
 ///
 /// `samples` is interleaved by `channels`; `rate` is the sample rate in
 /// Hz. The buffer is K-weighted, split into 400 ms blocks with 75 %
@@ -380,6 +415,43 @@ fn k_weighting(rate: f64) -> (Biquad, Biquad) {
 /// Silence returns `f64::NEG_INFINITY` for both fields.
 pub fn measure_loudness(samples: &[f32], rate: u32, channels: u16) -> LoudnessMeasurement {
 	let channels = channels as usize;
+	if channels == 0 {
+		return LoudnessMeasurement {
+			integrated_lufs: f64::NEG_INFINITY,
+			peak_dbfs: f64::NEG_INFINITY,
+		};
+	}
+	let weights = vec![1.0f64; channels];
+	measure_loudness_weighted(samples, rate, &weights)
+}
+
+/// Approximate integrated loudness (LUFS) and true peak (dBFS) of an
+/// interleaved f32 buffer using ITU-R BS.1770-4 channel weights derived from
+/// an FFmpeg native `channel_layout` bitmask.
+///
+/// Channels follow FFmpeg's ascending bit order (`0x3` = stereo, `0x60F` =
+/// 5.1 side, `0x3F` = 5.1 back): LFE channels are excluded from integrated
+/// loudness (`G_i = 0.0`) while still included in `peak_dbfs`, surround
+/// channels (`BL`/`BR`/`SL`/`SR`) carry `G_i = 1.41` (+1.5 dB), and
+/// front/center channels carry `G_i = 1.0`. Mono (`0x4`) and stereo (`0x3`)
+/// match [`measure_loudness`] identically.
+pub fn measure_loudness_with_layout(
+	samples: &[f32],
+	rate: u32,
+	channel_layout: u64,
+) -> LoudnessMeasurement {
+	if channel_layout == 0 {
+		return LoudnessMeasurement {
+			integrated_lufs: f64::NEG_INFINITY,
+			peak_dbfs: f64::NEG_INFINITY,
+		};
+	}
+	let weights = bs1770_channel_weights(channel_layout);
+	measure_loudness_weighted(samples, rate, &weights)
+}
+
+fn measure_loudness_weighted(samples: &[f32], rate: u32, weights: &[f64]) -> LoudnessMeasurement {
+	let channels = weights.len();
 	if channels == 0 || rate == 0 || samples.len() < channels {
 		return LoudnessMeasurement {
 			integrated_lufs: f64::NEG_INFINITY,
@@ -395,16 +467,21 @@ pub fn measure_loudness(samples: &[f32], rate: u32, channels: u16) -> LoudnessMe
 		f64::NEG_INFINITY
 	};
 
-	// K-weight each channel into a planar buffer for block analysis.
+	// K-weight each weighted channel into a planar buffer for block analysis.
 	let (shelf_coeffs, high_pass_coeffs) = k_weighting(rate_f);
-	let mut planar = vec![vec![0.0f64; frames]; channels];
-	for channel in 0..channels {
+	let mut planar = vec![Vec::new(); channels];
+	for (channel, &weight) in weights.iter().enumerate() {
+		if weight <= 0.0 {
+			continue;
+		}
 		let mut shelf = shelf_coeffs;
 		let mut high_pass = high_pass_coeffs;
+		let mut lane = Vec::with_capacity(frames);
 		for frame in 0..frames {
 			let x = f64::from(samples[frame * channels + channel]);
-			planar[channel][frame] = high_pass.process(shelf.process(x));
+			lane.push(high_pass.process(shelf.process(x)));
 		}
+		planar[channel] = lane;
 	}
 
 	let block_frames = (rate_f * 0.4).round().max(1.0) as usize;
@@ -431,12 +508,15 @@ pub fn measure_loudness(samples: &[f32], rate: u32, channels: u16) -> LoudnessMe
 	for start in starts {
 		let end = (start + block_len).min(frames);
 		let mut sum = 0.0f64;
-		for channel in 0..channels {
+		for (channel, &weight) in weights.iter().enumerate() {
+			if weight <= 0.0 {
+				continue;
+			}
 			let mut square_sum = 0.0f64;
 			for value in &planar[channel][start..end] {
 				square_sum += value * value;
 			}
-			sum += square_sum / (end - start) as f64;
+			sum += weight * (square_sum / (end - start) as f64);
 		}
 		powers.push(sum);
 	}
@@ -516,6 +596,55 @@ mod tests {
 		// Invalid geometry is also silence, not a panic.
 		let measured = measure_loudness(&[], 0, 0);
 		assert_eq!(measured.integrated_lufs, f64::NEG_INFINITY);
+		let zero_layout = measure_loudness_with_layout(&vec![0.5f32; 48_000], 48_000, 0);
+		assert_eq!(zero_layout.integrated_lufs, f64::NEG_INFINITY);
+		assert_eq!(zero_layout.peak_dbfs, f64::NEG_INFINITY);
+	}
+
+	#[test]
+	fn measure_loudness_with_layout_applies_bs1770_51_weights() {
+		let rate = 48_000;
+		let tone = sine(1_000.0, 0.25, rate, 1.0);
+		let frames = tone.len();
+
+		// Stereo matches measure_loudness identically.
+		let mut stereo = Vec::with_capacity(frames * 2);
+		for &s in &tone {
+			stereo.extend_from_slice(&[s, s]);
+		}
+		assert_eq!(
+			measure_loudness_with_layout(&stereo, rate, 0x3),
+			measure_loudness(&stereo, rate, 2)
+		);
+
+		let single_ch_51 = |active_ch: usize| -> Vec<f32> {
+			let mut buf = vec![0.0f32; frames * 6];
+			for (f, &s) in tone.iter().enumerate() {
+				buf[f * 6 + active_ch] = s;
+			}
+			buf
+		};
+
+		// Test both FFmpeg 5.1 side (0x60F) and 5.1 back (0x3F).
+		for layout in [0x60Fu64, 0x3Fu64] {
+			// Channel 0 (FL): weight 1.0.
+			let fl = measure_loudness_with_layout(&single_ch_51(0), rate, layout);
+			// Channel 3 (LFE): weight 0.0 (excluded from LUFS, still metered by true peak).
+			let lfe = measure_loudness_with_layout(&single_ch_51(3), rate, layout);
+			assert_eq!(lfe.integrated_lufs, f64::NEG_INFINITY);
+			assert!(
+				(lfe.peak_dbfs - fl.peak_dbfs).abs() < 0.01,
+				"LFE must still contribute to true peak"
+			);
+			// Channel 4 (Ls / BL or SL): weight 1.41 (+1.492 dB vs FL).
+			let ls = measure_loudness_with_layout(&single_ch_51(4), rate, layout);
+			let expected_delta = 10.0 * 1.41f64.log10();
+			assert!(
+				((ls.integrated_lufs - fl.integrated_lufs) - expected_delta).abs() < 1e-6,
+				"layout 0x{layout:x}: surround delta {} != {expected_delta}",
+				ls.integrated_lufs - fl.integrated_lufs
+			);
+		}
 	}
 
 	#[test]
