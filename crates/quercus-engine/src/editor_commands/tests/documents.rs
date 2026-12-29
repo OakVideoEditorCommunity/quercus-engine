@@ -32,9 +32,11 @@ pub(crate) fn sequence_and_move_misc_paths() {
 		set_sequence_parameters(&project, bogus, "x", 1, 1, Rational::new(1, 1), false).is_err()
 	);
 	let folder = create_folder(&project, "Not A Sequence").expect("folder");
+	let original = node_label(&lock(&project).graph, folder);
 	assert!(
 		set_sequence_parameters(&project, folder, "x", 1, 1, Rational::new(1, 1), false).is_err()
 	);
+	assert_eq!(node_label(&lock(&project).graph, folder), original);
 	// An empty video-stream list takes the push branch.
 	{
 		let mut g = lock(&project);
@@ -57,6 +59,14 @@ pub(crate) fn sequence_and_move_misc_paths() {
 		true,
 	)
 	.expect("set parameters on an empty stream list");
+	quercus_undo::global::undo().unwrap();
+	assert!(
+		sequence_behavior(&lock(&project).graph, seq)
+			.unwrap()
+			.video_params
+			.is_empty()
+	);
+	quercus_undo::global::redo().unwrap();
 	assert_eq!(
 		sequence_video_params(&lock(&project).graph, seq),
 		Some((640, 360, Rational::new(24, 1)))

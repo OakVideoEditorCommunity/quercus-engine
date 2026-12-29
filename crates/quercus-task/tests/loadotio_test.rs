@@ -502,3 +502,131 @@ fn import_confirm_callback_can_reject_and_accept() {
 	let _ = fs::remove_file(&out);
 	let _ = fs::remove_file(&media);
 }
+
+#[test]
+fn exchange_keeps_source_trim_separate_from_track_position() {
+	let _guard = CALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let media = write_clip("trim");
+	let project = build_project(&media.to_string_lossy());
+	let video = |project: &Arc<Mutex<Project>>| {
+		let guard = project.lock().unwrap();
+		let seq = guard
+			.graph
+			.node_ids()
+			.into_iter()
+			.find(|id| nodeops::node_is_sequence(&guard.graph, *id))
+			.unwrap();
+		drop(guard);
+		let list = nodeops::sequence_track_list(project, seq, TrackType::Video).unwrap();
+		(seq, nodeops::tracklist_track_at(project, list, 0).unwrap())
+	};
+	let (seq, track) = video(&project);
+	project
+		.lock()
+		.unwrap()
+		.graph
+		.get_mut(seq)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<SequenceBehavior>()
+		.unwrap()
+		.video_params[0]
+		.frame_rate = Rational::new(30, 1);
+	let clip = nodeops::track_block_at(&project, track, 0).unwrap();
+	project
+		.lock()
+		.unwrap()
+		.graph
+		.get_mut(clip)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<ClipBlockBehavior>()
+		.unwrap()
+		.core
+		.set_in(Rational::new(1, 10));
+	nodeops::block_set_length_and_media_out(&project, clip, 1, 2);
+	nodeops::clip_set_media_in(&project, clip, 1, 5);
+	let gap = nodeops::block_create(&project, nodeops::BlockKind::Gap).unwrap();
+	nodeops::block_set_length_and_media_out(&project, gap, 1, 2);
+	assert!(nodeops::track_append_block(&project, track, gap));
+
+	for ext in ["otio", "fcpxml"] {
+		let path = work_path("trim", ext);
+		save(&project, &path);
+		let (error, loaded) = load_otio(&path);
+		assert_eq!(error, None);
+		let loaded = loaded.unwrap();
+		let (seq, track) = video(&loaded);
+		assert_eq!(
+			nodeops::sequence_video_params(&loaded, seq, 0)
+				.unwrap()
+				.frame_rate,
+			(30, 1)
+		);
+		let clip = nodeops::track_block_at(&loaded, track, 1).unwrap();
+		let gap = nodeops::track_block_at(&loaded, track, 2).unwrap();
+		assert_eq!(nodeops::block_media_in(&loaded, clip), Rational::new(1, 5));
+		assert_eq!(nodeops::block_in(&loaded, clip), Rational::new(1, 10));
+		assert_eq!(nodeops::block_in(&loaded, gap), Rational::new(3, 5));
+		let _ = fs::remove_file(path);
+	}
+	let _ = fs::remove_file(media);
+}
+
+#[test]
+fn untrimmed_clip_advances_by_available_range() {
+	use quercus_otio::{
+		Clip, Composable, ExternalReference, MediaReference, RationalTime, Timeline, Track,
+	};
+	let _guard = CALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let path = work_path("untrimmed", "otio");
+	for valid in [true, false] {
+		let mut timeline = Timeline::new("Untrimmed");
+		let mut track = Track::new("Video");
+		for name in ["a", "b"] {
+			let mut clip = Clip::new(name);
+			let range = valid.then(|| {
+				quercus_otio::TimeRange::new(
+					RationalTime::new(0.0, 30.0),
+					RationalTime::new(150.0, 30.0),
+				)
+			});
+			clip.set_media_reference(MediaReference::ExternalReference(ExternalReference::new(
+				"offline.mov",
+				range,
+			)));
+			track.append_child(Composable::Clip(clip));
+		}
+		timeline.tracks.append_child(Composable::Track(track));
+		timeline.to_json_file(&path).unwrap();
+		let (error, loaded) = load_otio(&path);
+		if !valid {
+			assert!(error.is_some() && loaded.is_none());
+			continue;
+		}
+		let loaded = loaded.unwrap();
+		let guard = loaded.lock().unwrap();
+		let seq = guard
+			.graph
+			.node_ids()
+			.into_iter()
+			.find(|id| nodeops::node_is_sequence(&guard.graph, *id))
+			.unwrap();
+		drop(guard);
+		assert_eq!(
+			nodeops::sequence_video_params(&loaded, seq, 0)
+				.unwrap()
+				.frame_rate,
+			(30, 1)
+		);
+		let list = nodeops::sequence_track_list(&loaded, seq, TrackType::Video).unwrap();
+		let track = nodeops::tracklist_track_at(&loaded, list, 0).unwrap();
+		let second = nodeops::track_block_at(&loaded, track, 1).unwrap();
+		assert_eq!(nodeops::block_in(&loaded, second), Rational::new(5, 1));
+	}
+	let _ = fs::remove_file(path);
+}

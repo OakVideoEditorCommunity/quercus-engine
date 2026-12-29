@@ -272,3 +272,39 @@ fn grade_stretch_and_gamma() {
 		"grade identity",
 	);
 }
+
+#[test]
+fn basic_light_preserves_hdr_and_targets_tonal_ranges() {
+	if !gpu() {
+		eprintln!("no adapter; skipping");
+		return;
+	}
+	let render = |rgb: [f32; 4], settings: &[(&str, f64)]| {
+		let mut row = row_with(rgb);
+		set_floats(&mut row, settings);
+		pixel_at(
+			&eval_node_row("org.olivevideoeditor.Olive.basiclight", row, None),
+			4,
+			4,
+		)
+	};
+	let hdr = [-0.1, 0.18, 2.0, 0.75];
+	assert_pixel(render(hdr, &[]), hdr, "identity");
+	assert_pixel(
+		render(hdr, &[("exposure_in", 1.)]),
+		[-0.2, 0.36, 4.0, 0.75],
+		"one stop",
+	);
+	for (key, level) in [
+		("blacks_in", 0.0),
+		("shadows_in", 0.05),
+		("brightness_in", 0.18),
+		("contrast_in", 0.5),
+		("highlights_in", 0.6),
+		("whites_in", 1.0),
+	] {
+		let input = [level, level, level, 1.0];
+		assert!(render(input, &[(key, 50.)])[0] > level, "{key}");
+		assert!(render(input, &[(key, -50.)])[0] < level, "{key}");
+	}
+}

@@ -11,6 +11,8 @@
 //! infrastructure and intentionally not exported; cancellation uses
 //! the existing `quercus_core_cancelatom_*` surface.
 
+mod preview_gpu;
+
 use quercus_core::PixelFormat;
 use std::sync::{Arc, Mutex};
 
@@ -141,6 +143,12 @@ pub extern "C" fn quercus_render_manager_resync_graph_snapshot(
 		return false;
 	};
 	manager.resync_graph_snapshot(&project, revision).is_ok()
+}
+
+/// Release the process-wide inline decoder cache without cancelling active renders.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_render_release_cached_decoders() {
+	quercus_render::eval::release_cached_decoders();
 }
 
 /// Drops the manager's current snapshot (project close).
@@ -375,6 +383,178 @@ pub unsafe extern "C" fn quercus_render_frame_f32(
 	needed as i32
 }
 
+/// Render a display-ready preview. Returns 0 for sRGB, 1 for BT.2020 PQ
+/// and -1 on error. Use the invalid node id for the complete viewer.
+/// force_pq requests a shared HDR target for a mixed camera wall.
+///
+/// # Safety
+///
+/// project must be null or a live handle. dst must be null or writable
+/// for dst_capacity f32 values for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_preview_f32(
+	project: *const ProjectHandle,
+	viewer: u64,
+	track: u64,
+	time: QuercusRational,
+	width: i32,
+	height: i32,
+	force_pq: bool,
+	dst: *mut f32,
+	dst_capacity: usize,
+) -> i32 {
+	unsafe {
+		quercus_render_preview_f32_or_fd(
+			project,
+			viewer,
+			track,
+			time,
+			width,
+			height,
+			force_pq,
+			dst,
+			dst_capacity,
+			std::ptr::null_mut(),
+		)
+	}
+}
+
+/// Like quercus_render_preview_f32, optionally transferring a one-use Linux
+/// Vulkan RGBA32F OPAQUE_FD image in GENERAL layout from EXTERNAL. On success
+/// info[6] is fd + 1 (caller owns fd, dst untouched), or zero (dst filled).
+/// First 32 bytes are device and driver UUIDs, info[4] is dedicated allocation
+/// size and info[5] is the memory type. Same device and driver only.
+///
+/// # Safety
+/// Same requirements as quercus_render_preview_f32. info must be null or
+/// writable for seven u64 values without aliasing dst.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_preview_f32_or_fd(
+	project: *const ProjectHandle,
+	viewer: u64,
+	track: u64,
+	time: QuercusRational,
+	width: i32,
+	height: i32,
+	force_pq: bool,
+	dst: *mut f32,
+	dst_capacity: usize,
+	info: *mut u64,
+) -> i32 {
+	if !info.is_null() {
+		unsafe { info.write_bytes(0, 7) };
+	}
+	use quercus_core::colormath::{OutputColorSpec, WorkingColorSpace, working_to_display_target};
+	use quercus_render::eval;
+	let (Some(handle), Some(viewer)) = (unsafe { project.as_ref() }, NodeId::from_identity(viewer))
+	else {
+		return -1;
+	};
+	if dst.is_null() || width <= 0 || height <= 0 || time.den <= 0 || time.num < 0 {
+		return -1;
+	}
+	let Some(count) = (width as usize)
+		.checked_mul(height as usize)
+		.and_then(|v| v.checked_mul(4))
+	else {
+		return -1;
+	};
+	if count > dst_capacity || count > (i32::MAX as usize) / 4 {
+		return -1;
+	}
+	let project = handle.project();
+	let time = time.to_native();
+	let working = quercus_core::color::pipeline_working_space();
+	let render = || {
+		if track == crate::node::quercus_node_id_invalid() {
+			render_viewer_texture(project, viewer, time, width, height)
+		} else {
+			let track = NodeId::from_identity(track).ok_or("invalid track")?;
+			eval::render_graph_track_frame(project, viewer, track, time, (width, height))
+				.map_err(|e| e.to_string())
+		}
+	};
+	let (texture, hdr) = eval::preview_light(render);
+	let Ok(texture) = texture else {
+		return -1;
+	};
+	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
+	// The compatibility ABI needs one host copy even for a GPU viewer.
+	// Transform before that copy, retaining the source until readback succeeds.
+	if let Some(display) = preview_gpu::display_texture(&texture, working, pq)
+		&& let quercus_core::texture::Texture::Gpu { ctx, token, .. } = &display
+		&& let Some(gpu) = ctx
+			.as_any()
+			.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
+	{
+		#[cfg(target_os = "linux")]
+		if !info.is_null()
+			&& display.size() == (width, height)
+			&& gpu.export_gl_memory(*token).is_ok()
+		{
+			use std::os::fd::IntoRawFd;
+			// SAFETY: display is a fresh, unshared transform destination. It
+			// must never be used again after initiating ownership transfer.
+			if let Ok((fd, metadata)) = unsafe { gpu.release_display_fd(*token) } {
+				unsafe {
+					info.copy_from_nonoverlapping(metadata.as_ptr(), 6);
+					info.add(6).write(fd.into_raw_fd() as u64 + 1);
+				}
+				return i32::from(pq);
+			}
+			// A failed handoff may have released display. Convert the retained
+			// working texture instead, without re-running any plugin.
+		} else {
+			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+				return i32::from(pq);
+			}
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+				return i32::from(pq);
+			}
+		}
+	}
+	// Consume the CPU texture instead of cloning a complete frame. The
+	// GPU path still needs one download. Neither buffer escapes this call.
+	let mut frame = match texture {
+		quercus_core::texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
+		other => match other.to_frame() {
+			Ok(frame) => frame,
+			Err(_) => return -1,
+		},
+	};
+	let mut scratch;
+	let pixels = if let Some(samples) = preview_samples(&mut frame, width, height) {
+		samples
+	} else {
+		let Ok(packed) = frame_to_f32_samples(&frame, width, height) else {
+			return -1;
+		};
+		scratch = packed;
+		scratch.as_mut_slice()
+	};
+	let target = if pq {
+		for pixel in pixels.chunks_exact_mut(4) {
+			for c in &mut pixel[..3] {
+				*c *= eval::PREVIEW_WHITE;
+			}
+		}
+		OutputColorSpec::from_settings("bt2020", "pq")
+	} else {
+		OutputColorSpec::from_settings("srgb", "srgb")
+	};
+	working_to_display_target(pixels, working, target);
+	if pixels.len() != count {
+		return -1;
+	}
+	unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, count) };
+	i32::from(pq)
+}
+
 /// Render a sequence or video-footage viewer to an F32 RGBA texture.
 ///
 /// Shared by the F32 frame grab and the GPU display-transform frame grab.
@@ -408,13 +588,10 @@ fn render_viewer_texture(
 			} else if let Some(footage) = entry.behavior.as_any().and_then(|behavior| {
 				behavior.downcast_ref::<quercus_node::footage::FootageBehavior>()
 			}) {
-				let stream = footage
-					.streams
-					.iter()
-					.find(|stream| stream.is_video)
-					.map(|stream| stream.index)
+				let (path, stream) = footage
+					.video_media(true)
 					.ok_or("footage has no video stream")?;
-				Viewer::Footage(footage.filename.clone(), stream)
+				Viewer::Footage(path, stream)
 			} else {
 				return Err("viewer is neither a sequence nor video footage".into());
 			}
@@ -459,6 +636,29 @@ pub(crate) fn render_frame_f32_data(
 	frame_to_f32_samples(&frame, width, height)
 }
 
+/// Borrow a tightly packed, aligned RGBA frame for the display transform.
+/// Other layouts keep the existing row-copy path.
+fn preview_samples(
+	frame: &mut quercus_core::texture::Frame,
+	width: i32,
+	height: i32,
+) -> Option<&mut [f32]> {
+	if frame.width != width
+		|| frame.height != height
+		|| frame.format != PixelFormat::F32
+		|| frame.channels != 4
+		|| frame.data.len() != frame.allocated_size()
+	{
+		return None;
+	}
+	// SAFETY: all bit patterns are valid f32, and the exclusive frame borrow
+	// covers the entire slice. Reject a non-aligned allocation or trailing bytes.
+	let ([], values, []) = (unsafe { frame.data.align_to_mut::<f32>() }) else {
+		return None;
+	};
+	Some(values)
+}
+
 /// Copy a core CPU frame into tight F32 RGBA samples.
 fn frame_to_f32_samples(
 	frame: &quercus_core::texture::Frame,
@@ -466,7 +666,10 @@ fn frame_to_f32_samples(
 	height: i32,
 ) -> Result<Vec<f32>, String> {
 	let params = frame.video_params();
-	if params.width != width || params.height != height || params.format != PixelFormat::F32 as i32
+	if params.width != width
+		|| params.height != height
+		|| params.format != PixelFormat::F32 as i32
+		|| frame.channels != 4
 	{
 		return Err("render returned an unexpected pixel format".into());
 	}
@@ -556,24 +759,7 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 					.as_any()
 					.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
 				{
-					use quercus_core::backend::{
-						PACK_TRANSFER_GAMMA22, PACK_TRANSFER_HLG, PACK_TRANSFER_PQ,
-						PACK_TRANSFER_SRGB, PackParams,
-					};
-					let params = PackParams {
-						matrix: quercus_core::colormath::rgb_to_rgb_matrix(
-							quercus_core::colormath::PRIMARIES_AP1,
-							spec.gamut.primaries(),
-						),
-						transfer: match spec.transfer {
-							quercus_core::colormath::OutputTransfer::Srgb => PACK_TRANSFER_SRGB,
-							quercus_core::colormath::OutputTransfer::Gamma22 => {
-								PACK_TRANSFER_GAMMA22
-							}
-							quercus_core::colormath::OutputTransfer::Pq => PACK_TRANSFER_PQ,
-							quercus_core::colormath::OutputTransfer::Hlg => PACK_TRANSFER_HLG,
-						},
-					};
+					let params = quercus_render::eval::display::pack_params(spec);
 					if let Ok(frame) = gpu.pack_output_cpu(*token, width, height, 8, &params) {
 						let tight = width as usize * 4;
 						let row = frame.linesize_bytes().max(tight);
@@ -592,18 +778,15 @@ pub unsafe extern "C" fn quercus_render_frame_rgba8_display(
 	}
 
 	// Fallback: CPU readback + the reference row-wise display transform.
-	let Ok(frame) = texture.to_frame() else {
+	let Ok(mut frame) = texture.to_frame() else {
 		return -1;
 	};
-	let Ok(mut samples) = frame_to_f32_samples(&frame, width, height) else {
+	if frame.width != width || frame.height != height {
 		return -1;
-	};
-	quercus_core::colormath::working_to_display_target(&mut samples, working, spec);
+	}
 	let out = unsafe { std::slice::from_raw_parts_mut(dst, needed) };
-	for (dst_px, px) in out.chunks_exact_mut(4).zip(samples.chunks_exact(4)) {
-		for c in 0..4 {
-			dst_px[c] = (px[c].clamp(0.0, 1.0) * 255.0).round() as u8;
-		}
+	if quercus_render::eval::display::write_rgba8(&mut frame, working, spec, out).is_err() {
+		return -1;
 	}
 	needed as i32
 }
@@ -700,6 +883,30 @@ pub extern "C" fn quercus_render_disk_cache_prune() -> i64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn preview_transform_borrows_only_matching_tight_rgba() {
+		let mut frame = quercus_core::texture::Frame::dummy();
+		frame.width = 3;
+		frame.height = 2;
+		frame.channels = 4;
+		assert!(frame.allocate());
+		let addr = frame.data.as_ptr();
+		let values = preview_samples(&mut frame, 3, 2).unwrap();
+		assert_eq!(values.as_ptr().cast::<u8>(), addr);
+		assert_eq!(values.len(), 24);
+		values[23] = 0.75;
+		assert_eq!(frame_to_f32_samples(&frame, 3, 2).unwrap()[23], 0.75);
+		assert!(preview_samples(&mut frame, 2, 3).is_none());
+		frame.data.pop();
+		assert!(preview_samples(&mut frame, 3, 2).is_none());
+		for channels in [3, 5] {
+			frame.channels = channels;
+			assert!(frame.allocate());
+			assert!(preview_samples(&mut frame, 3, 2).is_none());
+			assert!(frame_to_f32_samples(&frame, 3, 2).is_err());
+		}
+	}
 
 	#[test]
 	fn disk_cache_clear_purges_live_ofx_instances() {
@@ -863,4 +1070,20 @@ mod tests {
 		let size = quercus_render_disk_cache_size();
 		assert!(size >= -1);
 	}
+}
+
+/// Start the render/decode thread pipeline with a dedicated OFX rendering
+/// process. Discovery and UI calls remain local. Shutdown the manager after
+/// all external renders finish, before unloading plugins.
+/// # Safety
+/// Supply a readable UTF-8 absolute path to a trusted quercus-worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_render_manager_init_ofx_worker(
+	worker: *const u8,
+	worker_len: usize,
+) -> bool {
+	let Some(path) = (unsafe { crate::codec::str_arg(worker, worker_len) }) else {
+		return false;
+	};
+	quercus_render::manager::RenderManager::init_with_ofx_worker(std::path::Path::new(path)).is_ok()
 }

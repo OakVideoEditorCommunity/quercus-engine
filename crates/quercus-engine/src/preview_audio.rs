@@ -197,6 +197,7 @@ fn preview_media(footage: &FootageBehavior) -> Option<(String, i32)> {
 		.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))?;
 	let use_proxy = configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
 	if use_proxy
+		&& footage.routing.is_none()
 		&& footage.proxy_enabled
 		&& proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
 			== proxymanager::ProxyState::Ready
@@ -231,8 +232,8 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// node yields an empty vector). Only audio track lists are walked; when any
 /// audio track has `solo == true`, only unmuted soloed tracks contribute,
 /// otherwise all unmuted audio tracks contribute (`muted` always takes
-/// precedence over `solo`). Clips outside the range and its DSP preroll
-/// and clips whose footage cannot be resolved are skipped. Each surviving clip
+/// precedence over `solo`). Disabled clips, clips outside the range and its DSP
+/// preroll, and clips whose footage cannot be resolved are skipped. Each surviving clip
 /// carries its timeline in/out, media in point, gain/pan/fades and audio
 /// effects, with the preview media chosen by [`preview_media`].
 ///
@@ -243,6 +244,16 @@ fn footage_of(project: &Project, clip: NodeId) -> Option<&FootageBehavior> {
 /// contribute at least one overlapping clip and carry at least one enabled
 /// track-level audio effect.
 fn audio_montage(
+	project: &Project,
+	sequence: NodeId,
+	range: TimeRange,
+) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
+	quercus_render::ticket::sequence_mix(&project.graph, sequence, range, |id, span| {
+		direct_audio(project, id, span)
+	})
+}
+
+fn direct_audio(
 	project: &Project,
 	sequence: NodeId,
 	range: TimeRange,
@@ -279,7 +290,7 @@ fn audio_montage(
 			};
 			let in_time = clip.core.in_();
 			let out_time = clip.core.out();
-			if out_time <= decode_start || in_time >= range.out() {
+			if !clip.core.enabled || out_time <= decode_start || in_time >= range.out() {
 				continue;
 			}
 			let Some(footage) = footage_of(project, *block_id) else {
@@ -306,8 +317,11 @@ fn audio_montage(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
+				routing: footage.routing.clone(),
 				audio_effects: audio.effects,
 			});
 		}
@@ -377,8 +391,11 @@ fn render_audio_with_clamp(
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						nested_clock: None,
+						fade_span: None,
 						gain_keyframes: audio.gain_keyframes,
 						effects: Vec::new(),
+						routing: footage.routing.clone(),
 						audio_effects: audio.effects,
 					}],
 					Vec::new(),
@@ -555,8 +572,11 @@ pub(crate) fn render_clip_audio(
 				pan: audio.pan,
 				fade_in: audio.fade_in,
 				fade_out: audio.fade_out,
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: audio.gain_keyframes,
 				effects: Vec::new(),
+				routing: footage.routing.clone(),
 				audio_effects: audio.effects,
 			}],
 			bus_effects: Vec::new(),

@@ -54,7 +54,7 @@ fn create_wires_inherited_and_own_inputs() {
 		.iter()
 		.any(|(k, v)| k == "vieweronly" && v == &NodeValue::Boolean(true)));
 	let valign = core.get_input(VERTICAL_ALIGNMENT_INPUT).unwrap();
-	assert_ne!(valign.flags & crate::input::flags::HIDDEN, 0);
+	assert_eq!(valign.flags & crate::input::flags::HIDDEN, 0);
 	assert_ne!(valign.flags & crate::input::flags::NOT_CONNECTABLE, 0);
 	assert_ne!(valign.flags & crate::input::flags::NOT_KEYFRAMABLE, 0);
 	let use_args = core.get_input(USE_ARGS_INPUT).unwrap();
@@ -868,8 +868,8 @@ fn font_color_tints_the_raster_premultiplied() {
 	let handle = texture_handle(&value);
 	crate::nodes::textbackend::set_text_backends(None, None);
 	assert_cpu_texture(handle);
-	// The white coverage scales per channel, alpha included.
-	assert_eq!(pixel_of(handle, 8, 8), [1.0, 0.0, 0.0, 0.5]);
+	// Half-transparent red must be premultiplied before the outline pass.
+	assert_eq!(pixel_of(handle, 8, 8), [0.5, 0.0, 0.0, 0.5]);
 	assert_eq!(pixel_of(handle, 0, 0), [0.0, 0.0, 0.0, 0.0]);
 }
 

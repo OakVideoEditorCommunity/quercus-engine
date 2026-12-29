@@ -124,7 +124,8 @@ pub unsafe extern "C" fn quercus_timeline_split_preserving_links(
 		};
 		refs.push(r);
 	}
-	let times = vec![point; refs.len()];
+	// The command applies each cut time to every block.
+	let times = vec![point];
 	push(
 		quercus_timeline::undosplit::BlockSplitPreservingLinksCommand::new(refs, times)
 			.to_command(),
@@ -398,16 +399,14 @@ pub unsafe extern "C" fn quercus_timeline_block_trim(
 	let (Some(track), Some(block)) = (node_ref(project, track), node_ref(project, block)) else {
 		return false;
 	};
-	push(
-		quercus_timeline::undopointer::BlockTrimCommand::new(
-			track,
-			block,
-			new_length.to_native(),
-			mode,
-		)
-		.to_command(),
-		"Trim Block",
-	)
+	let mut cmd = quercus_timeline::undopointer::BlockTrimCommand::new(
+		track,
+		block,
+		new_length.to_native(),
+		mode,
+	);
+	cmd.prepare();
+	push(cmd.to_command(), "Trim Block")
 }
 
 /// Places `block` onto track `track_index` of `timeline` at `in_`, as one
@@ -710,6 +709,44 @@ mod tests {
 
 			crate::node::quercus_project_release(project);
 			assert!(quercus_undo::global::clear().is_ok());
+		}
+	}
+
+	#[test]
+	fn block_trim_moves_the_shared_edge_and_round_trips() {
+		use quercus_core::Rational;
+		use quercus_timeline::util::{block_in, block_length};
+		let _guard = crate::node::UNDO_SERIAL
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		unsafe {
+			let (project, _, track, first) = project_with_clip();
+			assert!(quercus_timeline_block_split(
+				project,
+				first,
+				QuercusRational { num: 1, den: 1 }
+			));
+			let next = crate::node::quercus_track_block_at(project, track, 1);
+			let check = |edge| {
+				let right = node_ref(project, next).unwrap();
+				assert_eq!(block_length(&node_ref(project, first).unwrap()), edge);
+				assert_eq!(block_in(&right), edge);
+				assert_eq!(block_length(&right), Rational::new(2, 1) - edge);
+			};
+			assert!(quercus_timeline_block_trim(
+				project,
+				track,
+				first,
+				QuercusRational { num: 3, den: 2 },
+				QUERCUS_TIMELINE_TRIM_OUT
+			));
+			check(Rational::new(3, 2));
+			assert!(crate::node::quercus_undo_undo());
+			check(Rational::new(1, 1));
+			assert!(crate::node::quercus_undo_redo());
+			check(Rational::new(3, 2));
+			crate::node::quercus_project_release(project);
+			quercus_undo::global::clear().unwrap();
 		}
 	}
 

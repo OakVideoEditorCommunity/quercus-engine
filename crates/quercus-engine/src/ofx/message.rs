@@ -352,3 +352,15 @@ mod tests {
 		);
 	}
 }
+
+/// Opt in before scanning, on the thread that runs the editor event loop.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_dialog_bind() -> bool {
+	quercus_ofx_plugin::suites::dialog::bind()
+}
+
+/// Delivers one pending plug-in dialog on the registered UI thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_ofx_dialog_pump() -> bool {
+	std::panic::catch_unwind(quercus_ofx_plugin::suites::dialog::pump).unwrap_or(false)
+}

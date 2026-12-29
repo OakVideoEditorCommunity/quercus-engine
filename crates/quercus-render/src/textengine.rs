@@ -68,6 +68,8 @@
 //! `Format_Grayscale8` coverage buffer (channel count 1) and the
 //! `Format_RGBA8888_Premultiplied` buffer (channel count 4).
 
+#[cfg(test)]
+use quercus_node::nodes::textbackend::set_text_backends;
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
@@ -76,8 +78,8 @@ use cosmic_text::{
 	Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use quercus_node::nodes::textbackend::{
-	set_text_backends, TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget,
-	TextRenderTransform,
+	TextLayoutMode, TextLayoutRequest, TextLayoutSize, TextRenderTarget, TextRenderTransform,
+	TitleAnimation, set_animated_text_backends,
 };
 
 /// Fallback font size in points (the text nodes' `font_size_in` default).
@@ -149,7 +151,7 @@ fn lock_system() -> MutexGuard<'static, TextSystem> {
 pub fn install() {
 	static INSTALL: Once = Once::new();
 	INSTALL.call_once(|| {
-		set_text_backends(Some(measure), Some(render));
+		set_animated_text_backends(measure, render, render_title);
 	});
 }
 
@@ -207,6 +209,41 @@ pub(crate) fn render_aligned(
 	target: TextRenderTarget,
 	align: Option<Align>,
 ) {
+	paint_text(
+		req,
+		transform,
+		target,
+		align,
+		TitleAnimation {
+			alignment: 0,
+			motion: quercus_captions::Motion::Still,
+			progress: 1.,
+		},
+	)
+}
+
+fn render_title(
+	req: &TextLayoutRequest,
+	transform: &TextRenderTransform,
+	target: TextRenderTarget,
+	animation: TitleAnimation,
+) {
+	let align = match animation.alignment {
+		1 => Align::Center,
+		2 => Align::Right,
+		_ => Align::Left,
+	};
+	paint_text(req, transform, target, Some(align), animation)
+}
+
+fn paint_text(
+	req: &TextLayoutRequest,
+	transform: &TextRenderTransform,
+	target: TextRenderTarget,
+	align: Option<Align>,
+	animation: TitleAnimation,
+) {
+	use quercus_captions::Motion;
 	let TextRenderTarget {
 		data,
 		width,
@@ -238,10 +275,37 @@ pub(crate) fn render_aligned(
 		font_system,
 		swash_cache,
 	} = &mut *sys;
-	let offset_x = transform.draw_offset_x * scale;
+	// Shape the whole title once. Reveal/highlight use logical cluster order
+	// across wrapped lines, keeping ligatures and combining marks together.
+	let TitleAnimation {
+		motion, progress, ..
+	} = animation;
+	let mut clusters = Vec::new();
+	if matches!(motion, Motion::Reveal | Motion::Highlight) {
+		for run in buffer.layout_runs() {
+			clusters.extend(run.glyphs.iter().map(|glyph| (run.line_i, glyph.start)));
+		}
+		clusters.sort_unstable();
+		clusters.dedup();
+	}
+	let active = (clusters.len() as f64 * progress) as usize;
+	let shift = if motion == Motion::Slide {
+		width as f64 * 0.2 * (1. - progress)
+	} else {
+		0.
+	};
+	let offset_x = transform.draw_offset_x * scale + shift;
 	for run in buffer.layout_runs() {
 		let offset_y = (run.line_y as f64 + transform.draw_offset_y) * scale;
 		for glyph in run.glyphs {
+			let current = if clusters.is_empty() {
+				None
+			} else {
+				clusters.binary_search(&(run.line_i, glyph.start)).ok()
+			};
+			if motion == Motion::Reveal && current.is_some_and(|i| i >= active) {
+				continue;
+			}
 			let physical = glyph.physical((offset_x as f32, offset_y as f32), scale as f32);
 			// The raster extends about one em around the glyph origin in
 			// both axes; skip the glyphs that cannot touch the clip rect
@@ -267,6 +331,18 @@ pub(crate) fn render_aligned(
 				{
 					return;
 				}
+				let color = match motion {
+					Motion::Fade => Color::rgba(
+						color.r(),
+						color.g(),
+						color.b(),
+						(f64::from(color.a()) * progress).round() as u8,
+					),
+					Motion::Highlight if current == Some(active) => {
+						Color::rgba(255, 200, 32, color.a())
+					}
+					_ => color,
+				};
 				blend(data, linesize_bytes, channel_count, x, y, color);
 			});
 		}

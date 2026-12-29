@@ -30,63 +30,52 @@ pub fn move_clip_with_links(
 	new_in_ts: i64,
 	linked: &[NodeId],
 ) -> Result<(), String> {
-	// The dragged clip's old in point frames the shared frame delta.
-	let old_in_ts = {
+	// Only the pointer delta is frame-quantized. Rounding each individual
+	// start destroys sub-frame offsets on a vertical move and skews A/V sync.
+	let moves = {
 		let g = lock(p);
-		let tb = clip_track(&g.graph, clip)
-			.and_then(|t| track_behavior(&g.graph, t))
+		let source =
+			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?;
+		let tb = track_behavior(&g.graph, source)
 			.and_then(|t| t.track_list)
 			.and_then(|l| track_list_behavior(&g.graph, l))
 			.and_then(|l| l.sequence)
 			.and_then(|s| sequence_time_base(&g.graph, s))
 			.ok_or_else(|| "the clip's sequence has no valid frame rate".to_string())?;
-		let (in_r, _, _) =
-			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
-		rational_to_ts(in_r, tb)
-	};
-	// The linked clips' current in points (each stays on its own track;
-	// only its in point follows the shared delta). A linked clip that is
-	// off any track (e.g. ripple-removed) is left in place instead of
-	// failing the whole move.
-	let mut linked_ins: Vec<(NodeId, i64, NodeId)> = Vec::new();
-	let mut seen = std::collections::HashSet::new();
-	for &other in linked {
-		if other == clip || !seen.insert(other) {
-			continue;
-		}
-		let (other_in_ts, track) = {
-			let g = lock(p);
+		let start = clip_range(&g.graph, clip)
+			.ok_or_else(|| "the node is not a clip".to_string())?
+			.0;
+		let mut group = vec![(clip, dest_track.unwrap_or(source), start)];
+		let mut seen = std::collections::HashSet::from([clip]);
+		for &other in linked {
+			if !seen.insert(other) {
+				continue;
+			}
 			let Some(track) = clip_track(&g.graph, other) else {
 				continue;
 			};
-			let tb = track_behavior(&g.graph, track)
+			let rate = track_behavior(&g.graph, track)
 				.and_then(|t| t.track_list)
 				.and_then(|l| track_list_behavior(&g.graph, l))
 				.and_then(|l| l.sequence)
-				.and_then(|s| sequence_time_base(&g.graph, s))
-				.ok_or_else(|| "a linked clip's sequence has no valid frame rate".to_string())?;
-			let (in_r, _, _) = clip_range(&g.graph, other)
-				.ok_or_else(|| "a linked node is not a clip".to_string())?;
-			(rational_to_ts(in_r, tb), track)
-		};
-		linked_ins.push((other, other_in_ts, track));
-	}
-	// Group-aware clamp: the shared delta may not push ANY clip of the
-	// group below frame 0 (per-clip clamping would silently de-sync the
-	// group).
-	let min_in = linked_ins
-		.iter()
-		.map(|(_, ts, _)| *ts)
-		.fold(old_in_ts, i64::min);
-	let delta = (new_in_ts - old_in_ts).max(-min_in);
-	let new_in_ts = old_in_ts + delta;
-
-	let dragged_track = match dest_track {
-		Some(track) => track,
-		None => {
-			let g = lock(p);
-			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?
+				.and_then(|s| sequence_time_base(&g.graph, s));
+			if rate != Some(tb) {
+				return Err("incompatible linked sequence timebase".into());
+			}
+			let point = clip_range(&g.graph, other)
+				.ok_or_else(|| "a linked node is not a clip".to_string())?
+				.0;
+			group.push((other, track, point));
 		}
+		let frames = new_in_ts
+			.max(0)
+			.checked_sub(rational_to_ts(start, tb))
+			.ok_or_else(|| "move delta overflow".to_string())?;
+		let earliest = group.iter().map(|(_, _, point)| *point).min().unwrap();
+		let delta = ts_to_rational(frames, tb).max(Rational::new(0, 1) - earliest);
+		group
+			.into_iter()
+			.map(move |(id, lane, point)| (id, lane, point + delta))
 	};
 	// Destructive placement must never see another moving clip at its old
 	// position. Detach the whole group first, then re-home and place it.
@@ -94,13 +83,9 @@ pub fn move_clip_with_links(
 	let mut gaps = Vec::new();
 	let mut rehomes = Vec::new();
 	let mut places = Vec::new();
-	let moves = std::iter::once((clip, dragged_track, new_in_ts)).chain(
-		linked_ins
-			.into_iter()
-			.map(|(other, other_in_ts, track)| (other, track, other_in_ts + delta)),
-	);
-	for (node, track, in_ts) in moves {
-		let mut commands = move_clip_to_track_commands(p, node, track, in_ts)?.into_iter();
+	for (node, track, point) in moves {
+		let mut commands =
+			move_clip_to_track_commands(p, node, track, MovePosition::Exact(point))?.into_iter();
 		gaps.push(commands.next().expect("move gap command"));
 		rehomes.push(commands.next().expect("move re-home command"));
 		places.push(commands.next().expect("move place command"));
@@ -205,24 +190,44 @@ pub fn delete_clip(p: &ProjectRef, clip: NodeId) -> Result<(), String> {
 
 /// Removes one tracked clip and ripples its owning track over the clip range.
 ///
-/// This delegates trimming, removal and tail movement to
-/// `TrackRippleRemoveAreaCommand`, wrapped as one "Ripple Delete Clip" undo
-/// entry. Other tracks are not visited. The clip must have both an owning
-/// track and a readable clip range; otherwise an error is returned.
+/// Removing a block from the track list leaves the absolute in-points of
+/// subsequent blocks intact. Shift those blocks by the exact duration, keeping
+/// intervening gaps and source offsets. Undo restores their original times.
 pub fn ripple_delete_clip(p: &ProjectRef, clip: NodeId) -> Result<(), String> {
-	let (track, range) = {
+	let (track, range, tail) = {
 		let g = lock(p);
 		let track =
 			clip_track(&g.graph, clip).ok_or_else(|| "the clip is not on a track".to_string())?;
 		let (in_r, out_r, _) =
 			clip_range(&g.graph, clip).ok_or_else(|| "the node is not a clip".to_string())?;
-		(track, TimeRange::new(in_r, out_r))
+		let blocks = &track_behavior(&g.graph, track)
+			.ok_or("missing track")?
+			.blocks;
+		let index = blocks
+			.iter()
+			.position(|&id| id == clip)
+			.ok_or("missing clip")?;
+		(
+			track,
+			TimeRange::new(in_r, out_r),
+			blocks[index + 1..].to_vec(),
+		)
 	};
-	push(
+	let mut commands = vec![
 		quercus_timeline::undoripple::TrackRippleRemoveAreaCommand::new(node_ref(p, track), range)
 			.to_command(),
-		"Ripple Delete Clip",
-	)
+	];
+	for id in tail {
+		let block = node_ref(p, id);
+		let old = block_in(&block);
+		let new = old - range.length();
+		let restore = block.clone();
+		commands.push(quercus_undo::undocommand::UndoCommand::from_closures(
+			move || block_set_in(&block, new),
+			move || block_set_in(&restore, old),
+		));
+	}
+	push_multi(commands, "Ripple Delete Clip")
 }
 
 /// Adds a zero-length marker at `time` as one undoable "Add Marker" entry.
@@ -318,14 +323,33 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 // Clipboard (Cut / Copy / Paste)
 // ---------------------------------------------------------------------------
 
+/// An owned multicam snapshot, including the selected angle and source edges.
+#[derive(Clone)]
+pub(crate) struct ClipboardMulticam {
+	pub(crate) state: quercus_node::node::NodeCore,
+	pub(crate) inputs: Vec<(NodeId, String, i32)>,
+}
+
+impl std::fmt::Debug for ClipboardMulticam {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ClipboardMulticam").field("inputs", &self.inputs).finish_non_exhaustive()
+	}
+}
+
 /// One clip captured in the clipboard (Cut/Copy). Everything needed to
 /// re-place it on a timeline is here; effect snapshots stay in the session.
 #[derive(Clone, Debug)]
 pub struct ClipboardClip {
+	pub(crate) state: quercus_node::block::BlockCore,
+	pub(crate) time_base: (i64, i64),
+	copied_time_base: (i64, i64),
+	pub(crate) label: String,
+	pub(crate) color: i32,
 	pub(crate) original: NodeId,
 	pub(crate) links: Vec<NodeId>,
 	pub(crate) effects: Vec<crate::effect::CopiedEffect>,
-	/// The footage node the clip decodes.
+	pub(crate) multicam: Option<ClipboardMulticam>,
+	/// The footage, generator or original multicam node feeding the clip.
 	pub footage: NodeId,
 	/// Track type the clip was on.
 	pub kind: TrackType,
@@ -342,19 +366,66 @@ pub struct ClipboardClip {
 	pub speed: f64,
 }
 
-/// Captures footage-backed clips into owned, time-ordered clipboard entries.
+// The integer summary must not advertise a positive subframe span as empty.
+// Placement still uses the exact range and checks the destination edges.
+fn clipboard_length_ts(length: Rational, tb: (i64, i64)) -> i64 {
+	rational_to_ts(length, tb).max(i64::from(length > Rational::new(0, 1)))
+}
+
+impl ClipboardClip {
+	// Keep exact times unless a caller edited the frame fields after copying.
+	pub(super) fn start(&self) -> Rational {
+		if self.time_base == self.copied_time_base
+			&& self.start_ts == rational_to_ts(self.state.in_(), self.time_base)
+		{
+			self.state.in_()
+		} else {
+			ts_to_rational(self.start_ts, self.time_base)
+		}
+	}
+
+	pub(super) fn duration(&self) -> Rational {
+		if self.time_base == self.copied_time_base
+			&& self.length_ts == clipboard_length_ts(self.state.length(), self.time_base)
+		{
+			self.state.length()
+		} else {
+			ts_to_rational(self.length_ts, self.time_base)
+		}
+	}
+}
+
+/// Captures footage-, generator- and multicam-backed clips into owned,
+/// time-ordered clipboard entries.
 ///
-/// Nodes without upstream footage, a readable clip range, an owning track or
-/// a track list are skipped. Frame timestamps are derived from each source
-/// sequence's timebase, falling back to 1/25 when that timebase is unavailable.
-/// The returned entries are sorted by `start_ts`; no graph mutation or undo
-/// entry is produced. Cut is implemented by callers as copy followed by delete.
+/// Nodes without a supported source, a readable clip range, an owning track or
+/// a track list are skipped. Frame timestamps are derived from
+/// each source sequence's timebase, falling back to 1/25 when that timebase is
+/// unavailable. The returned entries are sorted by exact start time; no graph mutation
+/// or undo entry is produced. Cut is implemented by callers as copy followed by
+/// delete.
 pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 	let g = lock(p);
 	let mut out = Vec::new();
 	for &clip in clips {
-		let Some(footage) = crate::effect::chain_source(&g.graph, clip)
-			.filter(|&id| super::footage_behavior(&g.graph, id).is_some())
+		let is_multicam = |id| {
+			g.graph.get(id).is_some_and(|entry| {
+				entry.behavior.as_any().is_some_and(|behavior| {
+					behavior.is::<quercus_node::nodes::multicamnode::MultiCamNode>()
+				})
+			})
+		};
+		let Some(footage) = crate::effect::media_source(&g.graph, clip)
+			.filter(|&id| {
+				super::footage_behavior(&g.graph, id).is_some()
+					|| is_multicam(id)
+					|| g.graph.get(id).is_some_and(|entry| {
+						entry
+							.behavior
+							.categories()
+							.contains(&quercus_node::node::Category::Generator)
+					})
+			})
 			.or_else(|| {
 				if crate::effect::chain(&g.graph, clip).is_empty() {
 					find_input_footage(&g.graph, clip)
@@ -365,6 +436,15 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 		else {
 			continue;
 		};
+		let multicam = is_multicam(footage).then(|| {
+			let entry = g.graph.get(footage).unwrap();
+			let mut state = entry.core.clone();
+			state.links.clear();
+			ClipboardMulticam {
+				state,
+				inputs: g.graph.input_connections(footage),
+			}
+		});
 		let Some((in_r, out_r, media_in)) = clip_range(&g.graph, clip) else {
 			continue;
 		};
@@ -377,34 +457,38 @@ pub fn copy_clips(p: &ProjectRef, clips: &[NodeId]) -> Vec<ClipboardClip> {
 		let Some(list) = t.track_list.and_then(|l| track_list_behavior(&g.graph, l)) else {
 			continue;
 		};
-		let (tb_num, tb_den) = {
-			// Frame timestamps are stored rationally; the clipboard keeps
-			// the sequence timebase for exactness.
-			let seq = list.sequence.and_then(|s| sequence_time_base(&g.graph, s));
-			seq.unwrap_or((1, 25))
+		let time_base = list
+			.sequence
+			.and_then(|s| sequence_time_base(&g.graph, s))
+			.unwrap_or((1, 25));
+		let Some(source) = clip_behavior(&g.graph, clip) else {
+			continue;
 		};
-		let to_ts = |r: Rational| {
-			(r.numerator() * tb_den)
-				.checked_div(r.denominator() * tb_num)
-				.unwrap_or(0)
-		};
-		let speed = clip_behavior(&g.graph, clip)
-			.map(|c| c.core.speed)
-			.unwrap_or(1.0);
+		let mut state = source.core.clone();
+		state.track = None;
+		state.links.clear();
+		let speed = state.speed;
+		let node = &g.graph.get(clip).unwrap().core;
 		out.push(ClipboardClip {
+			state,
+			time_base,
+			copied_time_base: time_base,
+			label: node.label.clone(),
+			color: node.override_color,
 			original: clip,
 			links: g.graph.links_of(clip),
 			effects: crate::effect::snapshot_chain(&g.graph, clip),
+			multicam,
 			footage,
 			kind: list.kind,
 			track_index: t.index.max(0) as usize,
-			media_in_ts: to_ts(media_in),
-			start_ts: to_ts(in_r),
-			length_ts: to_ts(out_r - in_r),
+			media_in_ts: rational_to_ts(media_in, time_base),
+			start_ts: rational_to_ts(in_r, time_base),
+			length_ts: clipboard_length_ts(out_r - in_r, time_base),
 			speed,
 		});
 	}
-	out.sort_by_key(|c| c.start_ts);
+	out.sort_by_key(|c| c.state.in_());
 	out
 }
 
@@ -432,24 +516,23 @@ pub fn paste_clips(
 
 /// Enables or disables every supplied block as one undoable batch.
 ///
-/// Missing nodes, non-block nodes and blocks already in the requested state
-/// are skipped. Each remaining block captures its own previous flag for undo;
-/// an empty or fully unchanged input therefore produces no undo entry.
+/// Skip missing nodes, non-blocks and unchanged blocks. An explicit disable
+/// overrides an automatic AFV mute even when the block is already silent.
+/// Undo restores both flags.
 pub fn set_blocks_enabled(p: &ProjectRef, blocks: &[NodeId], enabled: bool) -> Result<(), String> {
 	let mut children = Vec::new();
 	for &b in blocks {
-		let old = {
-			let g = lock(p);
-			match block_core_of(&g.graph, b) {
-				Some(core) if core.enabled != enabled => core.enabled,
-				_ => continue,
-			}
-		};
-		let (r1, r2) = (node_ref(p, b), node_ref(p, b));
-		children.push(quercus_undo::undocommand::UndoCommand::from_closures(
-			move || quercus_timeline::util::block_set_enabled(&r1, enabled),
-			move || quercus_timeline::util::block_set_enabled(&r2, old),
-		));
+		if block_core_of(&lock(p).graph, b)
+			.is_some_and(|core| core.enabled != enabled || core.afv_muted)
+		{
+			children.push(
+				quercus_timeline::undogeneral::BlockEnableDisableCommand::new(
+					node_ref(p, b),
+					enabled,
+				)
+				.to_command(),
+			);
+		}
 	}
 	push_multi(
 		children,

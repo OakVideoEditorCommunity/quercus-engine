@@ -2,6 +2,7 @@
  * handles before touching pixels. Mixed converts Byte to Short. */
 static int depthBytes(const char *depth)
 {
+    if (!strcmp(depth,kOfxBitDepthFloat)) return 4;
     return !strcmp(depth,kOfxBitDepthByte) ? 1 : 2;
 }
 
@@ -49,7 +50,13 @@ static OfxStatus depthEntry(const char *src, const char *dst, const char *action
         unsigned char *s=(unsigned char *)a.data+y*a.stride;
         unsigned char *d=(unsigned char *)b.data+y*b.stride;
         if (!mixed) memcpy(d,s,b.stride);
-        else for(int i=0;i<a.stride;i++) d[2*i]=d[2*i+1]=s[i];
+        else if (!strcmp(src,kOfxBitDepthFloat)) {
+            for(int i=0;i<b.stride;i++) {
+                float v;
+                memcpy(&v, s + 4*i, sizeof(v));
+                d[i] = v <= 0 ? 0 : v >= 1 ? 255 : (unsigned char)(v * 255 + 0.5f);
+            }
+        } else for(int i=0;i<a.stride;i++) d[2*i]=d[2*i+1]=s[i];
     }
     if (a.image) g_imageEffectSuite->clipReleaseImage(a.image);
     if (b.image) g_imageEffectSuite->clipReleaseImage(b.image);
@@ -64,3 +71,4 @@ DEPTH_PLUGIN(bytefx,kOfxBitDepthByte,kOfxBitDepthByte);
 DEPTH_PLUGIN(shortfx,kOfxBitDepthShort,kOfxBitDepthShort);
 DEPTH_PLUGIN(halffx,kOfxBitDepthHalf,kOfxBitDepthHalf);
 DEPTH_PLUGIN(mixedfx,kOfxBitDepthByte,kOfxBitDepthShort);
+DEPTH_PLUGIN(reversefx,kOfxBitDepthFloat,kOfxBitDepthByte);

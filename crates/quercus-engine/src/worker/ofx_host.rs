@@ -51,6 +51,7 @@ use std::thread;
 use quercus_core::PixelFormat;
 use quercus_core::frame::VideoParamsPod;
 use quercus_core::texture::{Frame, Texture};
+use quercus_render::ofxhost::{ofx_f32_rgba_layout, validate_ofx_frame};
 use quercus_render::eval::{self, JobSpec, PluginJobRequest};
 use quercus_render::ipc::{
 	FrameSlotPool, HandshakeMsg, OfxJobMsg, OfxResultMsg, PluginProgressMsg, SharedMemoryRegion,
@@ -189,6 +190,10 @@ fn spawn_stdin_reader() -> mpsc::Receiver<String> {
 /// The attached pools. The `SharedMemoryRegion`s must outlive the pools
 /// (the pool views point into the mappings).
 struct HostPools {
+	// Each mapping owns at most one UHD scratch raster in each direction.
+	// No plugin can observe reuse while it still holds a frame reference.
+	input_cache: std::cell::Cell<Option<Arc<Frame>>>,
+	output_cache: std::cell::Cell<Vec<u8>>,
 	_input_region: SharedMemoryRegion,
 	input: FrameSlotPool,
 	_output_region: SharedMemoryRegion,
@@ -248,6 +253,8 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 	}
 
 	Ok(HostPools {
+		input_cache: Default::default(),
+		output_cache: Default::default(),
 		_input_region: input_region,
 		input,
 		_output_region: output_region,
@@ -255,20 +262,24 @@ fn attach_pools(msg: &serde_json::Value) -> Result<HostPools, String> {
 	})
 }
 
+const MAX_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
+
 /// Consume one input frame from the slot pool (the producer is the main process).
 ///
-/// `pool` is the input pool and `slot` the slot index the job announced. The slot
+/// `pools.input` is the input pool and `slot` the slot index the job announced. The slot
 /// must be at the head of the ready ring: a mismatch releases the popped slot and
-/// fails. The metadata is validated (positive width/height, non-negative data
-/// size), the pixels are copied out as F32 RGBA, the shm slot is released and a
-/// [`Frame`] carrying those params and bytes is returned.
+/// fails. The metadata must describe tightly packed F32 RGBA with positive
+/// dimensions and an exact payload length no larger than the slot. The pixels are
+/// copied out, the shm slot is released and a [`Frame`] carrying those params and
+/// bytes is returned.
 ///
 /// # Errors
 ///
 /// `"input slot missing"` when nothing is ready, an error naming both slot indices
-/// on a mismatch, and an invalid-metadata error for a bad geometry; the consumed
-/// slot is released on the error paths.
-fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
+/// on a mismatch, and an invalid-metadata or oversized-frame error for a bad
+/// layout; the consumed slot is released on the error paths.
+fn read_input_frame(pools: &HostPools, slot: u32) -> Result<Arc<Frame>, String> {
+	let pool = &pools.input;
 	let mut consumed = 0u32;
 	// SAFETY: consumer side of the SPSC protocol, single-threaded host.
 	if !unsafe { pool.consume(&mut consumed) } {
@@ -285,15 +296,41 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	// SAFETY: `slot` was just consumed; the meta POD is initialized by the
 	// producer before publish.
 	let meta = unsafe { *pool.meta_const(slot) };
-	if meta.width <= 0 || meta.height <= 0 || meta.data_size < 0 {
+	let len = match ofx_f32_rgba_layout(
+		meta.width,
+		meta.height,
+		meta.format,
+		meta.channel_count,
+		meta.linesize,
+		meta.data_size,
+	) {
+		Ok(len) => len,
+		Err(err) => {
+			unsafe {
+				pool.release(slot);
+			}
+			return Err(format!("input frame has invalid metadata: {err}"));
+		}
+	};
+	if len > pool.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);
 		}
-		return Err("input frame has invalid metadata".to_string());
+		return Err(format!(
+			"input frame is {len} bytes, larger than the input slot ({})",
+			pool.slot_data_bytes()
+		));
 	}
-	let len = (meta.data_size as usize).min(pool.slot_data_bytes());
-	// SAFETY: `len` is within the slot block.
-	let data = unsafe { slice::from_raw_parts(pool.slot_data_const(slot), len).to_vec() };
+	// SAFETY: the validated `len` is within the slot block.
+	let bytes = unsafe { slice::from_raw_parts(pool.slot_data_const(slot), len) };
+	let mut data = pools
+		.input_cache
+		.take()
+		.and_then(|previous| Arc::try_unwrap(previous).ok())
+		.map(|frame| frame.data)
+		.unwrap_or_default();
+	data.clear();
+	data.extend_from_slice(bytes);
 	unsafe {
 		pool.release(slot);
 	}
@@ -306,6 +343,10 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 	pod.format = PixelFormat::F32 as i32;
 	frame.set_video_params(pod);
 	frame.data = data;
+	let frame = Arc::new(frame);
+	if frame.data.capacity() <= MAX_SCRATCH_BYTES {
+		pools.input_cache.set(Some(Arc::clone(&frame)));
+	}
 	Ok(frame)
 }
 
@@ -323,12 +364,12 @@ fn read_input_frame(pool: &FrameSlotPool, slot: u32) -> Result<Frame, String> {
 /// the ring rejects the publish; the acquired slot is released on every one of
 /// those paths.
 fn write_output_frame(pool: &FrameSlotPool, frame: &Frame) -> Result<i32, String> {
+	let bytes = validate_ofx_frame(frame)?;
 	let mut slot = 0u32;
 	// SAFETY: producer side of the SPSC protocol, single-threaded host.
 	if !unsafe { pool.acquire(&mut slot) } {
 		return Err("output pool is full".to_string());
 	}
-	let bytes = frame.data.len();
 	if bytes > pool.slot_data_bytes() {
 		unsafe {
 			pool.release(slot);
@@ -397,9 +438,9 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 	let mut inputs = Vec::with_capacity(job.inputs.len());
 	let mut temporal_inputs = Vec::new();
 	for input in &job.inputs {
-		match read_input_frame(&pools.input, input.slot) {
+		match read_input_frame(pools, input.slot) {
 			Ok(frame) => {
-				let texture = Texture::wrap_frame(frame);
+				let texture = Texture::Cpu(frame);
 				if let Some(time) = input.time {
 					temporal_inputs.push((input.name.clone(), time, texture));
 				} else {
@@ -410,8 +451,8 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 		}
 	}
 	let src = match job.src_slot {
-		Some(slot) => match read_input_frame(&pools.input, slot) {
-			Ok(frame) => Texture::wrap_frame(frame),
+		Some(slot) => match read_input_frame(pools, slot) {
+			Ok(frame) => Texture::Cpu(frame),
 			Err(err) => return fail(err),
 		},
 		None => {
@@ -511,21 +552,36 @@ fn handle_job(msg: serde_json::Value, pools: &HostPools) -> serde_json::Value {
 			.collect(),
 		project: job.project,
 	};
-	match executor(&PluginJobRequest { spec: &spec, src }) {
-		Ok(texture) => match texture.to_frame() {
-			Ok(frame) => match write_output_frame(&pools.output, &frame) {
-				Ok(slot) => OfxResultMsg {
-					job: job.job,
-					slot,
-					error: String::new(),
-				}
-				.to_json(),
-				Err(err) => fail(err),
-			},
-			Err(err) => fail(format!("plugin output readback failed: {err:?}")),
+	let rendered =
+		quercus_ofx_plugin::host::with_readback_storage(pools.output_cache.take(), || {
+			executor(&PluginJobRequest { spec: &spec, src })
+		});
+	let texture = match rendered {
+		Ok(texture) => texture,
+		Err(err) => return fail(format!("plugin render failed: {err:?}")),
+	};
+	let frame = match texture {
+		Texture::Cpu(frame) => frame,
+		other => match other.to_frame() {
+			Ok(frame) => std::sync::Arc::new(frame),
+			Err(err) => return fail(format!("plugin output readback failed: {err:?}")),
 		},
-		Err(err) => fail(format!("plugin render failed: {err:?}")),
+	};
+	let slot = match write_output_frame(&pools.output, &frame) {
+		Ok(slot) => slot,
+		Err(err) => return fail(err),
+	};
+	if let Ok(frame) = Arc::try_unwrap(frame) {
+		if frame.data.capacity() <= MAX_SCRATCH_BYTES {
+			pools.output_cache.set(frame.data);
+		}
 	}
+	OfxResultMsg {
+		job: job.job,
+		slot,
+		error: String::new(),
+	}
+	.to_json()
 }
 
 /// Test-only crash hooks (deterministic crash/restart acceptance tests).

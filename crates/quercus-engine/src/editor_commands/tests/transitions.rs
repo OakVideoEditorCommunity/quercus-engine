@@ -126,11 +126,11 @@ pub(crate) fn default_transition_covers_both_ends_of_a_lone_clip() {
 	let _ = std::fs::remove_file(&media);
 }
 
-/// 编辑 → 设为默认转场: one transition per contiguous seam around the
-/// selection — the single seam here, built once even though both clips
-/// are selected — wired onto both clips as ONE undo row.
+/// 编辑 → 设为默认转场: the shared contiguous seam is built once even
+/// though both clips are selected, and the selection's free head and tail
+/// are covered too, all as ONE undo row.
 #[test]
-pub(crate) fn default_transition_covers_the_selected_seams() {
+pub(crate) fn default_transition_covers_selected_seams_and_free_ends() {
 	let _g = test_lock();
 	quercus_undo::global::clear().unwrap();
 	let media = std::env::temp_dir().join(format!(
@@ -143,8 +143,8 @@ pub(crate) fn default_transition_covers_the_selected_seams() {
 	let before = quercus_undo::global::count().unwrap();
 	let created = add_default_transition(&project, seq, &[a, b], half).expect("add transition");
 	assert_eq!(
-		created, 1,
-		"both clips name the same seam; it is built once"
+		created, 3,
+		"the shared seam is built once and both free ends are covered"
 	);
 	assert_eq!(
 		quercus_undo::global::count().unwrap(),
@@ -159,10 +159,10 @@ pub(crate) fn default_transition_covers_the_selected_seams() {
 			.unwrap_or_default();
 		assert_eq!(
 			blocks.len(),
-			3,
-			"the transition joins the track: {blocks:?}"
+			5,
+			"the seam and both free-end transitions join the track: {blocks:?}"
 		);
-		let t = blocks[1];
+		let (head, t, tail) = (blocks[0], blocks[2], blocks[4]);
 		let seam = ts_to_rational(10, tb);
 		let core = block_core_of(&g.graph, t).expect("transition core");
 		assert_eq!(
@@ -196,40 +196,33 @@ pub(crate) fn default_transition_covers_the_selected_seams() {
 		// The wedges the widget paints: the earlier clip's tail is the
 		// transition's in_offset, the later clip's head its out_offset.
 		let widths = clip_transition_widths(&g.graph, track);
+		let edge = half + half;
 		assert_eq!(
 			widths.get(&a),
-			Some(&(None, Some(half))),
-			"the head clip's tail wedge"
+			Some(&(Some(edge), Some(half))),
+			"the first clip has head and seam wedges"
 		);
 		assert_eq!(
 			widths.get(&b),
-			Some(&(Some(half), None)),
-			"the tail clip's head wedge"
+			Some(&(Some(half), Some(edge))),
+			"the last clip has seam and tail wedges"
 		);
 		assert_eq!(transition_of_clip(&g.graph, b, true), Some(t));
 		assert_eq!(transition_of_clip(&g.graph, a, false), Some(t));
-		assert_eq!(
-			transition_of_clip(&g.graph, a, true),
-			None,
-			"the first clip has nothing before it"
-		);
-		assert_eq!(
-			transition_of_clip(&g.graph, b, false),
-			None,
-			"the last clip has nothing after it"
-		);
+		assert_eq!(transition_of_clip(&g.graph, a, true), Some(head));
+		assert_eq!(transition_of_clip(&g.graph, b, false), Some(tail));
 		t
 	};
 
 	let post = snapshot(&project, seq);
 	cycle_assert(&project, seq, &post, "add default transition");
 
-	// The seam carries a transition now: nothing left to build, and the
-	// refused batch leaves no empty undo row behind.
+	// Every seam and free edge carries a transition now: nothing is left
+	// to build, and the refused batch leaves no empty undo row behind.
 	let rows = quercus_undo::global::count().unwrap();
 	assert!(
 		add_default_transition(&project, seq, &[a, b], half).is_err(),
-		"a seam that already carries a transition is skipped"
+		"seams and edges that already carry transitions are skipped"
 	);
 	assert_eq!(quercus_undo::global::count().unwrap(), rows);
 	{
@@ -258,7 +251,7 @@ pub(crate) fn transition_length_drag_moves_one_wedge_and_keeps_the_seam() {
 	));
 	quercus_codec::testmedia::write_test_clip(&media, 64, 64, 10, 10).expect("generate");
 	let (project, seq, _track, a, b, tb, half) = two_touching_clips(&media);
-	add_default_transition(&project, seq, &[a, b], half).expect("add transition");
+	add_transition_at_seam(&project, a, b, half).expect("add transition");
 
 	let frame = ts_to_rational(1, tb);
 	let seam = ts_to_rational(10, tb);

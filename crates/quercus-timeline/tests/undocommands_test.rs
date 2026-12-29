@@ -773,6 +773,26 @@ fn track_list_ripple_tool_append_gap_creates_a_gap() {
 // undopointer.rs
 // ---------------------------------------------------------------------------
 
+#[test]
+fn block_trim_prepares_on_first_boxed_redo() {
+	let project = make_project();
+	let (_, list) = sequence_and_list(&project);
+	let track = TimelineAddTrackCommand::run_immediately(list);
+	let t = |n| Rational::new(n, 1);
+	let clip = add_clip(&track, t(0), t(5));
+	let gap = add_gap(&track, t(5), t(10));
+	let mut trim =
+		BlockTrimCommand::new(track, clip.clone(), t(3), MovementMode::TrimOut).to_command();
+	for _ in 0..2 {
+		trim.redo_now();
+		assert_eq!(span_of(&clip), Some((t(0), t(3))));
+		assert_eq!(span_of(&gap), Some((t(3), t(10))));
+		trim.undo_now();
+		assert_eq!(span_of(&clip), Some((t(0), t(5))));
+		assert_eq!(span_of(&gap), Some((t(5), t(10))));
+	}
+}
+
 /// `BlockTrimCommand` shortens a clip and lengthens its adjacent gap so
 /// the rest of the track keeps its position; undo restores both.
 ///
@@ -1079,6 +1099,50 @@ fn track_slide_resizes_adjacent_blocks() {
 	);
 	assert_eq!(clip_media_in(&previous), Rational::new(0, 1));
 	assert_eq!(clip_media_in(&next), Rational::new(0, 1));
+}
+
+#[test]
+fn track_slide_retimed_neighbors_round_trip() {
+	let project = make_project();
+	let (_, list) = sequence_and_list(&project);
+	let track = TimelineAddTrackCommand::run_immediately(list);
+	let t = |n| Rational::new(n, 1);
+	let left = add_clip(&track, t(0), t(10));
+	let center = add_clip(&track, t(10), t(20));
+	let right = add_clip(&track, t(20), t(30));
+	for block in [&left, &right] {
+		let mut p = project.lock().unwrap();
+		let core = &mut p
+			.graph
+			.get_mut(block.id)
+			.unwrap()
+			.behavior
+			.as_any_mut()
+			.unwrap()
+			.downcast_mut::<ClipBlockBehavior>()
+			.unwrap()
+			.core;
+		core.reversed = block.id == left.id;
+		core.speed = 2.;
+		core.media_in = t(10);
+	}
+	let mut slide = TrackSlideCommand::new(
+		track,
+		vec![center],
+		Some(left.clone()),
+		Some(right.clone()),
+		t(2),
+	);
+	slide.prepare();
+	for _ in 0..2 {
+		slide.redo();
+		assert_eq!((clip_media_in(&left), clip_media_in(&right)), (t(8), t(14)));
+		slide.undo();
+		assert_eq!(
+			(clip_media_in(&left), clip_media_in(&right)),
+			(t(10), t(10))
+		);
+	}
 }
 
 /// `TrackSlideCommand` removes the out adjacent when the movement exactly

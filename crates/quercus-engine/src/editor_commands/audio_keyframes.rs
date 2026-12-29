@@ -97,6 +97,33 @@ fn resolve_target(
 	}
 }
 
+impl AudioKeyframeTarget {
+	/// A valid static effect may have no stored track yet.
+	fn track<'a>(&self, clip: &'a ClipBlockBehavior) -> Option<&'a KeyframeTrack> {
+		match self {
+			Self::BaseGain => Some(&clip.core.audio_gain_keyframes),
+			Self::Effect { index, input_id } => clip
+				.core
+				.audio_effects
+				.get(*index)?
+				.keyframe_track(input_id),
+		}
+	}
+}
+
+/// Borrow the stored, time-ordered keys without creating a track or evaluating
+/// the effect. Disabled effects retain their keys, just like enabled effects.
+pub(crate) fn clip_audio_keyframes<'a>(
+	graph: &'a Graph,
+	clip: NodeId,
+	effect_index: Option<usize>,
+	input_id: &str,
+) -> Option<&'a [Keyframe]> {
+	let clip = clip_behavior(graph, clip)?;
+	let (target, _) = resolve_target(clip, effect_index, input_id).ok()?;
+	Some(target.track(clip).map_or(&[], KeyframeTrack::keys))
+}
+
 /// Validates a scalar keyframe value against `bounds` (`(min, max)`) and checks
 /// that all four Bezier handle coordinates are finite.
 fn validate_value_and_handles(
@@ -199,13 +226,7 @@ pub fn upsert_clip_audio_keyframe(
 				.ok_or_else(|| "audio keyframe: the node is not a clip".to_string())?;
 			let (target, bounds) = resolve_target(clip_node, effect_index, input_id)?;
 			validate_value_and_handles(input_id, value, bounds, bezier_in, bezier_out)?;
-			let old = match &target {
-				AudioKeyframeTarget::BaseGain => Some(clip_node.core.audio_gain_keyframes.clone()),
-				AudioKeyframeTarget::Effect { index, input_id } => clip_node.core.audio_effects
-					[*index]
-					.keyframe_track(input_id)
-					.cloned(),
-			};
+			let old = target.track(clip_node).cloned();
 			let mut new = old.clone().unwrap_or_default();
 			new.set_key(Keyframe {
 				time,
@@ -811,6 +832,49 @@ mod tests {
 		let gain = AUDIO_GAIN_INPUT;
 		let vol = AUDIO_VOLUME_INPUT;
 		let pan = AUDIO_PAN_INPUT;
+
+		// Both successful and failed snapshots must leave clean state and observers alone.
+		unsafe {
+			use crate::editor_params::*;
+			let read = |session, index, id: &[u8]| {
+				quercus_editor_clip_audio_keyframes_snapshot(
+					session,
+					clip.identity(),
+					index,
+					id.as_ptr(),
+					id.len(),
+				)
+				.cast::<EditorParamHandle>()
+			};
+			let session = session_ptr.cast_const().cast();
+			assert!(read(ptr::null(), -1, gain.as_bytes()).is_null());
+			assert!(read(session, -2, gain.as_bytes()).is_null());
+			assert!(read(session, i32::MIN, gain.as_bytes()).is_null());
+			assert!(read(session, -1, &invalid_utf8).is_null());
+			assert!(
+				quercus_editor_clip_audio_keyframes_snapshot(
+					session,
+					clip.identity(),
+					-1,
+					ptr::null(),
+					0,
+				)
+				.is_null()
+			);
+			for (index, input, count) in [(-1, gain, 1), (0, vol, 0), (1, pan, 0)] {
+				let snapshot = read(session, index, input.as_bytes());
+				assert!(!snapshot.is_null());
+				assert_eq!(quercus_editor_params_count(snapshot), 1);
+				assert_eq!(quercus_editor_params_revision(snapshot), baseline_revision);
+				let mut param = QuercusParam::default();
+				assert!(quercus_editor_params_at(snapshot, 0, &mut param));
+				assert_eq!(param.value_type, 2);
+				assert_eq!(param.track_count, 1);
+				assert_eq!(quercus_editor_params_keyframe_count(snapshot, 0, -1), count);
+				quercus_editor_params_release(snapshot);
+			}
+		}
+		assert_unchanged("audio keyframe snapshots");
 
 		// Null session.
 		assert!(!unsafe {

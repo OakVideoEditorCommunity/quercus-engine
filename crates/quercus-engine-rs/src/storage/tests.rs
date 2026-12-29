@@ -51,6 +51,11 @@ fn library_on_empty_database() {
 	// the Windows form root-relative, failing is_absolute).
 	let uri = format!("quercusdb+sqlite://{path}");
 	assert_eq!(library_projects(&uri).expect("list"), vec![]);
+	assert_eq!(library_list_json(&uri).expect("batch list"), "[]");
+	assert!(library_details_json(&uri, "unknown").is_err());
+	close_sqlite_copy(&uri).unwrap();
+	close_sqlite_copy(&uri).unwrap();
+	assert!(close_sqlite_copy("file:///tmp/test").is_err());
 	assert!(library_delete(&uri, "no-such-uuid").is_err());
 	assert!(library_rename(&uri, "no-such-uuid", "x").is_err());
 	let _ = std::fs::remove_file(&path);
@@ -119,6 +124,12 @@ fn library_lifecycle_and_live_session() {
 	assert_eq!(row.clip_count, 1);
 	assert_eq!(row.footage_count, 1);
 	assert!(row.duration_ms >= 2_000);
+	let details = library_details_json(library.uri(), &uuid).expect("project details");
+	assert_eq!(
+		serde_json::from_str::<serde_json::Value>(&details).unwrap(),
+		serde_json::json!({"modified_at":row.modified_at, "duration_ms":row.duration_ms,
+            "clip_count":1, "track_count":4, "footage_count":1})
+	);
 	assert!(row.created_at > 0 && row.modified_at > 0);
 
 	library.rename(&uuid, "Renamed").expect("rename");

@@ -210,7 +210,15 @@ impl Drop for CudaStream {
 
 /// Device-memory operations needed by the OFX CUDA image backing.
 pub(crate) trait CudaMemory: Send + Sync {
+	#[cfg(target_os = "linux")]
+	fn stage_device(&self, _gpu: &quercus_core::backend::GpuContext, _token: u64) -> bool {
+		false
+	}
 	fn device_ptr(&self) -> u64;
+	/// SAFETY: dst must remain writable for len bytes until this call returns.
+	unsafe fn copy_to_host(&self, _dst: *mut u8, _len: usize) -> bool {
+		false
+	}
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>>;
 }
 
@@ -274,6 +282,51 @@ unsafe impl Send for CudaBuffer {}
 unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
+	/// Import a sanitized, tightly packed raster into a private CUDA allocation.
+	/// The plugin can retain the input until render completion without holding
+	/// a Vulkan resource or the external-transfer lock.
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	pub(crate) fn from_gpu(
+		gpu: &quercus_core::backend::GpuContext,
+		token: u64,
+		size: usize,
+	) -> Option<Arc<dyn CudaMemory>> {
+		let runtime = shared_runtime()?;
+		let api = runtime.api.external.as_ref()?;
+		let _guard = CudaActionContext::from_runtime(&runtime).ok()?;
+		let mut ptr = 0;
+		if unsafe { (runtime.api.mem_alloc)(&mut ptr, size) } != 0 {
+			return None;
+		}
+		let memory = Arc::new(Self {
+			runtime: runtime.clone(),
+			ptr,
+			size,
+		});
+		// SAFETY: transfer verifies device identity and synchronizes the
+		// bounded copy before unmapping. No mapping escapes the callback.
+		unsafe {
+			gpu.read_external_rgba(token, |fd, allocation, uuid, bytes| {
+				size == bytes
+					&& api.transfer(
+						&runtime.api,
+						runtime.device,
+						ptr,
+						true,
+						fd,
+						allocation,
+						uuid,
+						bytes,
+					)
+			})?;
+		}
+		Some(memory)
+	}
+
 	/// Allocates and zeroes device memory without staging through a CPU buffer.
 	pub(crate) fn zeroed(size: usize, stream: Option<*mut c_void>) -> Result<Arc<dyn CudaMemory>> {
 		#[cfg(test)]
@@ -382,14 +435,77 @@ impl CudaBuffer {
 	}
 }
 
+thread_local! {
+	static READBACK: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Offer an owned, previously published raster for one synchronous job.
+/// Only the first CUDA download consumes it. Other threads and nested jobs
+/// cannot reuse it, and unwinding restores the previous scope.
+pub fn with_readback_storage<T>(storage: Vec<u8>, run: impl FnOnce() -> T) -> T {
+	struct Reset(Vec<u8>);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			READBACK.set(std::mem::take(&mut self.0));
+		}
+	}
+	let _reset = Reset(READBACK.replace(storage));
+	run()
+}
+
 impl CudaMemory for CudaBuffer {
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	fn stage_device(&self, gpu: &quercus_core::backend::GpuContext, token: u64) -> bool {
+		let Some(api) = &self.runtime.api.external else {
+			return false;
+		};
+		let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) else {
+			return false;
+		};
+		// SAFETY: write checks the device UUID and buffer size, copies the complete
+		// raster, then synchronizes and releases the mapping before returning.
+		unsafe {
+			gpu.stage_external_rgba(token, |fd, size, uuid, bytes| {
+				bytes == self.size
+					&& api.transfer(
+						&self.runtime.api,
+						self.runtime.device,
+						self.ptr,
+						false,
+						fd,
+						size,
+						uuid,
+						bytes,
+					)
+			})
+			.is_some()
+		}
+	}
+
+	unsafe fn copy_to_host(&self, dst: *mut u8, len: usize) -> bool {
+		if len != self.size {
+			return false;
+		}
+		let Ok(_guard) = CudaActionContext::from_runtime(&self.runtime) else {
+			return false;
+		};
+		// The render stream is synchronized before this blocking copy.
+		unsafe { (self.runtime.api.memcpy_dtoh)(dst.cast(), self.ptr, len) == 0 }
+	}
+
 	fn device_ptr(&self) -> u64 {
 		self.ptr
 	}
 
 	fn download(&self, stream: Option<*mut c_void>) -> Result<Vec<u8>> {
 		let _guard = CudaActionContext::from_runtime(&self.runtime)?;
-		let mut bytes = vec![0_u8; self.size];
+		// Both copy paths overwrite every byte before returning success.
+		let mut bytes = READBACK.take();
+		bytes.resize(self.size, 0);
 		let status = if let Some(raw_stream) = stream {
 			let copy = self.runtime.api.memcpy_dtoh_async.ok_or_else(|| {
 				Error::Failed("CUDA asynchronous device-to-host copy is unavailable".into())
@@ -456,4 +572,20 @@ pub(crate) fn device_label() -> Option<String> {
 		.ok()?
 		.to_string_lossy();
 	Some(format!("available on {name} (driver API {version})"))
+}
+
+#[test]
+fn readback_storage_is_consumed_once_and_restored_on_unwind() {
+	with_readback_storage(vec![1], || {
+		let failure = std::panic::catch_unwind(|| {
+			with_readback_storage(vec![2], || {
+				assert_eq!(READBACK.take(), [2]);
+				assert!(READBACK.take().is_empty());
+				panic!("aborted render");
+			})
+		});
+		assert!(failure.is_err());
+		assert_eq!(READBACK.take(), [1]);
+	});
+	assert!(READBACK.take().is_empty());
 }

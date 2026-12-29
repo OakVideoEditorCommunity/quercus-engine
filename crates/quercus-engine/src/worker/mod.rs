@@ -1481,7 +1481,9 @@ fn render_f32_into(
 						// wire format is a CPU shm slot, so this is the explicit
 						// readback boundary of the process backend.
 						let frame = match rendered {
-							Ok(texture::Texture::Cpu(frame)) => Some(frame),
+							Ok(texture::Texture::Cpu(frame)) => {
+								Some(std::sync::Arc::unwrap_or_clone(frame))
+							}
 							Ok(texture @ texture::Texture::Gpu { .. }) => {
 								match texture.to_frame() {
 									Ok(frame) => Some(frame),
@@ -1533,7 +1535,7 @@ fn render_f32_into(
 		let rendered = eval::render_montage_frame(time, params, (w, h), PixelFormat::F32)
 			.map_err(|e| format!("montage render: {e}"))?;
 		let frame = match rendered {
-			texture::Texture::Cpu(frame) => frame,
+			texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
 			texture @ texture::Texture::Gpu { .. } => texture
 				.to_frame()
 				.map_err(|e| format!("montage readback: {e}"))?,
@@ -1567,7 +1569,7 @@ fn render_f32_into(
 		// M2: decode stays CPU for now (M5 makes it GPU); an imported GPU
 		// texture would still have to cross into the shm slot here.
 		let frame = match &decoded {
-			texture::Texture::Cpu(frame) => frame.clone(),
+			texture::Texture::Cpu(frame) => (**frame).clone(),
 			gpu @ texture::Texture::Gpu { .. } => gpu
 				.to_frame()
 				.map_err(|e| format!("decode readback: {e}"))?,

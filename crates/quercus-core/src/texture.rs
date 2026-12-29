@@ -1011,8 +1011,9 @@ pub enum Texture {
 	/// Imported hardware-decode YUV frame (M5); resolved to `Gpu` by the
 	/// footage path before consumers run.
 	Planar(PlanarTexture),
-	/// CPU-frame wrapper (uploaded lazily by the backend).
-	Cpu(Frame),
+	/// Immutable CPU raster shared across graph branches and OFX input slots.
+	/// Use Arc::make_mut for edits so readers retain their original pixels.
+	Cpu(Arc<Frame>),
 }
 
 impl std::fmt::Debug for Texture {
@@ -1068,7 +1069,7 @@ impl Texture {
 			Texture::Gpu {
 				timestamp: current, ..
 			} => *current = timestamp,
-			Texture::Cpu(frame) => frame.timestamp = timestamp,
+			Texture::Cpu(frame) => Arc::make_mut(frame).timestamp = timestamp,
 			Texture::Planar(_) => {}
 		}
 		self
@@ -1077,7 +1078,7 @@ impl Texture {
 	/// A dummy/empty texture (C++ `Texture::dummy` semantics): reads as
 	/// transparent black, never uploaded.
 	pub fn dummy() -> Self {
-		Texture::Cpu(Frame::dummy())
+		Texture::wrap_frame(Frame::dummy())
 	}
 
 	/// True for dummy textures.
@@ -1094,7 +1095,7 @@ impl Texture {
 	/// the backend on first use; [`Texture::size`]/[`Texture::format`] report
 	/// the frame's own values.
 	pub fn wrap_frame(frame: Frame) -> Self {
-		Texture::Cpu(frame)
+		Texture::Cpu(Arc::new(frame))
 	}
 
 	/// Wrap an imported hardware YUV frame (M5) as [`Texture::Planar`].
@@ -1127,7 +1128,7 @@ impl Texture {
 	/// (YUV→RGB) through the footage path first.
 	pub fn to_frame(&self) -> Result<Frame> {
 		match self {
-			Texture::Cpu(f) => Ok(f.clone()),
+			Texture::Cpu(f) => Ok((**f).clone()),
 			Texture::Gpu {
 				token,
 				ctx,

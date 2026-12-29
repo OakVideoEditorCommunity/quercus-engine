@@ -354,6 +354,52 @@ pub(crate) fn create_footage_clip(
 	length: Rational,
 ) -> NodeId {
 	let label = footage_display_name(g, footage);
+	// image2 advertises a single nominal frame. Image pipes generally
+	// report zero duration. Neither is a timed animation or cover art.
+	let still_extent = footage_behavior(g, footage).and_then(|f| {
+		let v = f.video_params(0)?;
+		let ext = std::path::Path::new(&f.filename)
+			.extension()?
+			.to_str()?
+			.to_ascii_lowercase();
+		let duration = f.video_length();
+		(f.audio_stream_count() == 0
+			&& v.width > 0
+			&& v.height > 0
+			&& (duration.numerator() == 0
+				|| (duration.numerator() > 0
+					&& v.frame_rate.numerator() > 0
+					&& duration.numerator() as i128 * v.frame_rate.numerator() as i128
+						== duration.denominator() as i128 * v.frame_rate.denominator() as i128))
+			&& matches!(
+				ext.as_str(),
+				"png"
+					| "jpg"
+					| "jpeg"
+					| "jpe"
+					| "jfif"
+					| "bmp"
+					| "tif"
+					| "tiff"
+					| "webp"
+					| "gif"
+					| "tga"
+					| "exr"
+					| "hdr"
+					| "dpx"
+					| "jp2"
+					| "jxl"
+					| "avif"
+					| "heif"
+					| "heic"
+					| "ppm"
+					| "pgm"
+					| "pbm"
+					| "psd"
+					| "svg"
+			))
+		.then_some((v.width, v.height))
+	});
 	let (core, behavior) = quercus_node::block::clip_create();
 	let id = g.add_node(core, behavior);
 	if let Some(entry) = g.get_mut(id) {
@@ -364,6 +410,7 @@ pub(crate) fn create_footage_clip(
 			.as_any_mut()
 			.and_then(|a| a.downcast_mut::<ClipBlockBehavior>())
 		{
+			c.core.still_extent = still_extent;
 			c.core.media_in = media_in;
 			c.core.set_length_and_media_out(length);
 		}

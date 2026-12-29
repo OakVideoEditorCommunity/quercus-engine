@@ -27,9 +27,10 @@
 //! [`Command`] = `quercus_undo::undocommand::Command`), so the wrapper is gone.
 
 use quercus_node::graph::NodeEntry;
+use quercus_node::id::NodeId;
 use quercus_undo::undocommand::UndoCommand;
 
-use crate::util::{block_add_to_graph, block_remove_from_graph, NodeRef};
+use crate::util::NodeRef;
 
 /// `quercusnode_command_create_remove_node` — a command that detaches a node
 /// from the project graph on `redo` (the detached entry is owned by this
@@ -40,6 +41,9 @@ struct RemoveNodeCommand {
 	node: NodeRef,
 	/// Arena entry detached on `redo`, owned here until `undo`.
 	entry: Option<NodeEntry>,
+	reservation: std::sync::Arc<()>,
+	inputs: Vec<(NodeId, String, i32)>,
+	outputs: Vec<(NodeId, String, i32)>,
 }
 
 impl RemoveNodeCommand {
@@ -49,7 +53,13 @@ impl RemoveNodeCommand {
 	/// arena entry into the command and `undo` re-inserts it at the original slot,
 	/// preserving node identity. Nothing is detached until `redo`/`redo_now` runs.
 	fn new(node: NodeRef) -> Self {
-		Self { node, entry: None }
+		Self {
+			node,
+			entry: None,
+			reservation: std::sync::Arc::new(()),
+			inputs: Vec::new(),
+			outputs: Vec::new(),
+		}
 	}
 }
 
@@ -57,14 +67,34 @@ impl Command for RemoveNodeCommand {
 	/// `redo`: detach the node from the graph.
 	fn redo(&mut self) {
 		if self.entry.is_none() {
-			self.entry = block_remove_from_graph(&self.node);
+			let mut project = self.node.project.lock().unwrap_or_else(|e| e.into_inner());
+			let graph = &mut project.graph;
+			let id = self.node.id;
+			// Edges live outside NodeEntry. Capture them before detaching,
+			// including the source feeding the clip's buffer.
+			self.inputs = graph.input_connections(id);
+			self.outputs = graph.output_connections(id);
+			self.entry = graph.take_for_undo(id, &self.reservation);
 		}
 	}
 
 	/// `undo`: re-insert the node into the graph at its original slot.
 	fn undo(&mut self) {
-		if let Some(entry) = self.entry.take() {
-			block_add_to_graph(&self.node, Some(entry));
+		if let Some(mut entry) = self.entry.take() {
+			let mut project = self.node.project.lock().unwrap_or_else(|e| e.into_inner());
+			let graph = &mut project.graph;
+			let id = self.node.id;
+			let partners = std::mem::take(&mut entry.core.links);
+			graph.add_entry(entry, id);
+			for partner in partners {
+				graph.link(id, partner);
+			}
+			for (from, input, element) in &self.inputs {
+				let _ = graph.connect(*from, id, input, *element);
+			}
+			for (to, input, element) in &self.outputs {
+				let _ = graph.connect(id, *to, input, *element);
+			}
 		}
 	}
 }

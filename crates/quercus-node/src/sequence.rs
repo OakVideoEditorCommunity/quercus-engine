@@ -38,6 +38,8 @@ pub const TRACK_INPUT_FORMAT: &str = "track_in_%1";
 
 /// Sequence behavior (viewer node).
 pub struct SequenceBehavior {
+	/// Opaque marker and work-area snapshot owned by the editor facade.
+	pub editor_state: String,
 	/// Track list node ids (video then audio, C++ order).
 	pub track_lists: Vec<NodeId>,
 	/// Timeline markers handle (quercustimeline, owned; created lazily by
@@ -64,6 +66,7 @@ impl SequenceBehavior {
 	/// Empty sequence with zero tracks and no parameters.
 	pub fn new() -> Self {
 		SequenceBehavior {
+			editor_state: String::new(),
 			track_lists: Vec::new(),
 			markers: handle::CHandle::null(),
 			workarea: handle::CHandle::null(),
@@ -300,6 +303,7 @@ impl NodeBehavior for SequenceBehavior {
 		// unbound (the facade creates fresh handles on demand), matching
 		// a freshly loaded sequence.
 		Some(Box::new(SequenceBehavior {
+			editor_state: self.editor_state.clone(),
 			track_lists: self.track_lists.clone(),
 			markers: handle::CHandle::null(),
 			workarea: handle::CHandle::null(),
@@ -327,6 +331,9 @@ impl NodeBehavior for SequenceBehavior {
 	/// ```
 	fn save_custom(&self, core: &NodeCore, writer: &mut dyn serializer::XmlWrite) {
 		let _ = core;
+		if !self.editor_state.is_empty() {
+			writer.text_element("editorstate", &self.editor_state);
+		}
 		if !self.track_lists.is_empty() {
 			writer.start_element("tracklists");
 			for t in &self.track_lists {
@@ -381,6 +388,7 @@ impl NodeBehavior for SequenceBehavior {
 		let mut has_audio_params = false;
 		while reader.next_start_element() {
 			match reader.name() {
+				"editorstate" => self.editor_state = reader.read_element_text(),
 				"tracklists" => {
 					while reader.next_start_element() {
 						if reader.name() == "tracklist" {

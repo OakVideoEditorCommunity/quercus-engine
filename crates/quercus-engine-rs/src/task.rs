@@ -68,6 +68,13 @@ unsafe extern "C" {
 		stream_index: i32,
 		samples_per_point: i32,
 	) -> u64;
+	fn quercus_task_waveform_prefix(
+		filename: *const u8,
+		filename_len: usize,
+		stream_index: i32,
+		samples_per_point: i32,
+		max_seconds: i32,
+	) -> u64;
 	fn quercus_task_take_waveform(id: u64) -> *const c_void;
 	fn quercus_task_thumbnail_render(
 		project: *const c_void,
@@ -382,6 +389,25 @@ pub fn extract_waveform(filename: &str, stream_index: i32, samples_per_point: i3
 			filename.len(),
 			stream_index,
 			samples_per_point,
+		)
+	})
+}
+
+/// Starts an asynchronous waveform analysis limited to the first positive
+/// `max_seconds` seconds. Use [`Task::take_waveform`] after successful completion.
+pub fn extract_waveform_prefix(
+	filename: &str,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: i32,
+) -> Option<Task> {
+	Task::new(unsafe {
+		quercus_task_waveform_prefix(
+			filename.as_ptr(),
+			filename.len(),
+			stream_index,
+			samples_per_point,
+			max_seconds,
 		)
 	})
 }

@@ -361,13 +361,21 @@ impl Image {
 		scale: crate::instance::RenderScale,
 		rod: OfxRectD,
 	) {
-		self.props
-			.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
-		self.props.define(
+		Self::set_geometry_props(&self.props, par, scale, rod);
+	}
+
+	pub(crate) fn set_geometry_props(
+		props: &PropertySet,
+		par: f64,
+		scale: crate::instance::RenderScale,
+		rod: OfxRectD,
+	) {
+		props.set_one("OfxImagePropPixelAspectRatio", Value::Double(par));
+		props.define(
 			"OfxImageEffectPropRenderScale",
 			vec![Value::Double(scale.x), Value::Double(scale.y)],
 		);
-		self.props.define(
+		props.define(
 			K_IMAGE_PROP_ROD,
 			[rod.x1, rod.y1, rod.x2, rod.y2]
 				.map(|v| Value::Int(v as i32))
@@ -475,6 +483,52 @@ pub struct CudaImage {
 }
 
 impl CudaImage {
+	/// For GPU graphs, bypass the temporary CPU frame and queue.write_texture copy.
+	pub(crate) fn stage_output(
+		&self,
+		src: &crate::render::Texture,
+		timestamp: quercus_core::Rational,
+	) -> Option<crate::render::Texture> {
+		use crate::render::Texture;
+		let Texture::Gpu { ctx, .. } = src else {
+			return None;
+		};
+		let gpu = ctx
+			.as_any()?
+			.downcast_ref::<quercus_core::backend::GpuContext>()?;
+		let (w, h) = src.size();
+		if self.depth != BitDepth::Float
+			|| self.components != Components::Rgba
+			|| self.bounds.x1 != 0.
+			|| self.bounds.y1 != 0.
+			|| self.bounds.x2 != w as f64
+			|| self.bounds.y2 != h as f64
+			|| w % 16 != 0
+		{
+			return None;
+		}
+		let token = gpu.create_texture(w, h).ok()?;
+		let texture = Texture::gpu(ctx.clone(), token, w, h, quercus_core::PixelFormat::F32)
+			.with_timestamp(timestamp);
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("QUERCUS_OFX_CUDA_STAGE_HOST").is_none()
+			&& self.memory.stage_device(gpu, token)
+		{
+			if std::env::var_os("QUERCUS_OFX_TRACE").is_some() {
+				eprintln!("[ofx] CUDA -> Vulkan device buffer {w}x{h}");
+			}
+			return Some(texture);
+		}
+		gpu.stage_working_pixels(token, |mut view| {
+			// SAFETY: the exclusive mapping stays alive for this synchronous transfer.
+			unsafe {
+				self.memory
+					.copy_to_host(view.as_raw_element_ptr().as_ptr(), view.len())
+			}
+		})
+		.then_some(texture)
+	}
+
 	/// Allocates and zeroes a CUDA image directly in device memory.
 	///
 	/// This output path does not create a temporary CPU image or perform a
@@ -507,6 +561,54 @@ impl CudaImage {
 			components,
 			bounds,
 		})
+	}
+
+	/// Upload a validated full-frame float raster without staging a second CPU image.
+	pub(crate) fn upload_rgba(
+		bytes: &[u8],
+		bounds: OfxRectD,
+		stream: Option<*mut c_void>,
+		cache: Option<&mut Option<Arc<dyn CudaMemory>>>,
+	) -> Result<Self> {
+		let depth = BitDepth::Float;
+		let components = Components::Rgba;
+		let (row_bytes, height) = Image::layout(depth, components, bounds);
+		if bytes.is_empty() || row_bytes.checked_mul(height) != Some(bytes.len()) {
+			return Err(Error::Invalid);
+		}
+		// from_bytes synchronizes the upload before returning, including
+		// when a plugin requests this input from multiple threads.
+		let memory = match cache {
+			Some(Some(memory)) => memory.clone(),
+			slot => {
+				let memory = CudaBuffer::from_bytes(bytes, stream)?;
+				if let Some(slot) = slot {
+					*slot = Some(memory.clone());
+				}
+				memory
+			}
+		};
+		Ok(Self::device_rgba(memory, bounds))
+	}
+
+	pub(crate) fn device_rgba(memory: Arc<dyn CudaMemory>, bounds: OfxRectD) -> Self {
+		let depth = BitDepth::Float;
+		let components = Components::Rgba;
+		let (row_bytes, _) = Image::layout(depth, components, bounds);
+		let props = Image::make_props(
+			depth,
+			components,
+			bounds,
+			row_bytes,
+			memory.device_ptr() as usize as *mut c_void,
+		);
+		Self {
+			props,
+			memory,
+			depth,
+			components,
+			bounds,
+		}
 	}
 
 	/// Uploads an existing CPU image, preserving its negotiated metadata.

@@ -312,3 +312,71 @@ fn explicit_progress_beats_the_layer_sweep() {
 		"explicit progress",
 	);
 }
+
+// Exercise the actual timeline node, not the separate transitionfx filter.
+// Missing sides on a timeline are GPU-cleared transparent-black textures.
+const TIMELINE: &str = "org.olivevideoeditor.Olive.transition";
+
+#[test]
+fn timeline_styles_preserve_f32_endpoints_and_transparency() {
+	if !gpu() {
+		return;
+	}
+	let bright = [1.75, -0.125, 0.125, 1.0];
+	let clear = [0.0; 4];
+	for id in 0..8 {
+		for (from, to) in [(clear, bright), (bright, clear)] {
+			for (progress, want) in [(0.0, from), (1.0, to)] {
+				let mut row = transition_row(from, to);
+				style(&mut row, id);
+				row.insert("progress_in".into(), NodeValue::Float(progress));
+				let frame = eval_node_row(TIMELINE, row, Some((8, 8)), None);
+				for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+					assert_pixel(
+						pixel_at(&frame, x, y),
+						want,
+						&format!("style {id} at {progress}"),
+					);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn timeline_styles_dip_iris_push_zoom() {
+	if !gpu() {
+		return;
+	}
+	let red = [1.75, -0.125, 0.0, 1.0];
+	let green = [0.0, 1.0, 0.0, 1.0];
+	let render = |id, t| {
+		let mut row = transition_row(red, green);
+		style(&mut row, id);
+		row.insert("progress_in".into(), NodeValue::Float(t));
+		eval_node_row(TIMELINE, row, Some((8, 8)), None)
+	};
+	assert_pixel(pixel_at(&render(4, 0.5), 3, 3), [1.; 4], "white midpoint");
+	assert_pixel(
+		pixel_at(&render(4, 0.25), 3, 3),
+		[1.375, 0.4375, 0.5, 1.],
+		"unclamped linear dip",
+	);
+	let iris = render(5, 0.5);
+	assert_pixel(pixel_at(&iris, 3, 3), green, "iris centre");
+	assert_pixel(pixel_at(&iris, 7, 0), red, "iris corner");
+	let push = render(6, 0.5);
+	assert_pixel(pixel_at(&push, 5, 1), red, "push outgoing");
+	assert_pixel(pixel_at(&push, 5, 6), green, "push incoming");
+	// u = 0.0625 maps to 0.1875 with a centred 1.4x zoom.
+	let mut row = transition_row(red, [0.; 4]);
+	row.insert("tex_in".into(), texture_value(gradient_frame_x((8, 8))));
+	style(&mut row, 7);
+	row.insert("progress_in".into(), NodeValue::Float(0.4));
+	let zoom = eval_node_row(TIMELINE, row, Some((8, 8)), None);
+	assert_pixel(
+		pixel_at(&zoom, 0, 3),
+		[0.1875 * 0.648, 0., 0., 0.648],
+		"zoom against transparency",
+	);
+}

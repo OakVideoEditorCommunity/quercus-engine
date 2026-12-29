@@ -270,6 +270,70 @@ fn shutdown_makes_the_service_unavailable() {
 	let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn decode_capacity_scales_with_tracks_but_stays_bounded() {
+	assert_eq!(decode_lru_capacity(1), DECODE_LRU_CAP);
+	assert_eq!(decode_lru_capacity(4), 16);
+	assert_eq!(decode_lru_capacity(8), 32);
+	assert_eq!(decode_lru_capacity(64), 32);
+	assert_eq!(planar_frame_capacity(1), 4);
+	assert_eq!(planar_frame_capacity(4), 8);
+	assert_eq!(planar_frame_capacity(8), 16);
+	assert_eq!(planar_frame_capacity(64), 16);
+}
+
+#[test]
+fn service_capacity_can_grow_during_playback() {
+	let _guard = pin_legacy_working_space();
+	let path = test_clip("capacity_growth");
+	let service = DecodeService::new(1, always());
+	let time = |n: i64| request(&path, Rational::new(n, 10));
+	service.request(time(0)).unwrap().unwrap();
+	service.set_lru_capacity(3);
+	service.request(time(1)).unwrap().unwrap();
+	service.request(time(2)).unwrap().unwrap();
+	assert_eq!(service.lru_len(), 3);
+	service.request(time(3)).unwrap().unwrap();
+	assert_eq!(service.lru_len(), 3);
+	assert_eq!(service.stats().evictions, 1);
+	service.shutdown();
+	let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn layered_prefetch_retains_every_tracks_pending_frames() {
+	let _guard = pin_legacy_working_space();
+	let paths: Vec<_> = (0..4)
+		.map(|track| test_clip(&format!("layered_prefetch_{track}")))
+		.collect();
+	let service = DecodeService::new(decode_lru_capacity(paths.len()), always());
+	for frame in 0..4 {
+		for path in &paths {
+			assert!(service.prefetch(request(path, Rational::new(frame, 10))));
+		}
+	}
+	assert!(service.wait_idle());
+	assert_eq!(service.lru_len(), 16);
+	assert_eq!(service.stats().evictions, 0);
+
+	for frame in 0..4 {
+		for path in &paths {
+			service
+				.request(request(path, Rational::new(frame, 10)))
+				.unwrap()
+				.unwrap();
+		}
+	}
+	let stats = service.stats();
+	assert_eq!(stats.lru_hits, 16);
+	assert_eq!(stats.decodes, 16);
+	assert_eq!(stats.evictions, 0);
+	service.shutdown();
+	for path in paths {
+		let _ = std::fs::remove_file(path);
+	}
+}
+
 // ---- M4: priority queues and playback read-ahead --------------------
 
 /// A minimal job for queue-ordering tests (the producer/done are no-ops
@@ -398,8 +462,11 @@ fn playback_decode_requests_mirror_montage_times() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}
 	};

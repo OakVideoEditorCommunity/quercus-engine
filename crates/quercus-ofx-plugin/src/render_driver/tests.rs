@@ -225,6 +225,16 @@ unsafe extern "C" fn test_entry(
 	{
 		return crate::suites::status::ERR_FATAL;
 	}
+	if action_name == crate::host::ACTION_GET_OUTPUT_COLOURSPACE {
+		if let Some(Value::String(output_space)) = inst_props.get("test.output_space", 0) {
+			out_args.set_one(
+				crate::host::PROP_CLIP_COLOURSPACE,
+				Value::String(output_space.clone()),
+			);
+			return crate::suites::status::OK;
+		}
+		return crate::suites::status::REPLY_DEFAULT;
+	}
 	if action_name == crate::host::ACTION_GET_CLIP_PREFERENCES {
 		if let Some(par) = inst_props.get("test.source_par", 0) {
 			out_args.set_one(
@@ -522,6 +532,18 @@ fn make_instance(
 		render_lock: std::sync::Mutex::new(()),
 		interact: std::sync::Mutex::new(None),
 	}
+}
+
+fn managed_colour_instance(inst_props: Vec<(&'static str, Value)>) -> Instance {
+	make_instance(
+		vec![(
+			crate::host::PROP_COLOUR_STYLE,
+			Value::String(cs(crate::host::COLOUR_STYLE_OCIO)),
+		)],
+		inst_props,
+		&["Source", "Output"],
+		vec![],
+	)
 }
 
 fn job(dst: Texture, src: Option<Texture>) -> RenderJob {
@@ -1295,6 +1317,69 @@ fn render_frame_cpu_happy_path() {
 	assert_eq!(first_pixel(&out), [0.0, 0.0, 0.0, 0.0]);
 }
 
+#[test]
+fn render_frame_default_output_colourspace_is_acescg() {
+	let inst = managed_colour_instance(vec![]);
+	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_frame(&inst, &j).expect("default colourspace negotiation should render");
+	assert!(matches!(
+		inst.clips[1].props.get(crate::host::PROP_CLIP_COLOURSPACE, 0),
+		Some(Value::String(space)) if space.to_bytes() == b"ACEScg"
+	));
+}
+
+#[test]
+fn render_frame_resolves_output_colourspace_clip_reference() {
+	let inst = managed_colour_instance(vec![(
+		"test.output_space",
+		Value::String(cs("OfxColourspace_Source")),
+	)]);
+	// A stale input tag must not survive into an ACEScg render.
+	inst.clips[0].props.set_one(
+		crate::host::PROP_CLIP_COLOURSPACE,
+		Value::String(cs("sRGB")),
+	);
+	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	render_frame(&inst, &j).expect("clip colourspace reference should render");
+	assert!(matches!(
+		inst.clips[1].props.get(crate::host::PROP_CLIP_COLOURSPACE, 0),
+		Some(Value::String(space)) if space.to_bytes() == b"ACEScg"
+	));
+}
+
+#[test]
+fn render_frame_rejects_unknown_output_colourspace() {
+	let space = "DefinitelyNotAColourspace";
+	let inst = managed_colour_instance(vec![(
+		"test.output_space",
+		Value::String(cs(space)),
+	)]);
+	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let error = render_frame(&inst, &j).expect_err("unknown output colourspace must fail");
+	assert!(
+		matches!(&error, Error::Failed(message) if message.contains(space)),
+		"error should identify the unknown colourspace: {error}"
+	);
+}
+
+#[test]
+fn identity_bypasses_plugin_output_conversion() {
+	let inst = managed_colour_instance(vec![
+		("test.output_space", Value::String(cs("sRGB"))),
+		("test.identity_clip", Value::String(cs("Source"))),
+		("test.identity_time", Value::Double(0.0)),
+	]);
+	inst.clips[0].props.set_one(
+		crate::host::PROP_CLIP_COLOURSPACE,
+		Value::String(cs("sRGB")),
+	);
+	let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	let (output, _) = render_frame(&inst, &j).expect("sRGB identity should render");
+	let pixel = first_pixel(&output);
+	// No plugin pixels were produced. This is the original ACEScg input.
+	assert_eq!(pixel, [0.5; 4]);
+}
+
 /// render_frame: the cancel flag short-circuits before any plugin call.
 #[test]
 fn render_frame_cancel_short_circuits() {
@@ -1388,7 +1473,8 @@ fn render_frame_depth_negotiation() {
 			vec![],
 		);
 		let j = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
-		render_frame(&inst, &j).unwrap_or_else(|e| panic!("{depth} should render: {e}"));
+		let (output, _) =
+			render_frame(&inst, &j).unwrap_or_else(|e| panic!("{depth} should render: {e}"));
 		// Negotiation result written back to the Output clip (Format number reproduced via set_video_params).
 		let got = inst.clips[1]
 			.props
@@ -1399,7 +1485,7 @@ fn render_frame_depth_negotiation() {
 		);
 		// Returned texture is always F32 (pipeline working format).
 		assert_eq!(
-			render::texture_get_params(&j.dst).format,
+			render::texture_get_params(&output).format,
 			render::PIXEL_FORMAT_F32
 		);
 	}
@@ -1939,10 +2025,10 @@ fn clip_metadata_tracks_job_preferences_and_disconnects() {
 		Some(Value::Double(124.0))
 	));
 	assert!(
-		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthByte"))
+		matches!(source.props.get("OfxImageClipPropUnmappedPixelDepth",0),Some(Value::String(s)) if s == cs("OfxBitDepthFloat"))
 	);
 	assert!(
-		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGB"))
+		matches!(source.props.get("OfxImageClipPropUnmappedComponents",0),Some(Value::String(s)) if s == cs("OfxImageComponentRGBA"))
 	);
 	assert!(matches!(
 		mask.props.get(PROP_CLIP_CONNECTED, 0),
@@ -2306,7 +2392,10 @@ fn explicit_gl_depth_is_independent_of_cpu_depth() {
 	for (depth, expected) in [
 		(None, true),
 		(Some("OfxBitDepthFloat"), true),
-		(Some("OfxBitDepthByte"), false),
+		(Some("OfxBitDepthHalf"), true),
+		(Some("OfxBitDepthShort"), true),
+		(Some("OfxBitDepthByte"), true),
+		(Some("OfxBitDepthUnknown"), false),
 	] {
 		let mut props = vec![(
 			crate::host::PROP_GL_RENDER_SUPPORTED,
@@ -2601,4 +2690,40 @@ fn chained_input_uses_effect_output_par_and_scaled_identity() {
 	assert_eq!(inst.clips[0].pixel_aspect(), 1.25);
 	let (out, _) = render_frame(&inst, &j).unwrap();
 	assert_eq!(first_pixel(&out), [0.5; 4]);
+}
+
+#[test]
+fn respects_boolean_gpu_toggle_on_each_ticket() {
+	let _environment = install_cuda_test_environment();
+	let mut inst = make_instance(
+		vec![],
+		vec![(
+			crate::host::PROP_CUDA_RENDER_SUPPORTED,
+			Value::String(cs("true")),
+		)],
+		&["Source", "Output"],
+		vec![Box::new(ParamInstance::from_def(ParamDef::new(
+			"useGPU",
+			crate::param::TYPE_BOOLEAN,
+		)))],
+	);
+	let mut ticket = job(f32_texture(2, 2, 0.0), Some(f32_texture(2, 2, 0.5)));
+	for name in ["useGPU", "UseGpu", "use_gpu", "enableGPU", "enable_gpu"] {
+		inst.params.params[0].def.name = name.into();
+		for enabled in [true, false, true] {
+			ticket.values = vec![(name.into(), crate::node::Value::bool_(enabled))];
+			render_frame(&inst, &ticket).unwrap();
+			assert!(
+				matches!(inst.props.get("test.cuda_enabled", 0), Some(Value::Int(v)) if v == i32::from(enabled))
+			);
+		}
+	}
+	inst.params.params[0].def.name = "gpuDevice".into();
+	inst.params.params[0].set_ofx(crate::param::ParamValue::Bool(false));
+	assert!(!cpu_requested(&inst, 0.));
+	inst.params.params[0] = Box::new(ParamInstance::from_def(ParamDef::new(
+		"useGPU",
+		crate::param::TYPE_CHOICE,
+	)));
+	assert!(!cpu_requested(&inst, 0.));
 }

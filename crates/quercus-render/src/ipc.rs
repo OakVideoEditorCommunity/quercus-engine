@@ -546,6 +546,8 @@ pub struct WireAudioTrackBus {
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WireMontageClip {
+	/// Native channel routing, absent on older peers.
+	pub routing: Option<(u64, Vec<f32>)>,
 	/// Footage filename.
 	pub filename: String,
 	/// Media stream index.
@@ -578,6 +580,12 @@ pub struct WireMontageClip {
 	/// omit the field and it defaults to `None` / static gain).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub gain_keyframes: Option<WireEffectAnimation>,
+	/// First clip of a retimed child mix, absent in ordinary tickets.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub nested_clock: Option<crate::ticket::NestedClock>,
+	/// Original nested fade anchors, omitted for ordinary clips.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fade_span: Option<[(i64, i64); 2]>,
 	/// The clip's audio effect chain (protocol v2 additive: older peers
 	/// omit the field and it defaults to an empty chain).
 	pub audio_effects: Vec<WireMontageAudioEffect>,
@@ -730,6 +738,14 @@ pub fn wire_montage_clip_from(clip: &crate::ticket::MontageClip) -> WireMontageC
 		fade_out_num,
 		fade_out_den,
 		gain_keyframes,
+		nested_clock: clip.nested_clock.clone(),
+		fade_span: clip.fade_span.map(|span| {
+			[
+				wire_rational_parts(span.in_()),
+				wire_rational_parts(span.out()),
+			]
+		}),
+		routing: clip.routing.clone(),
 		audio_effects: clip
 			.audio_effects
 			.iter()
@@ -758,12 +774,20 @@ pub fn montage_clip_from(wire: &WireMontageClip) -> crate::ticket::MontageClip {
 		pan: wire.pan,
 		fade_in: rational_from_wire_parts(wire.fade_in_num, wire.fade_in_den),
 		fade_out: rational_from_wire_parts(wire.fade_out_num, wire.fade_out_den),
+		nested_clock: wire.nested_clock.clone(),
+		fade_span: wire.fade_span.map(|[(a, b), (c, d)]| {
+			quercus_core::TimeRange::new(
+				rational_from_wire_parts(a, b),
+				rational_from_wire_parts(c, d),
+			)
+		}),
 		gain_keyframes: wire
 			.gain_keyframes
 			.as_ref()
 			.map(|anim| anim.to_track().1)
 			.unwrap_or_default(),
 		effects: wire.effects.iter().map(montage_effect_from).collect(),
+		routing: wire.routing.clone(),
 		audio_effects: wire
 			.audio_effects
 			.iter()

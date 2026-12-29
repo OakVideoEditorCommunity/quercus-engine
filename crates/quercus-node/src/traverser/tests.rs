@@ -514,3 +514,33 @@ fn temporal_budget_charges_intermediate_tables() {
 		}
 	}
 }
+
+#[test]
+fn dfs_resolves_shared_sibling_before_its_consumer() {
+	for (direct, filtered) in [("a_in", "b_in"), ("b_in", "a_in")] {
+		let mut graph = Graph::new();
+		let (source, calls) = add_node(&mut graph, &[], Emit::Float(7.0));
+		let (filter, _) = add_node(&mut graph, &[("in", ValueType::Float)], Emit::Float(3.0));
+		let (mix, _) = add_node(
+			&mut graph,
+			&[("a_in", ValueType::Float), ("b_in", ValueType::Float)],
+			Emit::Nothing,
+		);
+		graph.connect(source, filter, "in", -1).unwrap();
+		graph.connect(source, mix, direct, -1).unwrap();
+		graph.connect(filter, mix, filtered, -1).unwrap();
+		let mut probe = Probe::new();
+		Traverser::new()
+			.evaluate(
+				&graph,
+				&EvalRequest::new(mix, Rational::new(0, 1)),
+				&mut probe,
+			)
+			.unwrap();
+		assert_eq!(probe.order, vec![source, filter, mix]);
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+		assert_eq!(probe.rows[&filter]["in"], NodeValue::Float(7.0));
+		assert_eq!(probe.rows[&mix][direct], NodeValue::Float(7.0));
+		assert_eq!(probe.rows[&mix][filtered], NodeValue::Float(3.0));
+	}
+}

@@ -19,6 +19,7 @@ use quercus_node::block::{
 };
 use quercus_node::nodes::multicamnode::{CURRENT_INPUT, SEQUENCE_INPUT, SEQUENCE_TYPE_INPUT};
 use quercus_node::value::NodeValue;
+use quercus_undo::undocommand::{Command, UndoCommand};
 
 /// Resolved multicam state for UI and independent SDK consumers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,93 +280,133 @@ pub fn set_multicam_enabled(
 	}
 }
 
-/// Builds the undo commands that move a clip's linked AFV audio to `source`.
-///
-/// AFV ("audio follows video") audio lives on the clip's linked audio clip,
-/// whose texture input is fed by the footage block of the selected angle.
-/// `clip` is the multicam video clip and `source` the new zero-based angle
-/// index. The returned commands disconnect the audio clip's texture input and
-/// reconnect it to the angle's footage, with undo restoring the previous
-/// footage. Returns an empty vector when the audio already plays that angle's
-/// footage, and `None` when there is no linked audio clip, the multicam has no
-/// source sequence, or the angle's footage cannot be resolved.
-fn afv_audio_switch_commands(
+/// Move only the footage edge of a private linear AFV chain, disabling the
+/// linked audio while the selected angle has none. Do not bypass effects or
+/// modify other consumers of a shared or mixed input.
+pub(super) fn afv_audio_switch(
 	project: &ProjectRef,
 	clip: NodeId,
 	source: i32,
-) -> Option<Vec<quercus_undo::undocommand::UndoCommand>> {
-	let (audio_clip, old_footage) = {
-		let guard = lock(project);
-		let audio_clip = guard.graph.links_of(clip).into_iter().find(|&linked| {
-			clip_track(&guard.graph, linked)
-				.and_then(|track| track_behavior(&guard.graph, track))
-				.is_some_and(|track| track.kind == TrackType::Audio)
-		})?;
-		let old_footage = find_input_footage(&guard.graph, audio_clip);
-		(audio_clip, old_footage)
-	};
-	let old_footage = old_footage?;
-	let target_footage = {
-		let guard = lock(project);
-		let multicam = guard
-			.graph
-			.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
-		let sequence = guard.graph.connected_output(multicam, SEQUENCE_INPUT, -1)?;
-		let list = track_list_of(&guard.graph, sequence, TrackType::Audio)?;
-		let audio_track = track_list_behavior(&guard.graph, list)?
-			.tracks
-			.get(source as usize)?;
-		let angle_clip = track_behavior(&guard.graph, *audio_track)?.blocks.first()?;
-		find_input_footage(&guard.graph, *angle_clip)?
-	};
-	if old_footage == target_footage {
-		return Some(Vec::new());
+) -> Option<UndoCommand> {
+	let sequence = multicam_state(project, clip)?.sequence;
+	let guard = lock(project);
+	let graph = &guard.graph;
+	let mut to = graph.links_of(clip).into_iter().find(|&linked| {
+		clip_track(graph, linked)
+			.and_then(|track| track_behavior(graph, track))
+			.is_some_and(|track| track.kind == TrackType::Audio)
+	})?;
+	let audio_block = to;
+	let mut input = clip_input::TEXTURE_INPUT.to_string();
+	let mut from = graph.connected_output(to, &input, -1)?;
+	let old_footage = find_input_footage(graph, to)?;
+	let mut seen = std::collections::HashSet::new();
+	while from != old_footage {
+		if !seen.insert(from) || graph.output_connections(from).len() != 1 {
+			return None;
+		}
+		let connections = graph.input_connections(from);
+		let [(upstream, name, -1)] = connections.as_slice() else {
+			return None;
+		};
+		to = from;
+		input = name.clone();
+		from = *upstream;
 	}
-	let disconnect_project = project.clone();
-	let reconnect_project = project.clone();
-	let disconnect = quercus_undo::undocommand::UndoCommand::from_closures(
-		move || {
-			let mut guard = lock(&disconnect_project);
-			for (from, input, element) in guard.graph.input_connections(audio_clip) {
-				if input == clip_input::TEXTURE_INPUT {
-					guard.graph.disconnect(from, audio_clip, &input, element);
-				}
-			}
-		},
-		move || {
-			let mut guard = lock(&reconnect_project);
-			let _ = guard
-				.graph
-				.connect(old_footage, audio_clip, clip_input::TEXTURE_INPUT, -1);
-		},
-	);
-	let connect_project = project.clone();
-	let restore_project = project.clone();
-	let connect = quercus_undo::undocommand::UndoCommand::from_closures(
-		move || {
-			let mut guard = lock(&connect_project);
-			for (from, input, element) in guard.graph.input_connections(audio_clip) {
-				if input == clip_input::TEXTURE_INPUT {
-					guard.graph.disconnect(from, audio_clip, &input, element);
-				}
-			}
-			let _ = guard
-				.graph
-				.connect(target_footage, audio_clip, clip_input::TEXTURE_INPUT, -1);
-		},
-		move || {
-			let mut guard = lock(&restore_project);
-			for (from, input, element) in guard.graph.input_connections(audio_clip) {
-				if input == clip_input::TEXTURE_INPUT {
-					guard.graph.disconnect(from, audio_clip, &input, element);
-				}
-			}
-			let _ = guard
-				.graph
-				.connect(old_footage, audio_clip, clip_input::TEXTURE_INPUT, -1);
-		},
-	);
-	Some(vec![disconnect, connect])
+	let video = clip_behavior(graph, clip)?;
+	let audio = clip_behavior(graph, audio_block)?;
+	let angle_audio = |index: i32| {
+		let list = track_list_of(graph, sequence, TrackType::Audio)?;
+		let tracks = &track_list_behavior(graph, list)?.tracks;
+		let track = *usize::try_from(index).ok().and_then(|i| tracks.get(i))?;
+		let angle = *track_behavior(graph, track)?.blocks.first()?;
+		Some((
+			find_input_footage(graph, angle)?,
+			clip_behavior(graph, angle)?,
+		))
+	};
+	let target = angle_audio(source);
+	let old_in = audio.core.media_in;
+	let old_state = (audio.core.enabled, audio.core.afv_muted);
+	// Only AFV may restore a companion that it muted itself.
+	let follows = audio.core.enabled || audio.core.afv_muted;
+	let enabled = target.is_some() && video.core.enabled && follows;
+	let afv_muted = target.is_none() && follows;
+	let mut command = UndoCommand::multi();
+	if let Some((target_footage, recording)) = target {
+		// Map the linked audio start through the host into the recording.
+		let media_in = recording
+			.core
+			.media_time(video.core.media_time(audio.core.in_()));
+		if old_footage != target_footage {
+			command.multi_add_child(super::tracks::rewire(
+				project,
+				to,
+				&input,
+				Some(old_footage),
+				Some(target_footage),
+			));
+		}
+		if old_in != media_in {
+			let redo = node_ref(project, audio_block);
+			let undo = redo.clone();
+			command.multi_add_child(UndoCommand::from_closures(
+				move || clip_set_media_in(&redo, media_in),
+				move || clip_set_media_in(&undo, old_in),
+			));
+		}
+	}
+	if old_state != (enabled, afv_muted) {
+		let redo = node_ref(project, audio_block);
+		let undo = redo.clone();
+		command.multi_add_child(UndoCommand::from_closures(
+			move || quercus_timeline::util::block_set_enabled_state(&redo, (enabled, afv_muted)),
+			move || quercus_timeline::util::block_set_enabled_state(&undo, old_state),
+		));
+	}
+	Some(command)
+}
+
+/// A split creates the right-hand linked audio block only when the video
+/// command runs. Resolve it afterwards, and undo its rewire before joining
+/// the halves. Never fall back to changing the left-hand audio.
+struct FollowAngle {
+	project: ProjectRef,
+	clip: NodeId,
+	source: i32,
+	cut: Option<Rational>,
+	command: Option<UndoCommand>,
+}
+
+impl FollowAngle {
+	fn target(&self) -> Option<NodeId> {
+		let Some(time) = self.cut else {
+			return Some(self.clip);
+		};
+		let guard = lock(&self.project);
+		let graph = &guard.graph;
+		let track = track_behavior(graph, clip_track(graph, self.clip)?)?;
+		let pair = track.blocks.windows(2).find(|pair| pair[0] == self.clip)?;
+		let next = pair[1];
+		(clip_behavior(graph, next)?.core.in_() == time).then_some(next)
+	}
+}
+
+impl Command for FollowAngle {
+	fn redo(&mut self) {
+		self.command = self
+			.target()
+			.and_then(|clip| afv_audio_switch(&self.project, clip, self.source));
+		if let Some(command) = &mut self.command {
+			command.redo_now();
+		}
+	}
+
+	fn undo(&mut self) {
+		if let Some(command) = &mut self.command {
+			command.undo_now();
+		}
+	}
 }
 
 /// Switches video and linked AFV audio in one undo group, optionally splitting
@@ -383,16 +424,33 @@ pub fn switch_multicam(
 	if source < 0 || source >= state.source_count || source == state.current_source {
 		return Ok(());
 	}
-	let mut commands = vec![quercus_timeline::multicam::multicam_switch(
-		node_ref(project, clip),
-		source,
-		split_clip,
-		playhead,
-	)];
-	if let Some(audio) = afv_audio_switch_commands(project, clip, source) {
-		commands.extend(audio);
-	}
+	let is_cut = split_clip
+		&& clip_behavior(&lock(project).graph, clip)
+			.is_some_and(|c| c.core.in_() < playhead && playhead < c.core.out());
+	let commands = vec![
+		quercus_timeline::multicam::multicam_switch(
+			node_ref(project, clip),
+			source,
+			split_clip,
+			playhead,
+		),
+		UndoCommand::new(FollowAngle {
+			project: project.clone(),
+			clip,
+			source,
+			cut: is_cut.then_some(playhead),
+			command: None,
+		}),
+	];
 	push_multi_command(commands, quercus_timeline::multicam::SWITCH_LABEL)
+}
+
+/// Rebind a newly linked companion, preserving any signed source offset.
+pub fn align_multicam_audio(project: &ProjectRef, clip: NodeId) -> Result<(), String> {
+	let state = multicam_state(project, clip).ok_or("not a camera clip")?;
+	let command = afv_audio_switch(project, clip, state.current_source)
+		.ok_or("camera has no linked audio or matching source")?;
+	push_command(command, "Align Camera Audio")
 }
 
 /// Sets a clip's audio gain as one undoable command.
@@ -600,6 +658,27 @@ pub fn add_clip_audio_effect(
 	update_clip_core(project, clip, "Add Clip Audio Effect", |core| {
 		let index = index.min(core.audio_effects.len());
 		core.audio_effects.insert(index, effect);
+		Ok(true)
+	})
+}
+
+/// Move a complete audio effect, preserving automation and sidechain routing.
+pub fn move_clip_audio_effect(
+	project: &ProjectRef,
+	clip: NodeId,
+	from: usize,
+	to: usize,
+) -> Result<(), String> {
+	update_clip_core(project, clip, "Move Clip Audio Effect", |core| {
+		let effects = &mut core.audio_effects;
+		if from >= effects.len() || to >= effects.len() {
+			return Err("audio effect index out of range".into());
+		}
+		if from == to {
+			return Ok(false);
+		}
+		let entry = effects.remove(from);
+		effects.insert(to, entry);
 		Ok(true)
 	})
 }

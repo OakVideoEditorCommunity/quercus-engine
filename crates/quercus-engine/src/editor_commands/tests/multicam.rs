@@ -67,6 +67,10 @@ pub(crate) fn wizard_offsets_follow_sequence_timebase() {
 		Some((1, 30)),
 		"the fixture sequence runs at 30 fps"
 	);
+	assert_eq!(
+		clip_range(&g.graph, built.host_clip).unwrap().1,
+		Rational::new(3, 2)
+	);
 	let tracks = track_ids(&g.graph, built.source_sequence, TrackType::Video);
 	assert_eq!(tracks.len(), 2, "one angle track per footage");
 	let range_of = |index: usize| {
@@ -140,6 +144,9 @@ pub(crate) fn enabling_multicam_twice_is_idempotent() {
 			"undo restores the direct sequence edge"
 		);
 	}
+	// A non-history allocation must not steal the parked node identity.
+	let extra = footage_with_duration(&project, Rational::new(1, 1));
+	assert_ne!(extra.index(), first.multicam.index());
 	quercus_undo::global::redo().expect("redo enable");
 	assert_eq!(
 		multicam_state(&project, clip).map(|state| state.multicam),
@@ -203,6 +210,25 @@ fn text_preview_preserves_nested_multicam_and_respects_track_mute() {
 	let time = Rational::new(1, 4);
 	let needs_graph = || requires_graph_mode(&lock(&project), host, time);
 	assert!(!needs_graph(), "multicam alone stays in montage mode");
+	let nested = {
+		let graph = &lock(&project).graph;
+		let camera =
+			quercus_node::nodes::multicamnode::multicam_source(graph, built.host_clip).unwrap();
+		quercus_node::nodes::multicamnode::active_sequence_clip(graph, camera, time).unwrap()
+	};
+	crate::effect::insert_impl(
+		&project,
+		nested,
+		0,
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+	)
+	.unwrap();
+	assert!(
+		needs_graph(),
+		"must not flatten a graded angle to raw footage"
+	);
+	quercus_undo::global::undo().unwrap();
+	assert!(!needs_graph());
 
 	let track = clip_track(&lock(&project).graph, built.host_clip).unwrap();
 	let index = add_track(&project, host, TrackType::Video).unwrap();
@@ -652,4 +678,640 @@ pub(crate) fn apply_audio_bus_gain_updates_trailing_volume_and_is_undoable() {
 		),
 		Some(2.0)
 	);
+}
+
+#[test]
+fn wizard_undo_redo_restores_source_graph_and_host_connection() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let a = footage_with_duration(&project, Rational::new(2, 1));
+	let b = footage_with_duration(&project, Rational::new(2, 1));
+	let before = quercus_undo::global::index().unwrap();
+	let built = create_multicam_sequence(&project, host, &[a, b], &[0., 0.], "Cameras").unwrap();
+	let state = multicam_state(&project, built.host_clip).unwrap();
+	assert_eq!(quercus_undo::global::index().unwrap(), before + 1);
+	for _ in 0..2 {
+		quercus_undo::global::undo().unwrap();
+		assert!(!lock(&project).graph.is_valid(built.source_sequence));
+		assert!(!lock(&project).graph.is_valid(state.multicam));
+		quercus_undo::global::redo().unwrap();
+		assert_eq!(
+			multicam_state(&project, built.host_clip).unwrap().multicam,
+			state.multicam
+		);
+		assert_eq!(
+			track_ids(
+				&lock(&project).graph,
+				built.source_sequence,
+				TrackType::Video
+			)
+			.len(),
+			2
+		);
+	}
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_invalid_angle_rolls_back_partial_source_graph() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let a = footage_with_duration(&project, Rational::new(1, 1));
+	let ids = lock(&project).graph.node_ids();
+	let before = quercus_undo::global::index().unwrap();
+	assert!(create_multicam_sequence(&project, host, &[a, host], &[0., 0.], "Bad").is_err());
+	assert_eq!(lock(&project).graph.node_ids(), ids);
+	assert_eq!(quercus_undo::global::index().unwrap(), before);
+	create_multicam_sequence(&project, host, &[a], &[0.], "Retry").unwrap();
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_restores_existing_host_and_audio_links() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Host");
+	let old = footage_with_duration(&project, Rational::new(2, 1));
+	let clip = place_footage_clip(&project, host, old, TrackType::Video, 0, 0, 30, 0).unwrap();
+	let angle = av_angle(&project);
+	let before = quercus_undo::global::index().unwrap();
+	let built = create_multicam_sequence(&project, host, &[angle], &[0.], "AV").unwrap();
+	assert_eq!(built.host_clip, clip);
+	let mounted = || {
+		let p = lock(&project);
+		p.graph
+			.get(p.root)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.index_of_child(built.source_sequence)
+			.is_some()
+	};
+	let state = multicam_state(&project, clip).unwrap();
+	let links = lock(&project).graph.links_of(clip).to_vec();
+	assert_eq!(links.len(), 1);
+	assert!(mounted());
+	assert_eq!(quercus_undo::global::index().unwrap(), before + 1);
+	quercus_undo::global::undo().unwrap();
+	assert!(!mounted());
+	assert_eq!(
+		lock(&project).graph.connected_output(
+			clip,
+			quercus_node::block::clip_input::TEXTURE_INPUT,
+			-1
+		),
+		Some(old)
+	);
+	assert!(lock(&project).graph.links_of(clip).is_empty());
+	quercus_undo::global::redo().unwrap();
+	assert!(mounted());
+	assert_eq!(
+		multicam_state(&project, clip).unwrap().multicam,
+		state.multicam
+	);
+	assert_eq!(lock(&project).graph.links_of(clip), links.as_slice());
+	assert!(lock(&project).graph.links_of(links[0]).contains(&clip));
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_rejected_host_rewire_unmounts_source() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Invalid host");
+	let angle = footage_with_duration(&project, Rational::new(2, 1));
+	let track = track_ids(&lock(&project).graph, host, TrackType::Video)[0];
+	// A stale host block fails connection validation after source mounting.
+	lock(&project)
+		.graph
+		.get_mut(track)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<TrackBehavior>()
+		.unwrap()
+		.blocks
+		.push(NodeId::INVALID);
+	let before = quercus_undo::global::index().unwrap();
+	let root_children = || {
+		let p = lock(&project);
+		p.graph
+			.get(p.root)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.children
+			.clone()
+	};
+	let children = root_children();
+	let ids = lock(&project).graph.node_ids();
+	assert!(create_multicam_sequence(&project, host, &[angle], &[0.], "Rejected").is_err());
+	assert_eq!(lock(&project).graph.node_ids(), ids);
+	assert_eq!(root_children(), children);
+	assert_eq!(quercus_undo::global::index().unwrap(), before);
+	quercus_undo::global::clear().unwrap();
+}
+
+fn av_angle(project: &ProjectRef) -> NodeId {
+	let angle = footage_with_duration(project, Rational::new(2, 1));
+	lock(project)
+		.graph
+		.get_mut(angle)
+		.unwrap()
+		.behavior
+		.as_any_mut()
+		.unwrap()
+		.downcast_mut::<FootageBehavior>()
+		.unwrap()
+		.streams
+		.push(StreamInfo {
+			index: 1,
+			is_video: false,
+			video: None,
+			audio: None,
+			duration: Rational::new(2, 1),
+		});
+	angle
+}
+
+#[test]
+fn cut_switch_rewires_only_following_audio_including_on_redo() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "AFV");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.5], "AV").unwrap();
+	let texture = quercus_node::block::clip_input::TEXTURE_INPUT;
+	let volume = {
+		let mut guard = lock(&project);
+		let graph = &mut guard.graph;
+		let audio = graph.links_of(built.host_clip)[0];
+		let (core, behavior) = quercus_node::factory::Factory::global()
+			.create_any("org.olivevideoeditor.Olive.volume")
+			.unwrap();
+		let volume = graph.add_node(core, behavior);
+		graph.disconnect_input(audio, texture, -1);
+		graph.connect(first, volume, "samples_in", -1).unwrap();
+		graph.connect(volume, audio, texture, -1).unwrap();
+		volume
+	};
+	let at = Rational::new(1, 1);
+	let check = |split: bool| {
+		let front = multicam_clip_at(&project, host, Rational::new(0, 1)).unwrap();
+		let back = multicam_clip_at(&project, host, at).unwrap();
+		assert_eq!(front != back, split);
+		let guard = lock(&project);
+		let audio_source = |clip| {
+			let links = guard.graph.links_of(clip);
+			assert_eq!(links.len(), 1);
+			let effect = guard.graph.connected_output(links[0], texture, -1).unwrap();
+			assert_eq!(effect == volume, clip == front);
+			guard
+				.graph
+				.connected_output(effect, "samples_in", -1)
+				.unwrap()
+		};
+		let audio = guard.graph.links_of(back)[0];
+		let block = clip_behavior(&guard.graph, audio).unwrap();
+		let delay = if split {
+			Rational::new(1, 2)
+		} else {
+			Rational::new(0, 1)
+		};
+		let tb = sequence_time_base(&guard.graph, host).unwrap();
+		assert_eq!(
+			block.core.media_in,
+			block.core.in_() - ts_to_rational(rational_to_ts(delay, tb), tb)
+		);
+		assert_eq!(audio_source(front), first);
+		assert_eq!(audio_source(back), if split { second } else { first });
+	};
+	check(false);
+	switch_multicam(&project, built.host_clip, 1, false, at).unwrap();
+	assert_eq!(
+		lock(&project)
+			.graph
+			.connected_output(volume, "samples_in", -1),
+		Some(second)
+	);
+	quercus_undo::global::undo().unwrap();
+	check(false);
+	switch_multicam(&project, built.host_clip, 1, true, at).unwrap();
+	check(true);
+	for _ in 0..2 {
+		quercus_undo::global::undo().unwrap();
+		check(false);
+		quercus_undo::global::redo().unwrap();
+		check(true);
+	}
+	quercus_undo::global::clear().unwrap();
+}
+
+fn check_manual_disable(split: bool, disable_host: bool, from_silent: bool) {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "AFV");
+	let angles = [
+		av_angle(&project),
+		av_angle(&project),
+		footage_with_duration(&project, Rational::new(2, 1)),
+	];
+	let clip = create_multicam_sequence(&project, host, &angles, &[0.; 3], "AV")
+		.unwrap()
+		.host_clip;
+	let audio = lock(&project).graph.links_of(clip)[0];
+	let at = Rational::new(1, 1);
+	if from_silent {
+		switch_multicam(&project, clip, 2, false, at).unwrap();
+	}
+	if disable_host {
+		set_blocks_enabled(&project, &[clip, audio], false).unwrap();
+	} else {
+		set_blocks_enabled(&project, &[audio], false).unwrap();
+	}
+	let check = |switched| {
+		let video = multicam_clip_at(&project, host, at).unwrap();
+		assert_eq!(video != clip, split && switched);
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		let linked = graph.links_of(video)[0];
+		assert_eq!(
+			find_input_footage(graph, linked),
+			Some(angles[switched as usize])
+		);
+		assert_eq!(
+			clip_behavior(graph, video).unwrap().core.enabled,
+			!disable_host
+		);
+		assert!(!clip_behavior(graph, linked).unwrap().core.enabled);
+		assert!(!clip_behavior(graph, audio).unwrap().core.enabled);
+	};
+	check(false);
+	switch_multicam(&project, clip, 1, split, at).unwrap();
+	check(true);
+	quercus_undo::global::undo().unwrap();
+	check(false);
+	quercus_undo::global::redo().unwrap();
+	check(true);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn afv_preserves_disabled_pair() {
+	check_manual_disable(false, true, false);
+}
+
+#[test]
+fn afv_preserves_disabled_pair_on_cut() {
+	check_manual_disable(true, true, false);
+}
+
+#[test]
+fn afv_preserves_disabled_audio_only() {
+	check_manual_disable(false, false, false);
+}
+
+#[test]
+fn afv_keeps_disabled_host_silent() {
+	check_manual_disable(false, true, true);
+}
+
+#[test]
+fn afv_manual_disable_survives_silent_angle_and_history() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "AFV");
+	let angles = [
+		av_angle(&project),
+		footage_with_duration(&project, Rational::new(2, 1)),
+		av_angle(&project),
+	];
+	let clip = create_multicam_sequence(&project, host, &angles, &[0.; 3], "AV")
+		.unwrap()
+		.host_clip;
+	let audio = lock(&project).graph.links_of(clip)[0];
+	let switch =
+		|angle| switch_multicam(&project, clip, angle, false, Rational::new(0, 1)).unwrap();
+	let check = |angle, enabled| {
+		assert_eq!(
+			multicam_state(&project, clip).unwrap().current_source,
+			angle
+		);
+		let g = lock(&project);
+		assert!(clip_behavior(&g.graph, clip).unwrap().core.enabled);
+		assert_eq!(
+			clip_behavior(&g.graph, audio).unwrap().core.enabled,
+			enabled
+		);
+	};
+	set_blocks_enabled(&project, &[audio], false).unwrap();
+	switch(1);
+	check(1, false);
+	switch(2);
+	for _ in 0..2 {
+		check(2, false);
+		quercus_undo::global::undo().unwrap();
+		check(1, false);
+		quercus_undo::global::undo().unwrap();
+		check(0, false);
+		quercus_undo::global::redo().unwrap();
+		check(1, false);
+		quercus_undo::global::redo().unwrap();
+	}
+	check(2, false);
+
+	// An explicit disable while already AFV-muted overrides automatic restoration.
+	set_blocks_enabled(&project, &[audio], true).unwrap();
+	switch(1);
+	set_blocks_enabled(&project, &[audio], false).unwrap();
+	switch(0);
+	check(0, false);
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::undo().unwrap();
+	check(1, false);
+	switch(0);
+	check(0, true);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn follow_angle_silences_a_silent_angle_and_restores_audio_on_switch_back() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Silent angle");
+	let first = av_angle(&project);
+	let second = footage_with_duration(&project, Rational::new(2, 1));
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	let check = |current, enabled| {
+		assert_eq!(
+			multicam_state(&project, built.host_clip)
+				.unwrap()
+				.current_source,
+			current
+		);
+		let guard = lock(&project);
+		assert_eq!(
+			clip_behavior(&guard.graph, audio).unwrap().core.enabled,
+			enabled
+		);
+		assert_eq!(find_input_footage(&guard.graph, audio), Some(first));
+	};
+
+	check(0, true);
+	switch_multicam(&project, built.host_clip, 1, false, Rational::new(0, 1)).unwrap();
+	check(1, false);
+	switch_multicam(&project, built.host_clip, 0, false, Rational::new(0, 1)).unwrap();
+	check(0, true);
+	quercus_undo::global::undo().unwrap();
+	check(1, false);
+	quercus_undo::global::undo().unwrap();
+	check(0, true);
+	quercus_undo::global::redo().unwrap();
+	check(1, false);
+	quercus_undo::global::redo().unwrap();
+	check(0, true);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn switching_angles_leaves_unlinked_fixed_audio_untouched() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Fixed audio");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[0., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	{
+		let mut guard = lock(&project);
+		for block in [built.host_clip, audio] {
+			let other = if block == built.host_clip {
+				audio
+			} else {
+				built.host_clip
+			};
+			guard
+				.graph
+				.get_mut(block)
+				.unwrap()
+				.core
+				.links
+				.retain(|linked| *linked != other);
+		}
+	}
+	let check = || {
+		let guard = lock(&project);
+		assert!(clip_behavior(&guard.graph, audio).unwrap().core.enabled);
+		assert_eq!(find_input_footage(&guard.graph, audio), Some(first));
+	};
+
+	switch_multicam(&project, built.host_clip, 1, false, Rational::new(0, 1)).unwrap();
+	check();
+	quercus_undo::global::undo().unwrap();
+	check();
+	quercus_undo::global::redo().unwrap();
+	check();
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn wizard_source_tracks_keep_host_format_and_editable_ownership_after_redo() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let rate = Rational::new(30000, 1001);
+	let host = create_sequence_with_params(&project, "Host", Some((640, 360, rate, false)));
+	let angles = [av_angle(&project), av_angle(&project)];
+	let built = create_multicam_sequence(&project, host, &angles, &[0., 0.], "Source").unwrap();
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::redo().unwrap();
+	let source = built.source_sequence;
+	let pair = {
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		assert_eq!(sequence_video_params(graph, source), Some((640, 360, rate)));
+		[TrackType::Video, TrackType::Audio].map(|kind| {
+			let track = track_ids(graph, source, kind)[0];
+			let row = track_behavior(graph, track).unwrap();
+			assert_eq!(row.kind, kind);
+			assert_eq!(
+				track_list_behavior(graph, row.track_list.unwrap())
+					.unwrap()
+					.sequence,
+				Some(source)
+			);
+			assert_eq!(clip_track(graph, row.blocks[0]), Some(track));
+			row.blocks[0]
+		})
+	};
+	split_clips_preserving_links(&project, &pair, 14).unwrap();
+	let check = |count| {
+		let guard = lock(&project);
+		let g = &guard.graph;
+		let halves = pair.map(|clip| {
+			let blocks = &track_behavior(g, clip_track(g, clip).unwrap())
+				.unwrap()
+				.blocks;
+			assert_eq!(blocks.len(), count);
+			if count == 2 {
+				assert_eq!(
+					clip_range(g, blocks[1]).unwrap().0,
+					Rational::new(14014, 30000)
+				);
+			}
+			blocks[count - 1]
+		});
+		assert!(g.links_of(halves[0]).contains(&halves[1]));
+		assert!(g.links_of(halves[1]).contains(&halves[0]));
+	};
+	check(2);
+	quercus_undo::global::undo().unwrap();
+	check(1);
+	quercus_undo::global::redo().unwrap();
+	check(2);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn new_camera_host_and_nested_drop_undo() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let p = create_project();
+	let a = footage_with_duration(&p, Rational::new(2, 1));
+	let b = footage_with_duration(&p, Rational::new(2, 1));
+	let target = create_sequence(&p, "Target");
+	let format = (1920, 1080, Rational::new(30, 1), false);
+	assert!(create_multicam_with_host(&p, format, &[], &[], "Bad").is_err());
+	assert_eq!(sequence_ids(&lock(&p)).len(), 1);
+	let host = create_multicam_with_host(&p, format, &[a, b], &[0., 0.], "Cut").unwrap();
+	assert_eq!(sequence_ids(&lock(&p)).len(), 3);
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(sequence_ids(&lock(&p)), vec![target]);
+	quercus_undo::global::redo().unwrap();
+	let state =
+		multicam_state(&p, multicam_clip_at(&p, host, Rational::new(0, 1)).unwrap()).unwrap();
+	let nested = place_nested_sequence_clip(&p, target, state.sequence, 0, 0, 25).unwrap();
+	let dropped = multicam_state(&p, nested).unwrap();
+	assert_eq!(dropped.source_count, 2);
+	assert_ne!(dropped.multicam, state.multicam);
+	assert!(place_nested_sequence_clip(&p, state.sequence, target, 0, 0, 25).is_err());
+	assert!(place_nested_sequence_clip(&p, target, target, 0, 0, 25).is_err());
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn late_first_camera_keeps_audio_linked_across_early_cut() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Late start");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[1., 0.], "AV").unwrap();
+	let check = |time, footage, expected| {
+		let clip = multicam_clip_at(&project, host, time).unwrap();
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		let audio = graph.links_of(clip);
+		assert_eq!(audio.len(), 1);
+		let video = &clip_behavior(graph, clip).unwrap().core;
+		let sound = &clip_behavior(graph, audio[0]).unwrap().core;
+		assert_eq!(sound.in_(), video.in_());
+		assert_eq!(sound.out(), video.out());
+		assert_eq!(sound.media_time(time), expected);
+		assert_eq!(find_input_footage(graph, audio[0]), Some(footage));
+	};
+	let tb = sequence_time_base(&lock(&project).graph, host).unwrap();
+	let cut = ts_to_rational(rational_to_ts(Rational::new(1, 2), tb), tb);
+	let delay = ts_to_rational(rational_to_ts(Rational::new(1, 1), tb), tb);
+	check(cut, first, cut - delay);
+	switch_multicam(&project, built.host_clip, 1, true, cut).unwrap();
+	check(cut, second, cut);
+	quercus_undo::global::undo().unwrap();
+	check(cut, first, cut - delay);
+	quercus_undo::global::redo().unwrap();
+	check(cut, second, cut);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn align_multicam_sound_restores_signed_offset_and_undo_restores_recording() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Repair");
+	let first = av_angle(&project);
+	let second = av_angle(&project);
+	let built =
+		create_multicam_sequence(&project, host, &[first, second], &[1., 0.], "AV").unwrap();
+	let audio = lock(&project).graph.links_of(built.host_clip)[0];
+	// Simulate a link to a different recording without switching the picture.
+	let wrong = afv_audio_switch(&project, built.host_clip, 1).unwrap();
+	super::super::media::push_command(wrong, "Wrong recording").unwrap();
+	let check = |asset, offset| {
+		let guard = lock(&project);
+		let graph = &guard.graph;
+		assert_eq!(find_input_footage(graph, audio), Some(asset));
+		assert_eq!(clip_behavior(graph, audio).unwrap().core.media_in, offset);
+	};
+	let tb = sequence_time_base(&lock(&project).graph, host).unwrap();
+	let delay = ts_to_rational(rational_to_ts(Rational::new(-1, 1), tb), tb);
+	check(second, Rational::new(0, 1));
+	align_multicam_audio(&project, built.host_clip).unwrap();
+	check(first, delay);
+	quercus_undo::global::undo().unwrap();
+	check(second, Rational::new(0, 1));
+	quercus_undo::global::redo().unwrap();
+	check(first, delay);
+	quercus_undo::global::clear().unwrap();
+}
+
+#[test]
+fn disabling_wizard_camera_then_undoing_restores_every_angle_edge() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let host = create_sequence(&project, "Angles");
+	let assets = [av_angle(&project), av_angle(&project)];
+	let built = create_multicam_sequence(&project, host, &assets, &[0., 0.], "AV").unwrap();
+	let mc = multicam_state(&project, built.host_clip).unwrap().multicam;
+	let edges = || {
+		let mut inputs = lock(&project).graph.input_connections(mc);
+		inputs.sort();
+		inputs
+	};
+	let original = edges();
+	assert_eq!(original.len(), 3);
+	set_multicam_enabled(&project, &[built.host_clip], false).unwrap();
+	for _ in 0..2 {
+		assert!(multicam_state(&project, built.host_clip).is_none());
+		quercus_undo::global::undo().unwrap();
+		assert_eq!(edges(), original);
+		quercus_undo::global::redo().unwrap();
+	}
+	quercus_undo::global::clear().unwrap();
 }

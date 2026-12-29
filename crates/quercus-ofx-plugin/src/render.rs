@@ -289,3 +289,72 @@ mod tests {
 		assert!(!renderer_is_open_gl(&r));
 	}
 }
+
+/// A render sample owns this scratch while its consumers read the
+/// requested regions. Only recycle bytes after the last reader drops.
+pub(crate) struct InputReadback(pub Frame);
+
+static INPUT_BYTES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+impl InputReadback {
+	pub(crate) fn fetch(texture: &Texture) -> crate::error::Result<Self> {
+		use quercus_core::backend::GpuContext;
+		let Texture::Gpu {
+			ctx,
+			token,
+			timestamp,
+			format: quercus_core::PixelFormat::F32,
+			..
+		} = texture
+		else {
+			return texture_get_frame(texture).map(Self);
+		};
+		let Some(gpu) = ctx
+			.as_any()
+			.and_then(|v| v.downcast_ref::<GpuContext>())
+			.filter(|g| g.is_working_texture(*token))
+		else {
+			return texture_get_frame(texture).map(Self);
+		};
+		let (w, h) = texture.size();
+		if w <= 0 || h <= 0 || gpu.texture_size(*token) != Some((w as u32, h as u32)) {
+			return Err(crate::error::Error::Invalid);
+		}
+		let bytes = usize::try_from(w)
+			.ok()
+			.and_then(|x| x.checked_mul(usize::try_from(h).ok()?))
+			.and_then(|n| n.checked_mul(16))
+			.ok_or(crate::error::Error::Invalid)?;
+		let mut data = std::mem::take(&mut *INPUT_BYTES.lock().unwrap_or_else(|e| e.into_inner()));
+		data.resize(bytes, 0);
+		// SAFETY: MaybeUninit accepts any bytes. The backend copies the raw
+		// working RGBA32F rows synchronously, without a display transform.
+		let (head, dst, tail) = unsafe { data.align_to_mut::<std::mem::MaybeUninit<f32>>() };
+		if !head.is_empty() || !tail.is_empty() {
+			return texture_get_frame(texture).map(Self);
+		}
+		gpu.read_display_f32(*token, (w, h), dst)
+			.map_err(|e| crate::error::Error::Failed(format!("texture readback failed: {e}")))?;
+		let mut frame = Frame::new();
+		let mut params = VideoParams::default();
+		params.width = w;
+		params.height = h;
+		params.format = PIXEL_FORMAT_F32;
+		frame.set_video_params(params);
+		frame.timestamp = *timestamp;
+		frame.data = data;
+		Ok(Self(frame))
+	}
+}
+
+impl Drop for InputReadback {
+	fn drop(&mut self) {
+		// Retain at most one UHD raster across all threads and instances.
+		if self.0.data.capacity() <= 128 * 1024 * 1024 {
+			let mut slot = INPUT_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+			if slot.capacity() < self.0.data.capacity() {
+				*slot = std::mem::take(&mut self.0.data);
+			}
+		}
+	}
+}

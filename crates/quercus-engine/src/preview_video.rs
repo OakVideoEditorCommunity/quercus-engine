@@ -728,9 +728,11 @@ pub(crate) fn render_video(
 			.result(id)
 			.ok_or("video ticket produced no result")?;
 		return match result {
-			Ok(TicketPayload::Video(texture::Texture::Cpu(frame))) => {
-				frame_from_cpu(frame, FrameOrigin::Cpu, pixel_format)
-			}
+			Ok(TicketPayload::Video(texture::Texture::Cpu(frame))) => frame_from_cpu(
+				std::sync::Arc::unwrap_or_clone(frame),
+				FrameOrigin::Cpu,
+				pixel_format,
+			),
 			Ok(TicketPayload::Video(texture)) => {
 				if !HOST_DISPLAY_TRANSFORM_REQUIRED.load(Ordering::Acquire) {
 					if let texture::Texture::Gpu {
@@ -817,7 +819,7 @@ pub(crate) fn render_video(
 			}
 		}
 		let frame = match rendered {
-			texture::Texture::Cpu(frame) => frame,
+			texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
 			texture @ texture::Texture::Gpu { .. } => {
 				if env::var_os("QUERCUS_ASYNC_READBACK").is_some() {
 					match &texture {

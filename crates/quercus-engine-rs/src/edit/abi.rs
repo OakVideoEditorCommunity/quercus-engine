@@ -93,6 +93,12 @@ pub(crate) enum QuercusEditOp {
 	UpsertClipAudioKeyframe,
 	RemoveClipAudioKeyframe,
 	SetNodeExtrapolation,
+	/// Move a mounted bin item to a folder (a = item, b = folder).
+	MoveEntry,
+	/// First audio stream, a = footage, values = row-major mix matrix or empty for default.
+	SetAudioRouting,
+	/// Match linked audio to the current camera (a = host video clip).
+	AlignMulticamAudio,
 }
 
 impl QuercusEditOp {

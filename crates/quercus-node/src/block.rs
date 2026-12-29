@@ -190,8 +190,11 @@ impl ClipAudioEffect {
 }
 
 /// Block core data (C++ `Block` members): timeline span + media range.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockCore {
+	/// Native image extent at insertion. Absent in legacy projects whose
+	/// single-frame media was stretched to the sequence raster.
+	pub still_extent: Option<(i32, i32)>,
 	/// Position and length on the timeline.
 	pub range: TimeRange,
 	/// Media in-point.
@@ -204,6 +207,8 @@ pub struct BlockCore {
 	pub links: Vec<NodeId>,
 	/// Enabled flag (C++ `Block::enabled_`).
 	pub enabled: bool,
+	/// Runtime only: audio follow video muted this block for a silent angle.
+	pub afv_muted: bool,
 	/// Maintain audio pitch (ClipBlock `maintain_audio_pitch_in`).
 	pub maintain_audio_pitch: bool,
 	/// Loop mode (ClipBlock `loop_in`).
@@ -230,12 +235,14 @@ pub struct BlockCore {
 impl Default for BlockCore {
 	fn default() -> Self {
 		BlockCore {
+			still_extent: None,
 			range: TimeRange::new(Rational::new(0, 1), Rational::new(1, 1)),
 			media_in: Rational::new(0, 1),
 			speed: 1.0,
 			reversed: false,
 			links: Vec::new(),
 			enabled: true,
+			afv_muted: false,
 			maintain_audio_pitch: false,
 			loop_mode: 0,
 			track: None,
@@ -332,6 +339,34 @@ impl BlockCore {
 	/// [`Self::out`] for the timeline side of the span.
 	pub fn media_out(&self) -> Rational {
 		self.media_in + self.length()
+	}
+
+	/// Preserve the source clock when trimming or splitting. A reversed
+	/// block measures from its end, so resizing also changes its origin.
+	pub fn media_in_for_range(&self, start: Rational, end: Rational) -> Rational {
+		let at_start = self.media_time(start);
+		if self.reversed {
+			at_start - (end - start)
+		} else {
+			at_start
+		}
+	}
+
+	/// Convert an absolute timeline timestamp to the source clock. A move
+	/// changes only the timeline origin, while a head trim changes both.
+	pub fn media_time(&self, time: Rational) -> Rational {
+		let mut media = time - self.in_();
+		if (self.speed - 1.0).abs() > 1e-9 {
+			if self.speed.abs() < 1e-12 {
+				media = Rational::new(0, 1);
+			} else {
+				media = Rational::from_double(media.to_f64() * self.speed);
+			}
+		}
+		if self.reversed {
+			media = self.length() - media;
+		}
+		media + self.media_in
 	}
 }
 
@@ -807,6 +842,9 @@ impl NodeBehavior for ClipBlockBehavior {
 	fn save_custom(&self, core: &NodeCore, writer: &mut dyn serializer::XmlWrite) {
 		let _ = core;
 		save_block_core(writer, &self.core);
+		if let Some((w, h)) = self.core.still_extent {
+			writer.text_element("still_extent", &format!("{w}x{h}"));
+		}
 		if let Some(f) = self.footage {
 			writer.text_element("footage", &f.identity().to_string());
 		}
@@ -816,13 +854,23 @@ impl NodeBehavior for ClipBlockBehavior {
 	/// serializer's post-load pass.
 	fn load_custom(&mut self, _core: &mut NodeCore, reader: &mut dyn serializer::XmlRead) -> bool {
 		let footage = &mut self.footage;
+		let mut extent: Option<(i32, i32)> = None;
 		load_block_core(reader, &mut self.core, &mut |name, reader| match name {
+			"still_extent" => {
+				extent = reader
+					.read_element_text()
+					.split_once('x')
+					.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+					.filter(|&(w, h)| w > 0 && h > 0);
+				true
+			}
 			"footage" => {
 				*footage = serializer::parse_node_ref(&reader.read_element_text());
 				true
 			}
 			_ => false,
 		});
+		self.core.still_extent = extent;
 		true
 	}
 
@@ -841,18 +889,7 @@ impl NodeBehavior for ClipBlockBehavior {
 		if input != clip_input::TEXTURE_INPUT {
 			return time;
 		}
-		let mut media = time.in_() - self.core.in_();
-		if (self.core.speed - 1.0).abs() > 1e-9 {
-			if self.core.speed.abs() < 1e-12 {
-				media = Rational::new(0, 1);
-			} else {
-				media = Rational::from_double(media.to_f64() * self.core.speed);
-			}
-		}
-		if self.core.reversed {
-			media = self.core.length() - media;
-		}
-		media = media + self.core.media_in;
+		let media = self.core.media_time(time.in_());
 		TimeRange::new(media, media + (time.out() - time.in_()))
 	}
 

@@ -49,8 +49,6 @@
 //!
 //! CPP-PARITY: src/task/src/render/render.h
 
-use quercus_codec::proxymanager;
-use quercus_core::configstore;
 use quercus_core::PixelFormat;
 use quercus_node::graph;
 use quercus_node::id;
@@ -345,7 +343,7 @@ impl RenderTask {
 		if !frame.allocate() {
 			return None;
 		}
-		Some(Texture::Cpu(frame))
+		Some(Texture::wrap_frame(frame))
 	}
 
 	/// The forced output size from [`ForceParams`], or `None`.
@@ -586,10 +584,11 @@ impl RenderTask {
 					else {
 						continue;
 					};
+					let stream_index = Self::video_stream_index(footage);
 					let audio = MontageAudio::from_block_core(&core);
 					montage.push(MontageClip {
 						filename: footage.filename.clone(),
-						stream_index: 0,
+						stream_index,
 						in_time: core.in_(),
 						out_time: core.out(),
 						media_in: core.media_in,
@@ -597,12 +596,15 @@ impl RenderTask {
 						pan: audio.pan,
 						fade_in: audio.fade_in,
 						fade_out: audio.fade_out,
+						nested_clock: None,
+						fade_span: None,
 						gain_keyframes: audio.gain_keyframes,
 						effects: if until.is_some() {
 							Vec::new()
 						} else {
 							Self::clip_effects(&guard.graph, seq, *block_id, time)
 						},
+						routing: None,
 						audio_effects: audio.effects,
 					});
 				}
@@ -611,28 +613,25 @@ impl RenderTask {
 		montage
 	}
 
-	/// Pick a footage's audio stream (proxy-aware) for the export montage.
-	/// This mirrors the preview path: the first non-video stream, not
-	/// stream 0 (which is video in most containers).
+	/// Container stream index of a footage's first video stream (falling back
+	/// to `0` when the footage has not been probed yet).
+	fn video_stream_index(footage: &FootageBehavior) -> i32 {
+		footage
+			.streams
+			.iter()
+			.find(|stream| stream.is_video)
+			.map(|stream| stream.index)
+			.unwrap_or(0)
+	}
+
+	/// Export always reads original audio, even during proxy playback.
 	fn audio_media(footage: &FootageBehavior) -> Option<(String, i32)> {
-		let original = footage
+		footage
 			.streams
 			.iter()
 			.find(|stream| !stream.is_video)
 			.map(|stream| (footage.filename.clone(), stream.index))
-			.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))?;
-		let use_proxy =
-			configstore::ConfigStore::instance().get_bool(None, "UseProxyMedia", 1) != 0;
-		if use_proxy
-			&& footage.proxy_enabled
-			&& proxymanager::ProxyManager::get_proxy_state(&footage.proxy)
-				== proxymanager::ProxyState::Ready
-			&& proxymanager::ProxyManager::proxy_filename_has_audio(&footage.proxy)
-		{
-			Some((footage.proxy.clone(), 1))
-		} else {
-			Some(original)
-		}
+			.or_else(|| (!footage.filename.is_empty()).then(|| (footage.filename.clone(), 1)))
 	}
 
 	/// Resolve the audible clips of `sequence` at `time` into montage
@@ -644,9 +643,8 @@ impl RenderTask {
 	/// contribute, so `muted` overrides `solo`), and emits one [`MontageClip`]
 	/// per block whose half-open `[in, out)` range contains `time`. Each clip
 	/// is resolved
-	/// through [`find_input_footage`] and [`RenderTask::audio_media`]: the
-	/// proxy file with stream 1 when proxy media is enabled and ready and
-	/// carries audio, otherwise the original filename with stream 0. Audio
+	/// through [`find_input_footage`] and [`RenderTask::audio_media`] to
+	/// the original file's first audio stream (fallback index 1). Audio
 	/// gain/pan/fades come from [`MontageAudio::from_block_core`] (gain
 	/// clamped to 0..4, pan to -1..1, negative/NaN fades normalised to no
 	/// fade) and the clip's own audio chain is carried in `audio_effects`;
@@ -673,7 +671,7 @@ impl RenderTask {
 	/// effect buses.
 	///
 	/// Export renders the audio of a whole range in one ticket, so the
-	/// montage must contain every clip overlapping that range. Filtering on
+	/// montage must contain every enabled clip overlapping that range. Filtering on
 	/// the range start alone dropped every clip that begins after it: in an
 	/// export starting at 0 only the clips playing at 0 s were mixed, and
 	/// audio placed later came out silent. Solo/mute filtering matches
@@ -686,6 +684,20 @@ impl RenderTask {
 		range_out: Rational,
 	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+		quercus_render::ticket::sequence_mix(
+			&guard.graph,
+			sequence,
+			TimeRange::new(range_in, range_out),
+			|id, span| Self::direct_audio(&guard, id, span.in_(), span.out()),
+		)
+	}
+
+	fn direct_audio(
+		guard: &quercus_node::project::Project,
+		sequence: id::NodeId,
+		range_in: Rational,
+		range_out: Rational,
+	) -> (Vec<MontageClip>, Vec<AudioTrackBus>) {
 		let Some(entry) = guard.graph.get(sequence) else {
 			return (Vec::new(), Vec::new());
 		};
@@ -713,7 +725,7 @@ impl RenderTask {
 				let Some(core) = crate::nodeops::block_core_of(&guard.graph, *block_id) else {
 					continue;
 				};
-				if core.out() <= decode_start || core.in_() >= range_out {
+				if !core.enabled || core.out() <= decode_start || core.in_() >= range_out {
 					continue;
 				}
 				let Some(footage_id) = find_input_footage(&guard.graph, *block_id) else {
@@ -749,10 +761,13 @@ impl RenderTask {
 					pan: audio.pan,
 					fade_in: audio.fade_in,
 					fade_out: audio.fade_out,
+					nested_clock: None,
+					fade_span: None,
 					gain_keyframes: audio.gain_keyframes,
 					// Audio clips carry no video effect stack; the
 					// clip's audio chain is `audio_effects` below.
 					effects: Vec::new(),
+					routing: footage.routing.clone(),
 					audio_effects: audio.effects,
 				});
 			}
@@ -813,7 +828,7 @@ impl RenderTask {
 			};
 			let any = entry.behavior.as_any();
 			if let Some(footage) = any.and_then(|a| a.downcast_ref::<FootageBehavior>()) {
-				Some(footage.filename.clone())
+				Some((footage.filename.clone(), Self::video_stream_index(footage)))
 			} else if any
 				.and_then(|a| a.downcast_ref::<SequenceBehavior>())
 				.is_some()
@@ -826,7 +841,7 @@ impl RenderTask {
 			}
 		};
 		match footage {
-			Some(filename) => Ok(VideoTicketParams {
+			Some((filename, stream_index)) => Ok(VideoTicketParams {
 				viewer: viewer_id.identity(),
 				project: project_uuid.clone(),
 				time,
@@ -836,7 +851,7 @@ impl RenderTask {
 				cache_dir: None,
 				cache_id: None,
 				cache_timebase: None,
-				footage: Some((filename, 0)),
+				footage: Some((filename, stream_index)),
 				montage: Vec::new(),
 				adjustments: Vec::new(),
 			}),
@@ -1772,7 +1787,23 @@ mod audio_export_tests {
 			track,
 			TimeRange::new(Rational::new(0, 1), Rational::new(2, 1)),
 		);
+		let proxy = std::env::temp_dir().join(format!("export-{}.a1.mp4", std::process::id()));
+		std::fs::File::create_new(&proxy).unwrap();
+		{
+			let mut guard = project.lock().unwrap();
+			let source = guard
+				.graph
+				.get_mut(footage)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<FootageBehavior>()
+				.unwrap();
+			source.set_proxy(proxy.to_str().unwrap(), 2, 0, 1, true);
+		}
 		let montage = RenderTask::audio_montage(&project, sequence, Rational::new(1, 1));
+		std::fs::remove_file(proxy).unwrap();
 		assert_eq!(montage.len(), 1);
 		assert_eq!(montage[0].filename, "clip.mp4");
 		assert_eq!(montage[0].stream_index, 2, "stream 0 is video");
@@ -1919,6 +1950,70 @@ mod audio_export_tests {
 
 		assert_eq!(node_length(&project, sequence), Rational::new(2, 1));
 		assert_eq!(video_length(&project, sequence), Rational::new(2, 1));
+	}
+
+	#[test]
+	fn video_montage_and_footage_ticket_propagate_nonzero_video_stream_index() {
+		let project = project();
+		let (sequence, track) = sequence_with_track(&project, TrackType::Video);
+		let footage = {
+			let (core, behavior) = quercus_node::footage::FootageBehavior::create();
+			let id = project.lock().unwrap().graph.add_node(core, behavior);
+			let mut guard = project.lock().unwrap();
+			let f = guard
+				.graph
+				.get_mut(id)
+				.and_then(|e| e.behavior.as_any_mut())
+				.and_then(|a| a.downcast_mut::<quercus_node::footage::FootageBehavior>())
+				.unwrap();
+			f.filename = "audio_first.mp4".to_string();
+			f.streams.push(StreamInfo {
+				index: 0,
+				is_video: false,
+				video: None,
+				audio: None,
+				duration: Rational::new(5, 1),
+			});
+			f.streams.push(StreamInfo {
+				index: 1,
+				is_video: true,
+				video: None,
+				audio: None,
+				duration: Rational::new(5, 1),
+			});
+			id
+		};
+		clip_on(
+			&project,
+			footage,
+			track,
+			TimeRange::new(Rational::new(0, 1), Rational::new(2, 1)),
+		);
+
+		let montage = RenderTask::video_montage(&project, sequence, Rational::new(1, 1));
+		assert_eq!(montage.len(), 1);
+		assert_eq!(montage[0].filename, "audio_first.mp4");
+		assert_eq!(
+			montage[0].stream_index, 1,
+			"video montage must forward the probed video stream container index"
+		);
+
+		// Direct footage-viewer tickets must forward the same non-zero index.
+		let render = RenderTask::new(
+			Task::new("footage", None),
+			None,
+			(project.clone(), footage),
+			ForceParams::default(),
+			None,
+		);
+		let ticket = render
+			.build_video_ticket(Rational::new(0, 1))
+			.expect("footage video ticket");
+		assert_eq!(
+			ticket.footage,
+			Some(("audio_first.mp4".to_string(), 1)),
+			"footage ticket must forward the probed video stream container index"
+		);
 	}
 }
 

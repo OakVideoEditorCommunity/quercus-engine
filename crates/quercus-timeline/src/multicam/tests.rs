@@ -1,7 +1,7 @@
 use super::*;
 use crate::util::{
-	block_clip_create, block_in, block_length, block_out, same_block, track_append_block,
-	track_block_at, track_block_count, NodeRef,
+	NodeRef, block_clip_create, block_in, block_length, block_out, same_block, track_append_block,
+	track_block_at, track_block_count,
 };
 use quercus_core::TimeRange;
 use quercus_node::block::ClipBlockBehavior;
@@ -378,6 +378,13 @@ fn switch_splits_and_copies_multicam() {
 	cmd.redo();
 	assert_eq!(track_block_count(&fx.track), 4);
 	let second_again = track_block_at(&fx.track, 1).unwrap();
+	assert!(
+		fx.project
+			.lock()
+			.unwrap()
+			.graph
+			.are_linked(second_again.id, linked_second)
+	);
 	let mc_second_again = multicam_of_expect(&fx, &second_again);
 	assert_eq!(current_of(&fx, &mc_second_again), 3);
 	let mc_first_again = multicam_of_expect(&fx, &track_block_at(&fx.track, 0).unwrap());

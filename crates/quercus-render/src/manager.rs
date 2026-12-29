@@ -46,6 +46,7 @@ use crate::ticket::{TicketArena, TicketId};
 use crate::worker::{GraphSnapshotStore, InlineDispatcher, JobDispatch};
 use quercus_core::backend::BackendKind;
 
+static DRAINING: AtomicBool = AtomicBool::new(false);
 static MANAGER: Mutex<Option<Arc<RenderManager>>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,8 +150,21 @@ impl RenderManager {
 	/// child processes); `Processes` spawns the quercus-worker pool;
 	/// `Pipeline` starts the M1 render/decode threads.
 	pub fn init_with_backend(choice: RenderBackendChoice) -> Result<()> {
+		Self::init_configured(choice, None)
+	}
+
+	/// Thread pipeline with separate OFX render jobs. The caller selects a
+	/// trusted worker executable. Discovery and UI actions remain local.
+	pub fn init_with_ofx_worker(worker: &path::Path) -> Result<()> {
+		if !worker.is_absolute() || !worker.is_file() {
+			return Err(Error::Invalid);
+		}
+		Self::init_configured(RenderBackendChoice::Pipeline, Some(worker.to_owned()))
+	}
+
+	fn init_configured(choice: RenderBackendChoice, worker: Option<path::PathBuf>) -> Result<()> {
 		let mut guard = lock(&MANAGER);
-		if guard.is_some() {
+		if guard.is_some() || DRAINING.load(Ordering::Acquire) {
 			return Err(Error::State);
 		}
 		let backend = BackendKind::from_user_config();
@@ -171,7 +185,7 @@ impl RenderManager {
 									viewer_id,
 									time,
 									params.render_size(),
-									false,
+									eval::interactive_intent(),
 								)? {
 									return Ok(crate::ticket::TicketPayload::Video(texture));
 								}
@@ -227,16 +241,20 @@ impl RenderManager {
 				// the producer's footage decodes rendezvous with. Audio
 				// stays inline, as on the process backend.
 				//
-				// No OFX host process: the in-process quercusplugin
-				// executor installed by the frontend renders plugins on the
-				// same render thread. This is what removes the worker
-				// process dependency; GPU texture sharing is not implied
-				// (the in-process executor's render path is still the
-				// CPU/GL-readback path).
-				ofxhost::install_client(None);
 				let pipeline = pipeline::PipelineBackend::new()?;
+				let host = if let Some(bin) = worker {
+					let client = ofxhost::OfxHost::new(ofxhost::OfxHostConfig {
+						host_bin: Some(bin),
+						..Default::default()
+					})?;
+					client.start()?;
+					Some(client)
+				} else {
+					None
+				};
+				ofxhost::install_client(host.clone());
 				let inline = InlineDispatcher::sync();
-				(pipeline.clone(), inline, None, None, Some(pipeline), None)
+				(pipeline.clone(), inline, None, None, Some(pipeline), host)
 			}
 		};
 		let tickets = Arc::new(TicketArena::new_with_audio_fallback(
@@ -302,7 +320,14 @@ impl RenderManager {
 
 	/// Shut down: cancel tickets, drain both dispatch backends.
 	pub fn shutdown() {
-		let manager = lock(&MANAGER).take();
+		let manager = {
+			let mut slot = lock(&MANAGER);
+			let current = slot.take();
+			if current.is_some() {
+				DRAINING.store(true, Ordering::Release);
+			}
+			current
+		};
 		if let Some(manager) = manager {
 			// Mark stopping FIRST: from here on `set_graph_snapshot`,
 			// `clear_graph_snapshot` and `poll` become no-ops, so a
@@ -310,16 +335,20 @@ impl RenderManager {
 			// dispatcher after it is drained.
 			manager.stopping.store(true, Ordering::Release);
 			manager.tickets.cancel_all();
-			// Stop routing plugin jobs to the OFX host before tearing it
-			// down (an in-flight submit fails out to a purple frame).
+			// Leave a stopped client installed until the queue drains.
+			// Queued renders must never fall through to local plugin code.
 			if let Some(host) = &manager.ofx_host {
-				ofxhost::install_client(None);
 				host.shutdown();
 			}
 			// Drain after the cancels so queued completions fire. Both
 			// dispatches are idempotent.
 			manager.dispatch.shutdown();
 			manager.audio_dispatch.shutdown();
+			crate::eval::preroll::drain();
+			crate::eval::static_layers::clear();
+			if manager.ofx_host.is_some() {
+				ofxhost::install_client(None);
+			}
 			// Release the graph snapshot (the file is retained: a worker
 			// may still hold the path for a late load_graph).
 			if let Some(path) = lock(&manager.current_snapshot).take() {
@@ -329,6 +358,7 @@ impl RenderManager {
 			// can reference a snapshot file once the dispatchers are down.
 			manager.snapshots.cleanup();
 			drop(manager);
+			DRAINING.store(false, Ordering::Release);
 		}
 	}
 

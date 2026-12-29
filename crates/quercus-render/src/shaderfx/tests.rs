@@ -863,3 +863,59 @@ fn all_registered_shaders_translate() {
 	);
 	assert!(!ok.is_empty(), "no shaders translated at all");
 }
+
+/// Both a wide and a tall remainder must fill without stretching. The source
+/// encodes coordinates in two channels, including values outside SDR bounds.
+#[test]
+fn gpu_crop_fill_centers_asymmetric_remainders() {
+	use quercus_node::value::{NodeValue, NodeValueRow};
+	let Some(ctx) = gpu() else {
+		eprintln!("no adapter; skipping");
+		return;
+	};
+	let (_, behavior) = quercus_node::factory::Factory::global()
+		.create_any("org.olivevideoeditor.Olive.crop")
+		.unwrap();
+	let glsl = behavior.shader_code("").unwrap();
+	let effect = compile_effect(&ctx, "test/crop", &glsl, false).unwrap();
+	let src = ctx.create_texture(8, 4).unwrap();
+	let dst = ctx.create_texture(8, 4).unwrap();
+	let source = f32_frame(8, 4, |i| [(i % 8) as f32, (i / 8) as f32, -0.5, 1.0]);
+	ctx.upload(src, &source).unwrap();
+	let render = |left, top, fill| {
+		let row = NodeValueRow::from([
+			("left_in".into(), NodeValue::Float(left)),
+			("top_in".into(), NodeValue::Float(top)),
+			("fill_in".into(), NodeValue::Boolean(fill)),
+		]);
+		run_effect(
+			&ctx,
+			&effect,
+			&row,
+			&[("tex_in".to_string(), src)],
+			dst,
+			(8, 4),
+			1,
+			None,
+		)
+		.unwrap();
+		ctx.download(dst).unwrap()
+	};
+	let mask = render(0.5, 0.0, false);
+	let left = render(0.5, 0.0, true);
+	let top = render(0.0, 0.5, true);
+	let empty = render(1.0, 0.0, true);
+	for i in 0..32 {
+		let x = i % 8;
+		let y = i / 8;
+		assert_eq!(
+			pixel(&mask, i),
+			if x < 4 { [0.0; 4] } else { pixel(&source, i) }
+		);
+		assert_eq!(pixel(&left, i), pixel(&source, (1 + y / 2) * 8 + 4 + x / 2));
+		assert_eq!(pixel(&top, i), pixel(&source, (2 + y / 2) * 8 + 2 + x / 2));
+		assert_eq!(pixel(&empty, i), [0.0; 4]);
+	}
+	ctx.destroy_texture(src);
+	ctx.destroy_texture(dst);
+}

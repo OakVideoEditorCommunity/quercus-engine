@@ -18,9 +18,12 @@ use std::sync::{Arc, Mutex};
 pub mod audio;
 pub mod auxiliary;
 mod captions;
+pub mod import;
 pub mod multicam;
 pub mod notify;
+pub mod paths;
 pub mod proxy;
+pub mod snapshot;
 pub mod subtitles;
 pub mod sync;
 
@@ -35,6 +38,21 @@ use quercus_timeline::workarea::TimelineWorkArea;
 
 use crate::codec::{copy_str_out, str_arg};
 use crate::node::{ProjectHandle, QUERCUS_NODE_ID_INVALID};
+
+#[derive(Clone)]
+struct SequenceState {
+	markers: Arc<Mutex<TimelineMarkerList>>,
+	workarea: Arc<Mutex<TimelineWorkArea>>,
+}
+
+impl SequenceState {
+	fn empty() -> Self {
+		Self {
+			markers: Arc::new(Mutex::new(TimelineMarkerList::new())),
+			workarea: Arc::new(Mutex::new(TimelineWorkArea::new())),
+		}
+	}
+}
 
 /// Mutable runtime context owned by one [`EditorSessionHandle`].
 ///
@@ -51,6 +69,7 @@ pub(crate) struct SessionState {
 	pub(crate) project: Arc<Mutex<Project>>,
 	/// Sequence used by commands that do not take an explicit sequence ID.
 	pub(crate) current_sequence: NodeId,
+	sequences: HashMap<NodeId, SequenceState>,
 	// Arc-backed marker/work-area objects can be shared with CHandle-compatible
 	// commands without creating short-lived native handles.
 	pub(crate) markers: Arc<Mutex<TimelineMarkerList>>,
@@ -81,6 +100,7 @@ impl SessionState {
 		Self {
 			project,
 			current_sequence: NodeId::INVALID,
+			sequences: HashMap::new(),
 			markers: Arc::new(Mutex::new(TimelineMarkerList::new())),
 			workarea: Arc::new(Mutex::new(TimelineWorkArea::new())),
 			clipboard: Vec::new(),
@@ -89,6 +109,23 @@ impl SessionState {
 			next_observer_id: 1,
 			proxy_tasks: HashMap::new(),
 		}
+	}
+
+	/// Reuse the original objects so pending undo commands keep their target.
+	pub(crate) fn select_sequence(&mut self, id: NodeId) {
+		if !self.current_sequence.valid() {
+			self.sequences.entry(id).or_insert_with(|| SequenceState {
+				markers: self.markers.clone(),
+				workarea: self.workarea.clone(),
+			});
+		}
+		let aux = self
+			.sequences
+			.entry(id)
+			.or_insert_with(SequenceState::empty);
+		self.current_sequence = id;
+		self.markers = aux.markers.clone();
+		self.workarea = aux.workarea.clone();
 	}
 
 	/// Takes the handle first so cleanup is idempotent even if called explicitly
@@ -118,17 +155,9 @@ fn rational_from_json(value: &serde_json::Value) -> Option<quercus_core::Rationa
 	Some(Rational::new(num, den))
 }
 
-/// Write the session's markers/work area into the project's settings map so
-/// the storage serializer persists them. The `.ove` writer escapes values.
-fn sync_auxiliary_to_settings(session: &EditorSessionHandle) {
-	let (project, markers, workarea) = {
-		let state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
-		(
-			state.project.clone(),
-			state.markers.clone(),
-			state.workarea.clone(),
-		)
-	};
+fn encode_auxiliary(state: &SequenceState) -> (String, String) {
+	let markers = &state.markers;
+	let workarea = &state.workarea;
 	let markers = {
 		let list = markers.lock().unwrap_or_else(|e| e.into_inner());
 		let mut out = Vec::with_capacity(list.size());
@@ -153,39 +182,110 @@ fn sync_auxiliary_to_settings(session: &EditorSessionHandle) {
 		})
 		.to_string()
 	};
-	let mut guard = project.lock().unwrap_or_else(|e| e.into_inner());
-	guard.settings.insert(MARKERS_SETTING.to_string(), markers);
-	guard
-		.settings
-		.insert(WORKAREA_SETTING.to_string(), workarea);
+	(markers, workarea)
 }
 
-/// Restores markers/work area from a project's settings after load.
-///
-/// Reads the `quercus.markers` and `quercus.workarea` JSON blobs written by
-/// [`sync_auxiliary_to_settings`] and replaces the session's live marker list
-/// and work area. Decoding is tolerant: malformed JSON, a non-array markers
-/// blob, or a marker/work-area entry without valid `in`/`out` rationals is
-/// skipped (the whole work-area entry is skipped, but markers already added
-/// are kept). A marker entry with a missing `name` or `color` falls back to
-/// `""`/`0`. Each blob replaces the session's live object only when it
-/// decodes; an absent or undecodable blob leaves that object untouched.
-fn restore_auxiliary_from_settings(session: &EditorSessionHandle) {
-	let (project, markers, workarea) = {
-		let state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
-		(
-			state.project.clone(),
-			state.markers.clone(),
-			state.workarea.clone(),
-		)
+/// Persist on the sequence node, since arena ids may change on reload.
+/// Keep the first sequence's legacy settings readable by older clients.
+fn sync_auxiliary_to_settings(session: &EditorSessionHandle) {
+	let (project, states) = {
+		let s = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+		let mut states = s.sequences.clone();
+		states.insert(
+			s.current_sequence,
+			SequenceState {
+				markers: s.markers.clone(),
+				workarea: s.workarea.clone(),
+			},
+		);
+		(s.project.clone(), states)
 	};
-	let (marker_json, workarea_json) = {
-		let guard = project.lock().unwrap_or_else(|e| e.into_inner());
-		(
+	let snapshots: HashMap<_, _> = states
+		.iter()
+		.map(|(&id, aux)| (id, encode_auxiliary(aux)))
+		.collect();
+	let mut project = project.lock().unwrap_or_else(|e| e.into_inner());
+	let mut legacy = None;
+	for id in project.graph.node_ids() {
+		let Some(seq) = project
+			.graph
+			.get_mut(id)
+			.and_then(|entry| entry.behavior.as_any_mut())
+			.and_then(|a| a.downcast_mut::<SequenceBehavior>())
+		else {
+			continue;
+		};
+		// A project-handle client may create the first sequence without
+		// selecting it through the session before taking a snapshot.
+		let data = snapshots
+			.get(&id)
+			.or_else(|| {
+				if legacy.is_none() {
+					snapshots.get(&NodeId::INVALID)
+				} else {
+					None
+				}
+			})
+			.cloned()
+			.unwrap_or_else(|| encode_auxiliary(&SequenceState::empty()));
+		seq.editor_state = serde_json::json!(data).to_string();
+		legacy.get_or_insert(data);
+	}
+	if let Some((markers, workarea)) = legacy.or_else(|| snapshots.get(&NodeId::INVALID).cloned()) {
+		project
+			.settings
+			.insert(MARKERS_SETTING.to_string(), markers);
+		project
+			.settings
+			.insert(WORKAREA_SETTING.to_string(), workarea);
+	}
+}
+
+/// Older projects have just one pair of settings, associated with the
+/// first sequence. A sequence's own data takes precedence.
+fn restore_auxiliary_from_settings(session: &EditorSessionHandle) {
+	let mut state = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+	let project = state.project.clone();
+	let guard = project.lock().unwrap_or_else(|e| e.into_inner());
+	if !state.current_sequence.valid() {
+		// Before the first sequence exists, the legacy settings hold project marks.
+		decode_auxiliary(
+			&SequenceState {
+				markers: state.markers.clone(),
+				workarea: state.workarea.clone(),
+			},
 			guard.settings.get(MARKERS_SETTING).cloned(),
 			guard.settings.get(WORKAREA_SETTING).cloned(),
-		)
-	};
+		);
+	}
+	for id in guard.graph.node_ids() {
+		let Some(seq) = editor_commands::sequence_behavior(&guard.graph, id) else {
+			continue;
+		};
+		let data = serde_json::from_str::<(String, String)>(&seq.editor_state);
+		let (markers, area) = match data {
+			Ok((m, w)) => (Some(m), Some(w)),
+			Err(_) if id == state.current_sequence => (
+				guard.settings.get(MARKERS_SETTING).cloned(),
+				guard.settings.get(WORKAREA_SETTING).cloned(),
+			),
+			Err(_) => continue,
+		};
+		let aux = state
+			.sequences
+			.entry(id)
+			.or_insert_with(SequenceState::empty);
+		decode_auxiliary(aux, markers, area);
+	}
+}
+
+fn decode_auxiliary(
+	aux: &SequenceState,
+	marker_json: Option<String>,
+	workarea_json: Option<String>,
+) {
+	let markers = &aux.markers;
+	let workarea = &aux.workarea;
 	if let Some(text) = marker_json {
 		if let Ok(Value::Array(items)) = serde_json::from_str(&text) {
 			let mut list = markers.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,7 +333,7 @@ pub struct EditorSessionHandle {
 }
 
 impl EditorSessionHandle {
-	fn project(&self) -> Arc<Mutex<Project>> {
+	pub(crate) fn project(&self) -> Arc<Mutex<Project>> {
 		self.inner
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
@@ -835,14 +935,8 @@ pub unsafe extern "C" fn quercus_editor_storage_last_error(
 	}
 }
 
-/// Selects a sequence and resets its sequence-local auxiliary state.
-///
-/// `id` must be the identity of a sequence node (a node whose behavior is
-/// [`SequenceBehavior`]) already present in the session's project. On a
-/// change of selection the marker list and work area are recreated empty,
-/// because they are per-sequence and are not reloaded from the project here;
-/// selecting the sequence that is already current leaves them untouched.
-/// Both are persisted with the project on the next save.
+/// Selects a sequence, restoring its marker list and work area.
+/// New sequences start with independent empty state.
 ///
 /// # Returns
 ///
@@ -881,11 +975,7 @@ pub unsafe extern "C" fn quercus_editor_set_current_sequence(
 		.inner
 		.lock()
 		.unwrap_or_else(|e| e.into_inner());
-	if state.current_sequence != id {
-		state.current_sequence = id;
-		state.markers = Arc::new(Mutex::new(TimelineMarkerList::new()));
-		state.workarea = Arc::new(Mutex::new(TimelineWorkArea::new()));
-	}
+	state.select_sequence(id);
 	true
 }
 
@@ -1078,6 +1168,27 @@ pub unsafe extern "C" fn quercus_editor_add_clip_audio_effect(
 		return false;
 	};
 	editor_commands::add_clip_audio_effect(&project, clip, type_id, index).is_ok()
+}
+
+/// Move a complete effect to its final zero-based position as one undo entry.
+/// Invalid indices fail. Moving to the current position is a successful no-op.
+///
+/// # Safety
+/// The session must be null or live throughout the call. Edits use the global undo lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_editor_move_clip_audio_effect(
+	session: *const EditorSessionHandle,
+	clip: u64,
+	from: i32,
+	to: i32,
+) -> bool {
+	let Some((project, clip)) = (unsafe { editor_audio_clip(session, clip) }) else {
+		return false;
+	};
+	let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+		return false;
+	};
+	editor_commands::move_clip_audio_effect(&project, clip, from, to).is_ok()
 }
 
 /// Removes one entry of a clip's audio effect chain as one undo entry.
@@ -1329,6 +1440,38 @@ mod tests {
 	}
 
 	#[test]
+	fn unselected_sequence_preserves_project_marks_on_snapshot() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		unsafe {
+			let session = quercus_editor_new();
+			auxiliary::add_marker_for_test(session, "Before selection");
+			let project = quercus_editor_project(session);
+			crate::node::quercus_sequence_create(project, b"A".as_ptr(), 1);
+			sync_auxiliary_to_settings(&*session);
+			let restored = quercus_editor_from_project_handle(project);
+			assert_eq!(auxiliary::quercus_editor_marker_count(restored), 1);
+			quercus_editor_release(restored);
+			quercus_editor_release(session);
+		}
+	}
+
+	#[test]
+	fn first_sequence_inherits_project_marks() {
+		let _undo_lock = crate::editor_commands::test_lock();
+		unsafe {
+			let session = quercus_editor_new();
+			auxiliary::add_marker_for_test(session, "Before sequence");
+			let first = quercus_editor_create_sequence(session, b"A".as_ptr(), 1);
+			assert_eq!(auxiliary::quercus_editor_marker_count(session), 1);
+			quercus_editor_create_sequence(session, b"B".as_ptr(), 1);
+			assert_eq!(auxiliary::quercus_editor_marker_count(session), 0);
+			assert!(quercus_editor_set_current_sequence(session, first));
+			assert_eq!(auxiliary::quercus_editor_marker_count(session), 1);
+			quercus_editor_release(session);
+		}
+	}
+
+	#[test]
 	fn session_owns_current_sequence_and_auxiliary_queries() {
 		let _undo_lock = crate::editor_commands::test_lock();
 		unsafe {
@@ -1377,6 +1520,10 @@ mod tests {
 				0,
 				"sequence switch resets aux state"
 			);
+			assert!(quercus_editor_set_current_sequence(session, sequence));
+			assert_eq!(auxiliary::quercus_editor_marker_count(session), 1);
+			assert!(quercus_editor_set_current_sequence(session, second));
+			assert_eq!(auxiliary::quercus_editor_marker_count(session), 0);
 			assert!(!quercus_editor_set_current_sequence(session, u64::MAX));
 			assert_eq!(quercus_editor_current_sequence(session), second);
 			quercus_editor_release(session);

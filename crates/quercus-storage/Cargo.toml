@@ -28,7 +28,7 @@ quercus-otio = { version = "=0.8.0-beta-rc1", path = "../quercus-otio" }
 # Database backends via SeaORM (sync facade: a private current-thread
 # runtime drives the async API behind the synchronous C ABI; see
 # backends/database.rs). sqlx-postgres + sqlx-sqlite cover PG/SQLite.
-sea-orm = { version = "2", features = ["sqlx-postgres", "sqlx-sqlite", "runtime-tokio"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "sqlx-sqlite", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 # The write-through session manager (src/writethrough.rs) subscribes to
 # the quercusundo process-wide undo stack's command-success observers, so a

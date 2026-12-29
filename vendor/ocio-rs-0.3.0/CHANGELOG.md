@@ -1,0 +1,200 @@
+# Changelog
+
+All notable changes to `ocio-rs` will be documented in this file.
+
+The format is based on Keep a Changelog, and this project follows Semantic
+Versioning as closely as practical for a still-maturing binding crate.
+
+## [Unreleased]
+
+## [0.3.0] - 2026-10-23
+
+### Breaking
+
+- Support OpenColorIO `>= 2.4.1, < 2.6` as the baseline, with previously
+  unconditional 2.5-only API now requiring the additive `v2_5` feature
+  (`>= 2.5.1, < 2.6`)
+- GPU texture binding indexes and uniform offsets are now `Option` metadata;
+  manual texture insertion returns `Result<Option<u32>>`
+- Remove the nonexistent `OptimizationFlags::PAIR_IDENTITY_EXPONENT` constant
+  and correct optimization bit positions and presets to match native OCIO
+
+### Added
+
+- Explicit `system` backend feature for installed OpenColorIO, including
+  distribution and GStreamer plugin consumers
+- Build-configuration regression coverage for installed prefixes, legacy
+  installations without pkg-config metadata, bundled `auto` fallback, and
+  system-installed static OpenColorIO dependencies
+
+### Changed
+
+- Installed OpenColorIO discovery now uses `system-deps`, accepts the supported
+  `>= 2.4.1, < 2.6` ABI range, and recognizes both `opencolorio` and the upstream
+  `OpenColorIO` pkg-config package name
+- Weekly/manual bundled CI now validates Linux, macOS, and Windows
+- Default backend selection is deterministic stub mode without a backend
+  feature or explicit legacy override; real backend failures never become stubs
+- Document the 0.3 migration, system/shared usage, and release branch synchronization
+
+### Fixed
+
+- `Config::color_spaces()` and `looks()` now enumerate names through typed
+  accessors instead of interpreting object handles as C strings; the temporary
+  color-space set is released, and fallible `try_*` list queries are available
+- `Interpolation::Default` and `Best` now send OCIO's valid `254` and `255` values
+- Windows bundled builds no longer require a pkg-config executable
+- Keep AddressSanitizer instrumentation on the explicit Linux target instead
+  of instrumenting host proc-macro crates
+- Vendored minizip-ng consistently uses bundled classic zlib even on zlib-ng hosts
+- Report real-OCIO tests as ignored in stub mode instead of counting early returns
+  as successful native tests
+- `OCIO_INSTALL_DIR` once again supports custom pkg-config prefixes and the
+  legacy `include`/`lib` directory layout, including extension dependency and
+  Windows runtime-library directories
+- `SYSTEM_DEPS_OPENCOLORIO_BUILD_INTERNAL=auto` now reaches the registered
+  bundled source fallback instead of failing because its metadata and closure
+  keys did not match
+- Static system OpenColorIO builds now link the transitive expat, yaml-cpp,
+  Imath, pystring, minizip-ng, zlib, and macOS framework dependencies
+- Windows stub builds no longer compile bundled-only helpers and imports,
+  keeping strict no-default-features Clippy clean
+
+## [0.2.1] - 2026-07-15
+
+### Added
+
+- Safe `Config` static-query APIs for builtin/interchange color-space
+  identification and display/virtual-view comparisons, with OCIO exceptions
+  surfaced as `Result`
+- Global `resolve_config_path` and `extract_ocioz_archive` helpers backed by
+  OCIO 2.5, including explicit stub-mode rejection for archive extraction
+- Global OCIO logging and explicitly `unsafe` environment-variable helpers;
+  the latter retain OCIO's documented process-wide synchronization requirement
+- A safe process-global logging callback with Rust-owned lifetime management,
+  serialized updates, and panic isolation at the OCIO FFI boundary
+- A safe, length-aware process-global compute-hash callback that preserves
+  binary `std::string` values and isolates Rust panics at the OCIO FFI boundary
+- Typed Context resolution helpers that return the OCIO context variables used
+  during string or file-location expansion without exposing raw handles
+
+### Fixed
+
+- Context search-path and string-variable counts now expose fallible `try_*`
+  variants, distinguishing bridge failures from a legitimate zero count
+- Color-space, look, and view-transform interchange-attribute getters now
+  expose invalid-name OCIO errors through their `try_*` APIs
+- Deprecated raw `Config` static-query entry points now retain bridge errors,
+  and their pointer ownership contracts match the ABI they actually accept
+- File and viewing-rule name lookups now expose missing-rule OCIO errors
+  through `try_index_for_rule`, without changing their legacy lookup fallbacks
+- Built-in config recommendation queries now preserve OCIO invalid-index
+  errors through a fallible API, and registry wrappers release their bridge
+  handles on drop
+- GPU shader descriptor uniform and texture lookups now preserve OCIO
+  out-of-range errors through their `try_*` APIs
+- Make `FormatMetadata` child wrappers resilient to OCIO sibling-vector
+  reallocation while preserving live parent/child mutations
+- Display instantiation from monitor names and ICC profiles now has fallible
+  Config APIs that retain OCIO exceptions instead of silently returning a
+  sentinel index
+- Single-entry LUT1D/LUT3D reads now use direct, fallible bridge calls instead
+  of copying the complete LUT; full-LUT reads validate allocation sizes before
+  allocation
+
+- CPU pixel-buffer helpers now reject short/default strides, C++ `ptrdiff_t`
+  byte-stride overflows, and misaligned multi-byte packed slices before
+  passing Rust-owned data to OCIO
+- Config display, view, role, virtual-display, and active-list queries now
+  expose fallible `try_*` variants that preserve bridge failures; transform
+  getters and unknown future transform type tags also avoid silently losing
+  bridge errors or owned handles
+- Config lookup/default/file-rule queries and `FileRules` string getters now
+  expose fallible `try_*` variants, so invalid indices and C++ bridge failures
+  are distinguishable from ordinary missing values
+- `Context` cache, path, string-variable, and file-resolution queries now
+  preserve C++ exceptions through fallible `try_*` APIs
+- `ColorSpaceSet` name and object lookups now distinguish bridge failures from
+  absent color spaces through fallible `try_*` APIs
+- Config metadata and cache-id queries now preserve bridge failures through
+  fallible `try_*` APIs, including context-specialized cache identifiers
+- Built-in config registry name, YAML, and by-name config queries now preserve
+  bridge failures through fallible `try_*` APIs
+- Built-in transform registry style and description queries now preserve bridge
+  failures through fallible `try_*` APIs
+- `ConfigIOProxy` config-text and fast-LUT-hash queries now preserve bridge
+  failures through fallible `try_*` APIs
+- `ViewingRules` string queries now preserve invalid-index and bridge failures
+  through fallible `try_*` APIs
+- Owned-handle creation and copy paths for Config, FileRules, ViewingRules,
+  ColorSpace, and Look now retain C++ exceptions for their Rust `Result` APIs
+- Processor CPU/GPU optimization paths plus ViewTransform and Baker handle
+  creation now retain C++ exceptions for their Rust `Result` APIs
+- Matrix transform factory helpers now retain C++ exceptions for their Rust
+  `Result` APIs
+- `GroupTransform::try_transform` now distinguishes OCIO index errors from a
+  missing transform while preserving compatibility with `transform`
+- `ColorSpace::category_by_index` exposes the full authored category list
+  instead of limiting safe callers to the first category
+
+## [0.2.0] - 2026-07-02
+
+### Added
+
+- Broad OCIO 2.5 safe-wrapper and bridge parity, covering `Config`,
+  `Context`, `Processor`, `CPUProcessor`, `GPUProcessor`, `GpuShaderDesc`,
+  `DynamicProperty`, `FormatMetadata`, `ProcessorMetadata`, `ViewingRules`,
+  `Baker`, `GroupTransform`, `NamedTransform`, `ColorSpace`, `ColorSpaceSet`,
+  and the full OCIO 2.5 transform family with real bridge-backed behavior
+- Bundled runtime validation for `DynamicProperty` interactions across
+  `Processor` and `CPUProcessor`, including per-`CPUProcessor` dynamic state
+  isolation and CPU pixel execution for exposure, grading, and matrix paths
+- Bundled runtime validation for `GpuShaderDesc` extraction: shader text,
+  uniforms, textures, descriptor configuration, dynamic-property access,
+  manual shader-text assembly, and manual texture/uniform insertion
+- Bundled runtime validation for `Config` collection mutation, display-view
+  management, runtime settings, `ConfigIOProxy`, `FileRules`, and
+  `ViewingRules` safe wrapper behavior
+- Bundled runtime validation for `Baker` output, `CDLTransform`,
+  `FileTransform`, `ExponentTransform`, `GradingPrimaryTransform`,
+  `GradingToneTransform`, `GradingRGBCurveTransform`,
+  `GradingHueCurveTransform`, `FixedFunctionTransform`, `LogTransform`,
+  `LogAffineTransform`, `LogCameraTransform`, `Lut1DTransform`,
+  `Lut3DTransform`, `RangeTransform`, `ExposureContrastTransform`,
+  `ViewTransform`, `DisplayViewTransform`, `Look`, and `LookTransform`
+- Real bundled-package validation for `ocio-sys`, including offline packaged
+  bundled builds that exercise `cargo build --features bundled --offline`
+  from the extracted package directory
+- Parity checker reporting `822/822` OCIO C++ header methods bridged with
+  `1066` bridge.hpp functions, `1067` `lib.rs` declarations, and `1050`
+  bridge-backed safe-wrapper matches
+- Multi-platform stub CI coverage across Linux, macOS, and Windows for
+  `--no-default-features` test and example execution
+- Release and contribution documentation for build, packaging, and
+  verification workflows
+
+### Changed
+
+- API surface now targets real OCIO 2.5 behavior: stubs have been replaced
+  with bridge-backed implementations across the exposed wrapper layer
+- Packaged `ocio-sys` crate vendors the upstream OpenColorIO source tree
+  plus transitive dependency sources, enabling offline bundled builds from
+  the published package
+- README and release guidance now match the actual build gating logic for
+  real OCIO mode (`OCIO_RS_ENABLE_REAL=1` or `--features bundled`)
+- Project status and migration guidance describe `0.2.0` as a broadly
+  usable early-adopter OCIO 2.5 line rather than a placeholder cleanup
+  release
+- Release-readiness guidance reflects a clean parity report and green
+  fmt/clippy/stub/bundled/doc verification
+
+### Fixed
+
+- Packaged bundled builds no longer depend on cloning upstream OCIO
+  dependency sources for the current supported bundled configuration
+
+## [0.1.1] - 2026-05-20
+
+### Added
+
+- Initial published crate line targeting OpenColorIO 2.5.2

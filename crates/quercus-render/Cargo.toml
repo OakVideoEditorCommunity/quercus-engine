@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+base64 = "0.22.1"
 quercus-core = { version = "=0.8.0-beta-rc1", path = "../quercus-core" }
 # Direct Rust calls (single-lib unification): the decode bridge calls
 # quercuscodec's ffi, the node bridge calls quercusnode's ffi. Both directions
@@ -42,11 +43,13 @@ libc = "0.2"
 # M15 S1: the render-worker NDJSON control protocol (src/ipc.rs moved here
 # from quercus-worker so both ends of the pipe link one copy; src/procpool.rs
 # is the main-process side).
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 # Cache identity UUIDs (src/cache.rs): v4 generation and the canonical
 # braced text form replace the hand-rolled xorshift RNG + hex formatting.
 uuid = { version = "1", features = ["v4"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+i_overlay = { version = "3.4.1", default-features = false }
 
 [dev-dependencies]
 # quercuscodec is also a plain dependency above; the dev-dependency re-entry

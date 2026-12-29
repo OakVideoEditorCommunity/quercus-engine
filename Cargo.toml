@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["crates/quercus-speech"] # Standalone CMake library
 default-members = ["crates/quercus-engine", "crates/quercus-engine-rs"]
 resolver = "2"
 
@@ -19,3 +20,7 @@ opt-level = 1
 # Keep the standalone engine workspace on the same patched binding as Oak's
 # downstream workspace. Besides the GCC/zlib fixes, this revision models C
 # strings with c_char, which is required on aarch64 Linux.
+
+[patch.crates-io]
+ocio-rs = { path = "vendor/ocio-rs-0.3.0" }
+ocio-sys = { path = "vendor/ocio-sys-0.3.0" }

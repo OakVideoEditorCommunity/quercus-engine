@@ -269,6 +269,28 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 			.to_string();
 		assert_eq!(quercus_storage_library_count(u, ul), 1);
 		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("First"));
+		assert!(quercus_storage_library_list_json(ptr::null(), 0, ptr::null_mut(), 0) < 0);
+		let len = quercus_storage_library_list_json(u, ul, ptr::null_mut(), 0);
+		assert!(len > 2);
+		let mut short = [42u8; 3];
+		assert_eq!(
+			quercus_storage_library_list_json(u, ul, short.as_mut_ptr(), 2),
+			len
+		);
+		assert_eq!(short, [b'[', 0, 42]);
+		let mut listing = vec![42u8; len as usize + 1];
+		assert_eq!(
+			quercus_storage_library_list_json(u, ul, listing.as_mut_ptr(), listing.len()),
+			len
+		);
+		assert_eq!(listing.pop(), Some(0));
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&listing).unwrap(),
+			serde_json::json!([{
+				"name": "First", "uuid": uuid,
+				"modified_at": quercus_storage_library_modified_at(u, ul, 0)
+			}])
+		);
 		assert!(quercus_storage_library_created_at(u, ul, 0) >= 0);
 		assert!(quercus_storage_library_modified_at(u, ul, 0) >= 0);
 		// An initialized but sequence-less project derives zero stats.
@@ -278,12 +300,64 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 		assert_eq!(quercus_storage_library_footage_count(u, ul, 0), 0);
 
 		let (id, idl) = arg(&uuid);
+		let details = quercus_storage_library_details_json;
+		assert!(details(u, ul, ptr::null(), 0, ptr::null_mut(), 0) < 0);
+		assert!(details(u, ul, name, name_len, ptr::null_mut(), 0) < 0);
+		let size = details(u, ul, id, idl, ptr::null_mut(), 0);
+		assert!(size > 0);
+		assert_eq!(details(u, ul, id, idl, short.as_mut_ptr(), 2), size);
+		assert_eq!(short, [b'{', 0, 42]);
+		let mut data = vec![42u8; size as usize + 1];
+		assert_eq!(details(u, ul, id, idl, data.as_mut_ptr(), data.len()), size);
+		assert_eq!(data.pop(), Some(0));
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+			serde_json::json!({"modified_at":quercus_storage_library_modified_at(u, ul, 0),
+                "duration_ms":0,"track_count":0,"clip_count":0,"footage_count":0})
+		);
 		let (renamed, renamed_len) = arg("Renamed");
 		assert_eq!(
 			quercus_storage_library_rename(u, ul, id, idl, renamed, renamed_len),
 			quercus_storage::error::QUERCUSSTORAGE_OK
 		);
 		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Renamed"));
+
+		let (old, old_len) = arg("First");
+		assert_eq!(
+			quercus_storage_library_delete_if_named(u, ul, id, idl, old, old_len),
+			quercus_storage::error::QUERCUSSTORAGE_E_NOT_FOUND
+		);
+		assert_eq!(
+			quercus_storage_library_rename_if_named(u, ul, id, idl, old, old_len, old, old_len),
+			quercus_storage::error::QUERCUSSTORAGE_E_NOT_FOUND
+		);
+		assert_eq!(
+			quercus_storage_library_rename_if_named(
+				u,
+				ul,
+				id,
+				idl,
+				renamed,
+				renamed_len,
+				old,
+				old_len
+			),
+			0
+		);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("First"));
+		assert_eq!(
+			quercus_storage_library_rename_if_named(
+				u,
+				ul,
+				id,
+				idl,
+				old,
+				old_len,
+				renamed,
+				renamed_len
+			),
+			0
+		);
 
 		// Duplicate: fresh uuid, `<name> (copy)` default name.
 		let mut copy_buf = [0u8; 128];
@@ -344,10 +418,138 @@ fn library_create_list_rename_duplicate_export_import_delete() {
 			Some("First")
 		);
 
-		assert_eq!(
-			quercus_storage_library_delete(u, ul, id, idl),
-			quercus_storage::error::QUERCUSSTORAGE_OK
+		let mut row = 0;
+		let head = quercus_storage_library_revision(u, ul, id, idl, &mut row);
+		assert!(head >= 0);
+		let selected = format!(
+			"{}?project={uuid}",
+			String::from_utf8_lossy(std::slice::from_raw_parts(u, ul))
 		);
+		let session = quercus_storage_open(selected.as_ptr(), selected.len(), std::ptr::null_mut());
+		assert!(!session.is_null());
+		let (key, kl) = arg("projectname");
+		let (title, tl) = arg("Edited");
+		assert!(crate::node::quercus_project_set_setting(
+			session, key, kl, title, tl
+		));
+		let commit =
+			|expected| quercus_storage_library_save_at(session, u, ul, id, idl, row, expected);
+		assert!(commit(-1) < 0);
+		assert!(
+			quercus_storage_library_save_at(
+				session,
+				u,
+				ul,
+				copy_uuid.as_ptr(),
+				copy_uuid.len(),
+				row,
+				head
+			) < 0
+		);
+		let next = commit(head);
+		assert_eq!(next, head + 1);
+		assert_eq!(
+			commit(head),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		let cache = b"custom-cache";
+		assert!(crate::node::quercus_project_set_cache_location(
+			session,
+			2,
+			cache.as_ptr(),
+			cache.len()
+		));
+		let next = next + 1;
+		assert_eq!(commit(next - 1), next);
+		let reopened =
+			quercus_storage_open(selected.as_ptr(), selected.len(), std::ptr::null_mut());
+		assert!(!reopened.is_null());
+		let mut mode = 0;
+		let mut data = [0u8; 64];
+		assert_eq!(
+			crate::node::quercus_project_cache_location(
+				reopened,
+				&mut mode,
+				data.as_mut_ptr(),
+				data.len()
+			),
+			cache.len() as i32
+		);
+		assert_eq!(mode, 2);
+		assert_eq!(&data[..cache.len()], cache);
+		crate::node::quercus_project_release(reopened);
+		assert_eq!(commit(next), next);
+		let (token, tl) = arg("0123456789abcdef0123456789abcdef");
+		let (owner, ol) = arg("Editor 🎬");
+		let lease = |action, out| {
+			quercus_storage_library_lease(
+				u, ul, id, idl, row, next, token, tl, owner, ol, action, out, 257,
+			)
+		};
+		let leased =
+			|| quercus_storage_library_save_leased(session, u, ul, id, idl, row, next, token, tl);
+		let rename = |r, seq, from: &str, to: &str, writer| {
+			quercus_storage_library_rename_leased(
+				u,
+				ul,
+				id,
+				idl,
+				from.as_ptr(),
+				from.len(),
+				to.as_ptr(),
+				to.len(),
+				r,
+				seq,
+				writer,
+				tl,
+			)
+		};
+		assert!(rename(row, next, "Renamed", "Live", token) < 0);
+		assert!(lease(99, ptr::null_mut()) < 0);
+		assert!(leased() < 0);
+		assert_eq!(lease(0, ptr::null_mut()), 0);
+		let other = b"fedcba9876543210fedcba9876543210";
+		assert!(rename(row, next, "Renamed", "Live", other.as_ptr()) < 0);
+		assert!(rename(row + 1, next, "Renamed", "Live", token) < 0);
+		assert!(rename(row, next + 1, "Renamed", "Live", token) < 0);
+		assert!(rename(row, next, "Renamed", " ", token) < 0);
+		assert_eq!(rename(row, next, "Renamed", "Live", token), 0);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Live"));
+		assert!(rename(row, next, "Renamed", "Stale", token) < 0);
+		assert_eq!(rename(row, next, "Live", "Renamed", token), 0);
+		let mut holder = [0u8; 257];
+		assert!(lease(0, holder.as_mut_ptr()) > 0);
+		assert_eq!(&holder[..ol], "Editor 🎬".as_bytes());
+		assert_eq!(lease(1, ptr::null_mut()), 0);
+		assert!(commit(next) < 0);
+		assert_eq!(leased(), next);
+		assert_eq!(lease(2, ptr::null_mut()), 0);
+		assert!(leased() < 0);
+		assert_eq!(
+			quercus_storage_library_revision(u, ul, id, idl, &mut 0),
+			next
+		);
+		assert_eq!(library_name_for(u, ul, &uuid).as_deref(), Some("Renamed"));
+		let delete = |r, seq| {
+			quercus_storage_library_delete_at(u, ul, id, idl, renamed, renamed_len, r, seq)
+		};
+		assert!(delete(row + 1, next) < 0);
+		assert!(delete(row, next + 1) < 0);
+		assert_eq!(delete(row, next), quercus_storage::error::QUERCUSSTORAGE_OK);
+		assert_eq!(
+			commit(next),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		assert_eq!(quercus_storage_save(session, u, ul, 0), 0);
+		let mut new_row = 0;
+		let new_seq = quercus_storage_library_revision(u, ul, id, idl, &mut new_row);
+		assert!(new_seq >= 0 && new_row != row);
+		assert_eq!(
+			commit(new_seq),
+			i64::from(quercus_storage::error::QUERCUSSTORAGE_E_STATE)
+		);
+		assert_eq!(quercus_storage_library_delete(u, ul, id, idl), 0);
+		crate::node::quercus_project_release(session);
 		assert_eq!(quercus_storage_library_count(u, ul), 2);
 		assert!(
 			quercus_storage_library_delete(u, ul, id, idl) < 0,
@@ -477,4 +679,17 @@ fn register_and_unregister_slots() {
 		assert!(!quercus_storage_unregister_transport(-1));
 		assert!(!quercus_storage_unregister_transport(9999));
 	}
+}
+
+#[test]
+fn pg_row_preserves_connection_query() {
+	let plain = StorageUri::parse("quercusdb+pg://user@host/db").unwrap();
+	for id in ["", "a&sslmode=disable", "a?project=b", "bad#row", "a\0b"] {
+		assert!(library_row_uri(&plain, id).is_err());
+	}
+	let base = StorageUri::parse("quercusdb+pg://user@host/db?sslmode=require").unwrap();
+	assert_eq!(
+		library_row_uri(&base, "uuid").unwrap().body,
+		"user@host/db?sslmode=require&project=uuid"
+	);
 }

@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use crate::node::NodeId;
 use crate::types::TimeRange;
 
-use super::{EditorSession, KeyframeInterpolation, Rational};
+use super::{EditorSession, KeyframeInterpolation, ParameterKeyframe, Rational};
 
 /// One clip audio effect-chain entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -755,6 +755,28 @@ impl EditorSession {
 				value,
 			)
 		}
+	}
+
+	/// Returns stored keys in absolute sequence time order, including keys
+	/// outside the clip span and keys on disabled effects. Values are Float
+	/// PODs in `key.value.pod.unwrap().f[0]`. Handles are relative offsets.
+	///
+	/// Use `None` with `"audio_gain"`, or a zero-based effect index with
+	/// `"volume_in"` (Volume) or `"panning_in"` (Pan). Whitespace is trimmed.
+	/// A static target returns `Some(vec![])`. Invalid targets, indices that
+	/// overflow `i32`, and malformed keyframes return `None`.
+	pub fn clip_audio_keyframes(
+		&self,
+		clip: NodeId,
+		effect_index: Option<usize>,
+		input_id: &str,
+	) -> Option<Vec<ParameterKeyframe>> {
+		let index = effect_index
+			.map(i32::try_from)
+			.transpose()
+			.ok()?
+			.unwrap_or(-1);
+		super::params::read_clip_audio_keyframes(self, clip, index, input_id)
 	}
 
 	/// Inserts or replaces one audio keyframe on a clip's base gain or built-in

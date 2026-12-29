@@ -5,9 +5,10 @@
 //! existing clip commands give undo/serialization for free. A dedicated
 //! subtitle-block track is a later phase.
 //!
-//! Styling is applied to the Text clip's direct `text3` generator. The text
-//! node only has inputs for font family/size, fill color, outline and
-//! vertical alignment; the style's margins and line spacing have no matching
+//! Styling is applied to the `text3` generator at the source of the Text
+//! clip's effect chain. The text node only has inputs for font family/size,
+//! fill color, outline and vertical alignment; the style's margins and line
+//! spacing have no matching
 //! input and are carried for API compatibility only. The text node also has
 //! no separate outline-enable input, so a style enables the outline whenever
 //! [`SubtitleStyle::outline_width`] is greater than zero. `align` is defined
@@ -92,9 +93,8 @@ impl SubtitleStyle {
 	///
 	/// Font size must be finite and positive, outline width must be finite and
 	/// non-negative, every color channel must be finite, and `align` must be
-	/// one of the documented 0/1/2 selectors. The ignored margin and line
-	/// spacing values are still required to be finite so a bad style is never
-	/// silently accepted.
+	/// one of the documented 0/1/2 selectors. Margins and line spacing are not
+	/// applied to text3 and therefore do not participate in validation.
 	pub fn validate(&self) -> Result<(), String> {
 		if !self.font_size.is_finite() || self.font_size <= 0.0 {
 			return Err(format!(
@@ -114,15 +114,6 @@ impl SubtitleStyle {
 		] {
 			if !color.iter().all(|channel| channel.is_finite()) {
 				return Err(format!("subtitle style: {name} must have finite channels"));
-			}
-		}
-		for (name, value) in [
-			("margin_h", self.margin_h),
-			("margin_v", self.margin_v),
-			("line_spacing", self.line_spacing),
-		] {
-			if !value.is_finite() {
-				return Err(format!("subtitle style: {name} must be finite"));
 			}
 		}
 		if !(0..=2).contains(&self.align) {
@@ -145,6 +136,11 @@ fn vertical_alignment(align: i32) -> i64 {
 	}
 }
 
+fn subtitle_text_source(graph: &Graph, clip: NodeId) -> Option<NodeId> {
+	crate::effect::media_source(graph, clip)
+		.or_else(|| graph.connected_output(clip, clip_input::TEXTURE_INPUT, -1))
+}
+
 /// Builds the one undoable multi command that writes every text3 style input.
 ///
 /// The commands are assembled before any is pushed, so a missing node/input
@@ -153,9 +149,7 @@ fn vertical_alignment(align: i32) -> i64 {
 fn push_style_commands(p: &ProjectRef, clip: NodeId, style: &SubtitleStyle) -> Result<(), String> {
 	let commands = {
 		let guard = lock(p);
-		let source = guard
-			.graph
-			.connected_output(clip, clip_input::TEXTURE_INPUT, -1)
+		let source = subtitle_text_source(&guard.graph, clip)
 			.ok_or_else(|| "subtitle style: the clip has no texture source".to_string())?;
 		let type_id = node_type_id(&guard.graph, source);
 		if type_id != TEXT_FOOTAGE_TYPE_ID {
@@ -203,8 +197,8 @@ fn push_style_commands(p: &ProjectRef, clip: NodeId, style: &SubtitleStyle) -> R
 /// Applies `style` to one subtitle Text clip as ONE undo row labelled
 /// "Subtitle Style".
 ///
-/// The clip must be a clip whose direct texture source is the text3
-/// generator (`org.olivevideoeditor.Olive.text3`); anything else is
+/// The clip must have a text3 generator (`org.olivevideoeditor.Olive.text3`)
+/// at the source of its texture effect chain; anything else is
 /// rejected. If an outer undo group is already open (for example during a
 /// styled import) the multi command joins that group instead of creating a
 /// second row.
@@ -310,8 +304,8 @@ fn text_value(graph: &Graph, node: NodeId) -> Option<String> {
 /// `project` is the project graph (locked while collecting), `sequence` the
 /// sequence whose video tracks are scanned and `path` the SRT file to write
 /// (created or overwritten). For each video-track clip the exporter takes its
-/// in/out points (converted to seconds) and the text of the node connected to
-/// the clip's `TEXTURE_INPUT` via [`text_value`]; clips without a range or a
+/// in/out points (converted to seconds) and the text at the source of the
+/// clip's texture effect chain via [`text_value`]; clips without a range or a
 /// text source are skipped silently. Cues are sorted by start time and then
 /// by end time, then written by `write_srt`. Returns the cue count (0 produces
 /// an empty file).
@@ -332,11 +326,7 @@ pub fn export_srt(project: &ProjectRef, sequence: NodeId, path: &Path) -> Result
 				let Some((in_r, out_r, _)) = clip_range(&guard.graph, *block) else {
 					continue;
 				};
-				let Some(source) =
-					guard
-						.graph
-						.connected_output(*block, clip_input::TEXTURE_INPUT, -1)
-				else {
+				let Some(source) = subtitle_text_source(&guard.graph, *block) else {
 					continue;
 				};
 				let Some(text) = text_value(&guard.graph, source) else {
@@ -367,8 +357,8 @@ mod tests;
 /// Reads the style currently applied to `clip`'s Text source.
 ///
 /// `project` is the project graph (locked for the read) and `clip` the clip
-/// block whose text styling should be recovered. Follows the clip's
-/// `TEXTURE_INPUT` to its source node; returns `None` when the clip has no
+/// block whose text styling should be recovered. Follows the clip's texture
+/// effect chain to its source node; returns `None` when the clip has no
 /// texture input or the source is not a `text3` node (the text footprint the
 /// subtitle importer creates), otherwise a [`SubtitleStyle`] with every field
 /// read from the source's standard inputs: `font_family_in`
@@ -379,9 +369,7 @@ mod tests;
 /// the vertical alignment lands in `align`.
 pub fn read_subtitle_style(project: &ProjectRef, clip: NodeId) -> Option<SubtitleStyle> {
 	let guard = lock(project);
-	let source = guard
-		.graph
-		.connected_output(clip, clip_input::TEXTURE_INPUT, -1)?;
+	let source = subtitle_text_source(&guard.graph, clip)?;
 	if guard.graph.get(source)?.behavior.type_id() != "org.olivevideoeditor.Olive.text3" {
 		return None;
 	}

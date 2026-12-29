@@ -50,12 +50,13 @@ use std::collections::HashSet;
 use std::iter;
 use std::sync::{Arc, Mutex};
 
+use crate::util::ParkedEntry;
 use quercus_core::Rational;
 use quercus_node::block::clip_input;
-use quercus_node::graph::{Graph, NodeEntry};
+use quercus_node::graph::Graph;
 use quercus_node::id::NodeId;
 use quercus_node::nodes::multicamnode::{
-	MultiCamNode, CURRENT_INPUT, SEQUENCE_INPUT, SEQUENCE_TYPE_INPUT,
+	CURRENT_INPUT, MultiCamNode, SEQUENCE_INPUT, SEQUENCE_TYPE_INPUT,
 };
 use quercus_node::project::Project;
 use quercus_node::track::TrackType;
@@ -63,7 +64,7 @@ use quercus_node::value::NodeValue;
 use quercus_undo::undocommand::UndoCommand;
 
 use crate::undosplit::BlockSplitPreservingLinksCommand;
-use crate::util::{block_in, block_kind, block_out, block_track, BlockKind, NodeRef};
+use crate::util::{BlockKind, NodeRef, block_in, block_kind, block_out, block_track};
 
 /// Undo label for [`multicam_enable`] (C++
 /// `tr("Multi-Cam Enabled On %1 Clip(s)")`).
@@ -306,7 +307,7 @@ struct EnableState {
 	multicam: Option<NodeId>,
 	/// Detached arena entry while the node is out of the graph between
 	/// `undo` and the next `redo`.
-	entry: Option<NodeEntry>,
+	entry: Option<ParkedEntry>,
 	/// `sequence_type_in` value (the clip's track type ordinal).
 	sequence_type: i32,
 	/// Inputs the sequence fed along the clip's chain before the enable
@@ -408,7 +409,7 @@ impl MultiCamEnableCommand {
 				.unwrap_or_else(|poisoned| poisoned.into_inner());
 			// Re-attach the node if a previous undo detached it.
 			if let Some(entry) = st.entry.take() {
-				p.graph.add_entry(entry, mc);
+				entry.restore(&mut p.graph, mc);
 			}
 			// Set the sequence type selector (the clip's track type).
 			if let Some(entry) = p.graph.get_mut(mc) {
@@ -459,7 +460,7 @@ impl MultiCamEnableCommand {
 			// Detach the multicam node (identity preserved for the next
 			// redo).
 			if st.entry.is_none() {
-				st.entry = p.graph.take_node(mc);
+				st.entry = ParkedEntry::take(&mut p.graph, mc);
 			}
 		}
 	}
@@ -504,12 +505,15 @@ struct DisableState {
 	/// The sequence the multicam pulled angles from (from its
 	/// `sequence_in` edge).
 	sequence: NodeId,
+	/// The wizard also wires each camera clip into an array element.
+	/// Removing the node detaches these edges together with sequence_in.
+	inputs: Vec<(NodeId, String, i32)>,
 	/// The multicam's output edges `(target, input_id, element)` that
 	/// must be re-wired straight to the sequence.
 	outputs: Vec<(NodeId, String, i32)>,
 	/// Detached arena entry while the node is out of the graph between
 	/// `undo` and the next `redo`.
-	entry: Option<NodeEntry>,
+	entry: Option<ParkedEntry>,
 }
 
 /// `MultiCamDisableCommand` — bypass a clip's `MultiCamNode` and remove it
@@ -550,7 +554,10 @@ impl MultiCamDisableCommand {
 			let Some(mc) = clip_find_multicam(&clip) else {
 				continue;
 			};
-			let (sequence, outputs) = {
+			if self.state.iter().any(|st| st.multicam == mc.id) {
+				continue;
+			}
+			let (sequence, inputs, outputs) = {
 				let p = clip
 					.project
 					.lock()
@@ -560,7 +567,7 @@ impl MultiCamDisableCommand {
 					.connected_output(mc.id, SEQUENCE_INPUT, -1)
 					.unwrap_or(NodeId::INVALID);
 				let outputs = p.graph.output_connections(mc.id);
-				(sequence, outputs)
+				(sequence, p.graph.input_connections(mc.id), outputs)
 			};
 			if sequence == NodeId::INVALID {
 				// No connected sequence: nothing to bypass back to; leave
@@ -570,6 +577,7 @@ impl MultiCamDisableCommand {
 			self.state.push(DisableState {
 				multicam: mc.id,
 				sequence,
+				inputs,
 				outputs,
 				entry: None,
 			});
@@ -595,7 +603,7 @@ impl MultiCamDisableCommand {
 				.unwrap_or_else(|poisoned| poisoned.into_inner());
 			// Re-attach the node if a previous undo detached it.
 			if let Some(entry) = st.entry.take() {
-				p.graph.add_entry(entry, st.multicam);
+				entry.restore(&mut p.graph, st.multicam);
 			}
 			// Re-wire outputs to the sequence.
 			for (target, input, element) in &st.outputs {
@@ -604,7 +612,7 @@ impl MultiCamDisableCommand {
 			}
 			// Detach the multicam (the sequence_in edge goes with it).
 			if st.entry.is_none() {
-				st.entry = p.graph.take_node(st.multicam);
+				st.entry = ParkedEntry::take(&mut p.graph, st.multicam);
 			}
 		}
 	}
@@ -624,7 +632,7 @@ impl MultiCamDisableCommand {
 				.lock()
 				.unwrap_or_else(|poisoned| poisoned.into_inner());
 			if let Some(entry) = st.entry.take() {
-				p.graph.add_entry(entry, st.multicam);
+				entry.restore(&mut p.graph, st.multicam);
 			}
 			// The sequence now feeds every output directly; re-route them
 			// through the multicam and restore the sequence_in edge.
@@ -632,9 +640,9 @@ impl MultiCamDisableCommand {
 				p.graph.disconnect(st.sequence, *target, input, *element);
 				p.graph.connect(st.multicam, *target, input, *element).ok();
 			}
-			p.graph
-				.connect(st.sequence, st.multicam, SEQUENCE_INPUT, -1)
-				.ok();
+			for (source, input, element) in &st.inputs {
+				p.graph.connect(*source, st.multicam, input, *element).ok();
+			}
 			sync_multicam_sequence(&mut p.graph, st.multicam, Some(st.sequence));
 		}
 	}

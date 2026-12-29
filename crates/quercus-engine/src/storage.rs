@@ -97,8 +97,20 @@ pub(crate) fn default_library() -> Result<StorageUri, i32> {
 /// (`<base>?project=<uuid>`). Backends read the `project` query parameter
 /// in `load`/`save`; `library_list` keeps receiving the bare root.
 pub(crate) fn library_row_uri(base: &StorageUri, uuid: &str) -> Result<StorageUri, i32> {
-	StorageUri::parse(&format!("{}?project={uuid}", base.to_uri_string()))
-		.map_err(|_| quercus_storage::error::QUERCUSSTORAGE_E_INVALID)
+	// A row identifier must never inject PostgreSQL connection options.
+	if uuid.is_empty() || uuid.contains(['&', '?', '#', '\0']) {
+		return Err(quercus_storage::error::QUERCUSSTORAGE_E_INVALID);
+	}
+	let separator = if base.scheme == "quercusdb+pg" && base.body.contains('?') {
+		'&'
+	} else {
+		'?'
+	};
+	StorageUri::parse(&format!(
+		"{}{separator}project={uuid}",
+		base.to_uri_string()
+	))
+	.map_err(|_| quercus_storage::error::QUERCUSSTORAGE_E_INVALID)
 }
 
 /// A default-library URI selecting one project row.
@@ -797,6 +809,91 @@ pub unsafe extern "C" fn quercus_storage_library_count(uri: *const u8, uri_len: 
 	}
 }
 
+/// Release a private SQLite copy from the built-in connection cache.
+/// The caller must own the copy exclusively and release its project handles
+/// first. No project is saved or file removed. Unopened copies are a no-op.
+///
+/// # Returns
+///
+/// Zero on success or a negative storage error.
+///
+/// # Safety
+///
+/// `uri` must reference `uri_len` readable bytes of a SQLite library root URI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_close_sqlite_copy(uri: *const u8, uri_len: usize) -> i32 {
+	let Some(text) = (unsafe { str_arg(uri, uri_len) }) else {
+		return code(Error::Invalid);
+	};
+	let Ok(parsed) = StorageUri::parse(text) else {
+		return code(Error::Invalid);
+	};
+	std::thread::scope(|scope| {
+		std::thread::Builder::new()
+			.spawn_scoped(scope, || {
+				quercus_storage::backends::database::DatabaseBackend::shared()
+					.close_sqlite_copy(&parsed)
+					.map_or_else(code, |_| 0)
+			})
+			.ok()
+			.and_then(|t| t.join().ok())
+			.unwrap_or_else(|| code(Error::Invalid))
+	})
+}
+
+/// Returns one consistent project listing in backend order, as a UTF-8 JSON
+/// array with `uuid`, `name` and `modified_at` (Unix seconds). No project content
+/// is opened. Each call performs one listing, including size queries.
+/// SQLite can initialize or migrate on first use. PostgreSQL only checks the schema.
+///
+/// # Arguments
+///
+/// * `uri` - library root URI, encoded as UTF-8.
+/// * `uri_len` - URI size in bytes.
+/// * `buf` - optional destination. Pass null to query the size.
+/// * `buf_len` - destination capacity including the terminating NUL.
+///
+/// # Returns
+///
+/// Full byte count excluding NUL or a negative storage error. Only parse
+/// the result if the returned count is smaller than the capacity. A short
+/// buffer contains a truncated prefix. A retry may see a newer listing.
+///
+/// # Safety
+///
+/// `uri` must point to `uri_len` readable bytes. A non-null `buf` must
+/// have `buf_len` writable bytes, separate from the input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_list_json(
+	uri: *const u8,
+	uri_len: usize,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	#[derive(serde::Serialize)]
+	struct Entry {
+		uuid: String,
+		name: String,
+		modified_at: i64,
+	}
+	let projects = match library_projects(uri, uri_len) {
+		Ok(rows) => rows,
+		Err(e) => return e,
+	};
+	let entries: Vec<_> = projects
+		.into_iter()
+		.map(|row| Entry {
+			uuid: row.uuid,
+			name: row.name,
+			modified_at: row.modified_at,
+		})
+		.collect();
+	match serde_json::to_string(&entries) {
+		Ok(json) if json.len() < i32::MAX as usize => copy_str_out(&json, buf, buf_len),
+		_ => code(Error::Invalid),
+	}
+}
+
 /// Shared body of `..._library_name_at` and `..._library_uuid_at`: copies
 /// either the display name (`name == true`) or the uuid of the library row at
 /// `index` out through `copy_str_out`.
@@ -990,6 +1087,387 @@ pub unsafe extern "C" fn quercus_storage_library_rename(
 	}
 }
 
+/// Delete the named row atomically, rejecting stale library selections.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_delete_if_named(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_delete_if_named(&parsed, uuid, expected) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Delete only the backed-up version. Reject renamed, modified, replaced or leased rows.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_delete_at(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	row: i64,
+	sequence: i64,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_delete_at(&parsed, uuid, expected, (row, sequence)) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Rename the named row atomically, rejecting stale library selections.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_rename_if_named(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	new_name: *const u8,
+	new_name_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected), Some(new_name)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+		unsafe { str_arg(new_name, new_name_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let backend = match writethrough::library_backend(&parsed) {
+		Ok(backend) => backend,
+		Err(e) => return code(e),
+	};
+	match backend.library_rename_if_named(&parsed, uuid, expected, new_name) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Rename library metadata only while the supplied writer lease, row, revision and name match.
+///
+/// # Safety
+/// All string pointers must be valid for the supplied UTF-8 byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_rename_leased(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	expected: *const u8,
+	expected_len: usize,
+	new_name: *const u8,
+	new_name_len: usize,
+	row: i64,
+	sequence: i64,
+	session: *const u8,
+	session_len: usize,
+) -> i32 {
+	let (Some(uri), Some(uuid), Some(expected), Some(new_name), Some(session)) = (
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+		unsafe { str_arg(expected, expected_len) },
+		unsafe { str_arg(new_name, new_name_len) },
+		unsafe { str_arg(session, session_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	let Ok(parsed) = StorageUri::parse(uri) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID;
+	};
+	use quercus_storage::backends::database::DatabaseBackend;
+	match DatabaseBackend::shared().rename_leased(
+		&parsed,
+		uuid,
+		expected,
+		new_name,
+		(row, sequence),
+		session,
+	) {
+		Ok(()) => quercus_storage::error::QUERCUSSTORAGE_OK,
+		Err(e) => code(e),
+	}
+}
+
+/// Open a historical project state if its row identity and head revision match.
+/// Returns a new owned project handle, or null when the revision is stale,
+/// unavailable, or its journal cannot be replayed completely.
+///
+/// # Safety
+/// Both strings must be readable for their declared UTF-8 lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_open_at(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected_head: i64,
+	seq: i64,
+) -> *mut ProjectHandle {
+	let Some(uuid) = (unsafe { str_arg(uuid, uuid_len) }) else {
+		return ptr::null_mut();
+	};
+	if uuid.is_empty()
+		|| row_id <= 0
+		|| expected_head < 0
+		|| seq < 0
+		|| seq > expected_head
+	{
+		return ptr::null_mut();
+	}
+	let (parsed, backend) = match library_for(uri, uri_len) {
+		Ok(resolved) => resolved,
+		Err(_) => return ptr::null_mut(),
+	};
+	let handle = match backend.library_open_at(&parsed, uuid, (row_id, expected_head), seq) {
+		Ok(handle) => handle,
+		Err(_) => return ptr::null_mut(),
+	};
+	let arc = unsafe { nodeutil::project_arc(&handle) }.ok();
+	nodeutil::release_project(handle);
+	let Some(inner) = arc else {
+		return ptr::null_mut();
+	};
+	match quercus_ofx_plugin::node::rebind_ofx_nodes_for_load(inner.clone()) {
+		Ok(_) => ProjectHandle::from_arc(inner),
+		Err(_) => ptr::null_mut(),
+	}
+}
+
+/// Read the journal head from a consistent library snapshot.
+///
+/// # Safety
+/// Both strings must be readable for their declared UTF-8 lengths. row_id must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_revision(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: *mut i64,
+) -> i64 {
+	let (Some(uri), Some(uuid)) = (unsafe { str_arg(uri, uri_len) }, unsafe {
+		str_arg(uuid, uuid_len)
+	}) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	};
+	if row_id.is_null() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| writethrough::library_backend(&parsed)?.library_revision(&parsed, uuid))
+		.map(|(row, seq)| {
+			unsafe {
+				*row_id = row;
+			}
+			seq
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
+/// Commit a matching project without creating missing rows or overwriting newer edits.
+///
+/// # Safety
+/// The project must be live, with exclusive access. Strings must be readable
+/// for their declared UTF-8 lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_save_at(
+	project: *const ProjectHandle,
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+) -> i64 {
+	let (Some(project), Some(uri), Some(uuid)) = (
+		unsafe { project.as_ref() },
+		unsafe { str_arg(uri, uri_len) },
+		unsafe { str_arg(uuid, uuid_len) },
+	) else {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	};
+	if expected < 0 {
+		return quercus_storage::error::QUERCUSSTORAGE_E_INVALID.into();
+	}
+	let inner = project.project().clone();
+	if crate::ofx::host::sync_project_ofx_private_data(&inner).is_err() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_FORMAT.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| {
+			let backend = writethrough::library_backend(&parsed)?;
+			backend.library_save_at(&inner, &parsed, uuid, (row_id, expected))
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
+/// Manage a SQLite or PostgreSQL project writer lease. Operation 0 acquires
+/// the specified row and revision for 90 seconds, 1 renews a live lease and
+/// 2 releases it. Generate a fresh 32-hex-digit session ID for each open.
+/// The public owner label is 1 to 256 UTF-8 bytes on acquisition.
+///
+/// # Returns
+///
+/// Zero on success, negative storage error on failure, or positive remaining
+/// seconds on contention. Only on contention, writes the current owner's
+/// display name to the optional output (257 bytes suffice including NUL).
+///
+/// # Safety
+///
+/// All UTF-8 input slices must be readable for their respective lengths.
+/// Non-null output must be writable for its capacity and disjoint from inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_lease(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+	session: *const u8,
+	session_len: usize,
+	owner: *const u8,
+	owner_len: usize,
+	operation: i32,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i64 {
+	use quercus_storage::backends::database::{
+		DatabaseBackend,
+		leases::{Action, Outcome},
+	};
+	let (Some(uri), Some(uuid), Some(session), Some(owner)) = (unsafe {
+		(
+			str_arg(uri, uri_len),
+			str_arg(uuid, uuid_len),
+			str_arg(session, session_len),
+			str_arg(owner, owner_len),
+		)
+	}) else {
+		return code(Error::Invalid).into();
+	};
+	let op = match operation {
+		0 => Action::Acquire,
+		1 => Action::Renew,
+		2 => Action::Release,
+		_ => return code(Error::Invalid).into(),
+	};
+	match StorageUri::parse(uri).and_then(|parsed| {
+		DatabaseBackend::shared().writer_lease(
+			&parsed,
+			uuid,
+			(row_id, expected),
+			session,
+			owner,
+			op,
+		)
+	}) {
+		Ok(Outcome::Granted) => 0,
+		Ok(Outcome::Busy(name, remaining)) => {
+			copy_str_out(&name, buf, buf_len);
+			remaining
+		}
+		Err(e) => code(e).into(),
+	}
+}
+
+/// Save at the specified row and revision only with a matching, unexpired
+/// writer lease. Returns the new journal sequence or a negative storage error.
+/// Never retry with a different session ID or a refreshed revision.
+///
+/// # Safety
+///
+/// The project must be a live handle and each UTF-8 input slice must remain
+/// readable for the supplied length throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_save_leased(
+	project: *const ProjectHandle,
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	row_id: i64,
+	expected: i64,
+	session: *const u8,
+	session_len: usize,
+) -> i64 {
+	use quercus_storage::backends::database::DatabaseBackend;
+	let (Some(project), Some(uri), Some(uuid), Some(session)) = (unsafe {
+		(
+			project.as_ref(),
+			str_arg(uri, uri_len),
+			str_arg(uuid, uuid_len),
+			str_arg(session, session_len),
+		)
+	}) else {
+		return code(Error::Invalid).into();
+	};
+	let inner = project.project().clone();
+	if crate::ofx::host::sync_project_ofx_private_data(&inner).is_err() {
+		return quercus_storage::error::QUERCUSSTORAGE_E_FORMAT.into();
+	}
+	StorageUri::parse(uri)
+		.and_then(|parsed| {
+			DatabaseBackend::shared().save_leased(
+				&inner,
+				&parsed,
+				uuid,
+				(row_id, expected),
+				session,
+			)
+		})
+		.unwrap_or_else(|e| code(e).into())
+}
+
 /// Creation time of the library row at `index`, as Unix seconds (UTC); -1 when
 /// the row or its metadata is unavailable.
 ///
@@ -1057,6 +1535,63 @@ fn library_stats(uri: *const u8, uri_len: usize, index: i32) -> Option<LibraryPr
 	let parsed = StorageUri::parse(text).ok()?;
 	let backend = writethrough::library_backend(&parsed).ok()?;
 	library_project_stats(backend.as_ref(), &parsed, &info.uuid)
+}
+
+/// Returns manager details for one listed project as UTF-8 JSON. Performs one
+/// listing and at most one graph replay regardless of the number of fields.
+/// Use a database snapshot if metadata and stats must reflect the same instant.
+/// The object contains Unix seconds `modified_at`, `duration_ms`, `track_count`,
+/// `clip_count` and `footage_count`. Missing rows and failed stats are errors.
+///
+/// # Arguments
+///
+/// * `uri` - UTF-8 library URI of `uri_len` bytes.
+/// * `uuid` - UTF-8 project identifier of `uuid_len` bytes.
+/// * `buf` - optional output of `buf_len` bytes including the trailing NUL.
+///
+/// # Returns
+///
+/// Full size excluding NUL, or a negative storage error. Retry a truncated
+/// result with at least one byte more than the returned length.
+///
+/// # Safety
+///
+/// Input slices must be readable for the supplied lengths. A non-null output
+/// must be writable for the supplied capacity and disjoint from both inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_storage_library_details_json(
+	uri: *const u8,
+	uri_len: usize,
+	uuid: *const u8,
+	uuid_len: usize,
+	buf: *mut u8,
+	buf_len: usize,
+) -> i32 {
+	let Some(id) = (unsafe { str_arg(uuid, uuid_len) }).filter(|s| !s.is_empty()) else {
+		return code(Error::Invalid);
+	};
+	let (base, backend) = match library_for(uri, uri_len) {
+		Ok(pair) => pair,
+		Err(e) => return e,
+	};
+	let rows = match backend.library_list(&base) {
+		Ok(rows) => rows,
+		Err(e) => return code(e),
+	};
+	let Some(row) = rows.iter().find(|row| row.uuid == id) else {
+		return code(Error::NotFound);
+	};
+	let Some(stats) = library_project_stats(backend.as_ref(), &base, id) else {
+		return code(Error::Failed("cannot read manager details".into()));
+	};
+	let details = serde_json::json!({
+		"modified_at": row.modified_at,
+		"duration_ms": stats.duration_ms,
+		"track_count": stats.track_count,
+		"clip_count": stats.clip_count,
+		"footage_count": stats.footage_count,
+	});
+	copy_str_out(&details.to_string(), buf, buf_len)
 }
 
 /// Duration of the library row at `index` in milliseconds, derived from the

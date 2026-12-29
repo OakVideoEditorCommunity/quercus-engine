@@ -361,6 +361,7 @@ pub unsafe extern "C" fn quercus_ofx_plugin_context_at(
 /// inert (their render entry short-circuits).
 #[unsafe(no_mangle)]
 pub extern "C" fn quercus_ofx_shutdown() {
+	quercus_ofx_plugin::suites::dialog::shutdown();
 	quercus_ofx_clear_viewer();
 	ofx::interact::shutdown();
 	unsafe { quercus_ofx_set_progress_handler(None, None, ptr::null_mut()) };

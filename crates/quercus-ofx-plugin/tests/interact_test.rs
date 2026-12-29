@@ -33,7 +33,7 @@
 //! (distinguishable from the CPU path).
 //!
 //! Gates: the event tests do not depend on GL and run on any platform; the
-//! draw tests require macOS + `QUERCUS_GPU_TESTS` (the GL acceptance
+//! draw tests require macOS or Linux and `QUERCUS_GPU_TESTS` (the GL acceptance
 //! convention, always skipped in CI).
 
 use quercus_ofx_plugin::gl_bridge;
@@ -327,8 +327,8 @@ fn instance_destroy_cleans_up_interact() {
 #[test]
 fn interact_draw_renders_plugin_colours() {
 	common::with_host(|| {
-		if !cfg!(target_os = "macos") {
-			common::skip("GL bridge is only implemented on macOS");
+		if !cfg!(any(target_os = "macos", target_os = "linux")) {
+			common::skip("Draw primitives require macOS or Linux");
 			return;
 		}
 		if !common::gpu_available() {

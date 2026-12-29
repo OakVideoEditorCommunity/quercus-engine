@@ -581,6 +581,34 @@ footage_rational! {
 	quercus_footage_video_length => video_length,
 }
 
+/// Duration in seconds of one video stream, in video-only probe order.
+/// Returns a null rational for a missing stream and zero for unknown duration.
+///
+/// # Safety
+///
+/// `project` must be null or a live project handle for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_footage_video_stream_length(
+	project: *const ProjectHandle,
+	id: u64,
+	ordinal: i32,
+) -> QuercusRational {
+	let null = QuercusRational { num: 0, den: 0 };
+	let (Some(id), Ok(index)) = (node_id(id), usize::try_from(ordinal)) else {
+		return null;
+	};
+	with_project(project, |p| {
+		behavior_as::<FootageBehavior>(p, id)?
+			.streams
+			.iter()
+			.filter(|stream| stream.is_video)
+			.nth(index)
+			.map(|stream| QuercusRational::from_native(&stream.duration))
+	})
+	.flatten()
+	.unwrap_or(null)
+}
+
 /// Reads the footage's optional source-start timecode into `*out`.
 ///
 /// The value exists only when the footage was probed with a known source-start
@@ -1152,6 +1180,58 @@ block_rational! {
 	quercus_block_media_out => |c| c.media_out(),
 }
 
+/// Original still-image footprint in sequence pixels. Returns false for
+/// ordinary footage and legacy clips that fill the sequence.
+///
+/// # Safety
+/// The project must be live or null. Both output pointers must be writable
+/// for one i32 or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_still_extent(
+	project: *const ProjectHandle,
+	id: u64,
+	width: *mut i32,
+	height: *mut i32,
+) -> bool {
+	let Some(id) = node_id(id) else { return false };
+	let Some((w, h)) =
+		with_project(project, |p| block_core(p, id).and_then(|c| c.still_extent)).flatten()
+	else {
+		return false;
+	};
+	if width.is_null() || height.is_null() {
+		return false;
+	}
+	// SAFETY: caller supplies writable outputs, checked for null above.
+	unsafe {
+		width.write(w);
+		height.write(h);
+	}
+	true
+}
+
+/// Convert timeline time to source time, or return a null rational on invalid input.
+///
+/// # Safety
+/// The project must be a live handle or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_media_time(
+	project: *const ProjectHandle,
+	id: u64,
+	time: QuercusRational,
+) -> QuercusRational {
+	let null = QuercusRational { num: 0, den: 0 };
+	let Some(id) = node_id(id).filter(|_| time.den > 0) else {
+		return null;
+	};
+	with_project(project, |p| {
+		block_core(p, id)
+			.map(|core| QuercusRational::from_native(&core.media_time(time.to_native())))
+	})
+	.flatten()
+	.unwrap_or(null)
+}
+
 /// The track's display height in pixels.
 ///
 /// Converts the stored internal height to pixels (rounded) and floors it at 24 px,
@@ -1504,6 +1584,8 @@ pub unsafe extern "C" fn quercus_node_color(project: *const ProjectHandle, id: u
 }
 
 /// The footage node connected to a clip block.
+/// Follow the live texture input through unambiguous, linear effects.
+/// Only legacy clips without a texture connection use the stored assignment.
 ///
 /// # Returns
 ///
@@ -1522,12 +1604,34 @@ pub unsafe extern "C" fn quercus_block_footage(project: *const ProjectHandle, id
 		return QUERCUS_NODE_ID_INVALID;
 	};
 	with_project(project, |p| {
-		behavior_as::<ClipBlockBehavior>(p, id)
-			.and_then(|c| c.footage)
-			.map(|f| f.identity())
-			.unwrap_or(QUERCUS_NODE_ID_INVALID)
+		let clip = behavior_as::<ClipBlockBehavior>(p, id)?;
+		let Some(mut node) =
+			p.graph
+				.connected_output(id, quercus_node::block::clip_input::TEXTURE_INPUT, -1)
+		else {
+			return clip
+				.footage
+				.filter(|&f| behavior_as::<FootageBehavior>(p, f).is_some());
+		};
+		let mut seen = std::collections::HashSet::new();
+		while behavior_as::<FootageBehavior>(p, node).is_none() {
+			if !seen.insert(node) || behavior_as::<SequenceBehavior>(p, node).is_some() {
+				return None;
+			}
+			let inputs = p.graph.input_connections(node);
+			let [(upstream, input, -1)] = inputs.as_slice() else {
+				return None;
+			};
+			let primary = &p.graph.get(node)?.core.effect_input;
+			if primary.is_empty() || primary != input {
+				return None;
+			}
+			node = *upstream;
+		}
+		Some(node)
 	})
-	.unwrap_or(QUERCUS_NODE_ID_INVALID)
+	.flatten()
+	.map_or(QUERCUS_NODE_ID_INVALID, |f| f.identity())
 }
 
 /// The multicam node feeding a block's texture input, when there is one.
@@ -3202,6 +3306,88 @@ pub unsafe extern "C" fn quercus_node_disconnect(
 mod edit_tests {
 	use super::*;
 
+	#[test]
+	fn block_footage_tracks_live_input() {
+		use quercus_node::block::clip_input::TEXTURE_INPUT;
+		let handle = ProjectHandle {
+			inner: Project::new(),
+		};
+		let (clip, a, b) = {
+			let mut p = handle.inner.lock().unwrap();
+			let (core, behavior) = quercus_node::block::clip_create();
+			let clip = p.graph.add_node(core, behavior);
+			let (core, behavior) = FootageBehavior::create();
+			let a = p.graph.add_node(core, behavior);
+			let (core, behavior) = FootageBehavior::create();
+			let b = p.graph.add_node(core, behavior);
+			(clip, a, b)
+		};
+		let source = |node: NodeId| unsafe { quercus_block_footage(&handle, node.identity()) };
+		assert_eq!(source(a), QUERCUS_NODE_ID_INVALID);
+		for node in [a, b] {
+			assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+			let _ = handle
+				.inner
+				.lock()
+				.unwrap()
+				.graph
+				.connect(node, clip, TEXTURE_INPUT, -1);
+			assert_eq!(source(clip), node.identity());
+			handle
+				.inner
+				.lock()
+				.unwrap()
+				.graph
+				.disconnect_input(clip, TEXTURE_INPUT, -1);
+		}
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+		let (volume, mix) = {
+			let mut p = handle.inner.lock().unwrap();
+			let graph = &mut p.graph;
+			graph
+				.get_mut(clip)
+				.unwrap()
+				.behavior
+				.as_any_mut()
+				.unwrap()
+				.downcast_mut::<ClipBlockBehavior>()
+				.unwrap()
+				.footage = Some(a);
+			let factory = quercus_node::factory::Factory::global();
+			let (core, behavior) = factory
+				.create_any("org.olivevideoeditor.Olive.volume")
+				.unwrap();
+			let volume = graph.add_node(core, behavior);
+			let (core, behavior) = factory
+				.create_any("org.olivevideoeditor.Olive.keymix")
+				.unwrap();
+			let mix = graph.add_node(core, behavior);
+			(volume, mix)
+		};
+		assert_eq!(source(clip), a.identity());
+		{
+			let mut p = handle.inner.lock().unwrap();
+			p.graph.connect(b, volume, "samples_in", -1).unwrap();
+			p.graph.connect(volume, clip, TEXTURE_INPUT, -1).unwrap();
+		}
+		assert_eq!(source(clip), b.identity());
+		{
+			let mut p = handle.inner.lock().unwrap();
+			p.graph.disconnect_input(clip, TEXTURE_INPUT, -1);
+			p.graph.connect(a, mix, "mask_in", -1).unwrap();
+			p.graph.connect(mix, clip, TEXTURE_INPUT, -1).unwrap();
+		}
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+		handle
+			.inner
+			.lock()
+			.unwrap()
+			.graph
+			.connect(b, mix, "tex_in", -1)
+			.unwrap();
+		assert_eq!(source(clip), QUERCUS_NODE_ID_INVALID);
+	}
+
 	fn temp_clip(name: &str) -> String {
 		let dir = std::env::temp_dir().join(format!(
 			"quercusengine_nodeedit_{}_{}",
@@ -3472,6 +3658,9 @@ pub unsafe extern "C" fn quercus_project_save_to_bytes(
 		Ok(xml) => xml,
 		Err(_) => return QUERCUSSTORAGE_E_FORMAT,
 	};
+	if i32::try_from(xml.len()).is_err() {
+		return QUERCUSSTORAGE_E_FORMAT;
+	}
 	copy_str_out(&xml, buf, cap)
 }
 
@@ -3757,7 +3946,8 @@ pub unsafe extern "C" fn quercus_project_set_output_color_spec(
 /// renders from edits made while they run.
 ///
 /// The copy is taken under the project lock and owns its own graph and node
-/// behaviours, so mutating either project does not affect the other. The
+/// behaviours. It preserves live node IDs, including their generations, so
+/// the original viewer ID selects the same sequence in the snapshot. The
 /// returned handle has reference count 1 and must be released with
 /// `quercus_project_release`; it is not installed as the active project (see
 /// `quercus_project_set_active`).
@@ -3783,7 +3973,7 @@ pub unsafe extern "C" fn quercus_project_deep_copy(
 			.inner
 			.lock()
 			.unwrap_or_else(|e| e.into_inner());
-		guard.deep_copy()
+		guard.render_snapshot()
 	};
 	match copy {
 		Ok(inner) => {
@@ -4698,4 +4888,171 @@ mod persist_tests {
 			quercus_project_release(project);
 		}
 	}
+}
+
+/// Returns output rows (zero for automatic), or -1 for invalid/no audio.
+/// Writes native input count and, when provided, the output-major coefficients.
+///
+/// # Safety
+/// The project must be live. inputs must be writable, and gains must be
+/// null or point to capacity writable floats, disjoint from inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_footage_audio_routing(
+	project: *const ProjectHandle,
+	id: u64,
+	inputs: *mut i32,
+	gains: *mut f32,
+	capacity: usize,
+) -> i32 {
+	if inputs.is_null() {
+		return -1;
+	}
+	let Some(id) = node_id(id) else { return -1 };
+	with_project(project, |p| {
+		let f = behavior_as::<FootageBehavior>(p, id)?;
+		let layout = f.audio_params(0)?.channel_layout;
+		let n = layout.count_ones() as usize;
+		if n == 0 {
+			return None;
+		}
+		unsafe {
+			inputs.write(n as i32);
+		}
+		let Some((mask, weights)) = &f.routing else {
+			return Some(0);
+		};
+		if *mask != layout {
+			return None;
+		}
+		if !gains.is_null() {
+			if capacity < weights.len() {
+				return None;
+			}
+			unsafe {
+				std::ptr::copy_nonoverlapping(weights.as_ptr(), gains, weights.len());
+			}
+		}
+		Some((weights.len() / n) as i32)
+	})
+	.flatten()
+	.unwrap_or(-1)
+}
+
+/// Read a transition's outgoing and incoming clips (0 for the open side),
+/// widths in seconds and stable shader index.
+///
+/// # Safety
+/// The project must be null or live. Each output must point to writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_transition_info(
+	project: *const ProjectHandle,
+	id: u64,
+	previous: *mut u64,
+	next: *mut u64,
+	left: *mut QuercusRational,
+	right: *mut QuercusRational,
+	style: *mut i32,
+) -> bool {
+	use quercus_node::block::transition_input as input;
+	let Some(id) = node_id(id) else { return false };
+	if previous.is_null() || next.is_null() || left.is_null() || right.is_null() || style.is_null()
+	{
+		return false;
+	}
+	with_project(project, |p| {
+		let t = behavior_as::<TransitionBlockBehavior>(p, id)?;
+		let source = |key| {
+			p.graph
+				.connected_output(id, key, -1)
+				.map_or(0, |n| n.identity())
+		};
+		let kind = p
+			.graph
+			.get(id)?
+			.core
+			.standard_value(input::TYPE_INPUT, -1)
+			.to_double();
+		unsafe {
+			previous.write(source(input::OUT_BLOCK));
+			next.write(source(input::IN_BLOCK));
+			left.write(QuercusRational::from_native(&t.in_offset));
+			right.write(QuercusRational::from_native(&t.out_offset));
+			style.write(kind as i32);
+		}
+		Some(())
+	})
+	.flatten()
+	.is_some()
+}
+
+/// Edit an existing transition with undo support. Style -1 removes it.
+///
+/// # Safety
+/// The project must be null or live and edits serialized on the editor thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_block_edit_transition(
+	project: *const ProjectHandle,
+	id: u64,
+	left: QuercusRational,
+	right: QuercusRational,
+	style: i32,
+) -> bool {
+	let Some(id) = node_id(id) else { return false };
+	let Some(handle) = (unsafe { project.as_ref() }) else {
+		return false;
+	};
+	if left.den <= 0 || right.den <= 0 || left.num < 0 || right.num < 0 {
+		return false;
+	}
+	crate::editor_commands::edit_transition(
+		&handle.inner,
+		id,
+		left.to_native(),
+		right.to_native(),
+		style,
+	)
+	.is_ok()
+}
+
+/// Records a composition snapshot in the active project's undo journal.
+/// An empty string clears the snapshot.
+///
+/// # Safety
+/// The project and UTF-8 buffer must remain valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_project_edit_composition(
+	project: *const ProjectHandle,
+	value: *const u8,
+	len: usize,
+) -> bool {
+	const KEY: &str = "oakeffects_v1";
+	let (Some(handle), Some(text)) = (unsafe { project.as_ref() }, unsafe { str_arg(value, len) })
+	else {
+		return false;
+	};
+	let old = with_project_mut(project, |p| p.settings.get(KEY).cloned()).flatten();
+	let new = (!text.is_empty()).then(|| text.to_owned());
+	if old == new {
+		return true;
+	}
+	let apply = |snapshot: Option<String>| {
+		let target = Arc::downgrade(&handle.inner);
+		move || {
+			let Some(inner) = target.upgrade() else {
+				return;
+			};
+			let mut p = inner.lock().unwrap_or_else(|e| e.into_inner());
+			p.graph.set_compositions(snapshot.as_deref());
+			if let Some(ref data) = snapshot {
+				p.settings.insert(KEY.into(), data.clone());
+			} else {
+				p.settings.remove(KEY);
+			}
+			p.modified = true;
+		}
+	};
+	push_undo(
+		UndoCommand::from_closures(apply(new), apply(old)),
+		"Edit Oak Effects",
+	)
 }

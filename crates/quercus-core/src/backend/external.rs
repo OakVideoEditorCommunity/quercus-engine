@@ -47,6 +47,21 @@ use std::sync::OnceLock;
 
 use super::*;
 
+// The first compatible type can be system RAM even on a discrete GPU.
+// Keep graph images local or let create_texture_format use wgpu's allocator.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn local_types(
+	props: &ash::vk::PhysicalDeviceMemoryProperties,
+	mask: u32,
+) -> impl Iterator<Item = u32> + '_ {
+	(0..props.memory_type_count).filter(move |&i| {
+		mask & (1 << i) != 0
+			&& props.memory_types[i as usize]
+				.property_flags
+				.contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL)
+	})
+}
+
 /// A DMA-BUF plane of a hardware frame (Linux/Vulkan import).
 ///
 /// The `fd` is borrowed: the import duplicates it before handing it to
@@ -73,6 +88,8 @@ pub struct DmaBufPlane {
 /// `glImportMemory*` / `glTexStorageMem2DEXT` call.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) struct ExternalTexture {
+	#[cfg(target_os = "linux")]
+	memory_type: u32,
 	#[cfg(target_os = "linux")]
 	fd: OwnedFd,
 	#[cfg(target_os = "windows")]
@@ -1254,15 +1271,20 @@ impl GpuContext {
 			.map_err(|e| Error::Failed(format!("vkCreateImage(opaque-fd): {e:?}")))?;
 		let req = unsafe { raw.get_image_memory_requirements(image) };
 
-		let mut export = vk::ExportMemoryAllocateInfo::default()
-			.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-		let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+		// SAFETY: both handles come from the same live HAL device guard.
+		let props = unsafe {
+			hal_device
+				.shared_instance()
+				.raw_instance()
+				.get_physical_device_memory_properties(hal_device.raw_physical_device())
+		};
 		let mut memory = None;
 		let mut last_err = None;
-		for type_index in 0..32u32 {
-			if req.memory_type_bits & (1 << type_index) == 0 {
-				continue;
-			}
+		for type_index in local_types(&props, req.memory_type_bits) {
+			// Rebuild the pNext chain on each allocation attempt.
+			let mut export = vk::ExportMemoryAllocateInfo::default()
+				.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+			let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
 			let alloc = vk::MemoryAllocateInfo::default()
 				.allocation_size(req.size)
 				.memory_type_index(type_index)
@@ -1270,13 +1292,13 @@ impl GpuContext {
 				.push_next(&mut export);
 			match unsafe { raw.allocate_memory(&alloc, None) } {
 				Ok(m) => {
-					memory = Some(m);
+					memory = Some((m, type_index));
 					break;
 				}
 				Err(e) => last_err = Some((type_index, e)),
 			}
 		}
-		let Some(memory) = memory else {
+		let Some((memory, memory_type)) = memory else {
 			unsafe { raw.destroy_image(image, None) };
 			return Err(Error::Failed(format!(
 				"vkAllocateMemory(opaque-fd) failed for every compatible type: {last_err:?}"
@@ -1378,6 +1400,7 @@ impl GpuContext {
 				layer: None,
 				external: Some(Arc::new(ExternalTexture {
 					fd,
+					memory_type,
 					size: req.size,
 					width: width as u32,
 					height: height as u32,
@@ -1500,15 +1523,20 @@ impl GpuContext {
 			.map_err(|e| Error::Failed(format!("vkCreateImage(opaque-win32): {e:?}")))?;
 		let req = unsafe { raw.get_image_memory_requirements(image) };
 
-		let mut export = vk::ExportMemoryAllocateInfo::default()
-			.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
-		let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+		// SAFETY: both handles come from the same live HAL device guard.
+		let props = unsafe {
+			hal_device
+				.shared_instance()
+				.raw_instance()
+				.get_physical_device_memory_properties(hal_device.raw_physical_device())
+		};
 		let mut memory = None;
 		let mut last_err = None;
-		for type_index in 0..32u32 {
-			if req.memory_type_bits & (1 << type_index) == 0 {
-				continue;
-			}
+		for type_index in local_types(&props, req.memory_type_bits) {
+			// Rebuild the pNext chain on each allocation attempt.
+			let mut export = vk::ExportMemoryAllocateInfo::default()
+				.handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+			let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
 			let alloc = vk::MemoryAllocateInfo::default()
 				.allocation_size(req.size)
 				.memory_type_index(type_index)
@@ -1659,3 +1687,408 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(target_os = "linux")]
+impl GpuContext {
+	/// Make a one-use, dedicated RGBA32F image available to a matching Vulkan
+	/// device. The first 32 bytes identify device and driver, followed by
+	/// allocation size and memory type. The consumer acquires GENERAL from EXTERNAL.
+	///
+	/// # Safety
+	/// Only for a newly rendered final display image. No other user may access
+	/// the token during or after this call, even on failure. Drop it afterwards.
+	pub unsafe fn release_display_fd(&self, token: u64) -> Result<(OwnedFd, [u64; 6])> {
+		use ash::vk;
+		use wgpu::hal::api::Vulkan;
+		let export = self.export_gl_memory(token)?;
+		let fd = export
+			.external
+			.fd
+			.try_clone()
+			.map_err(|e| Error::Failed(e.to_string()))?;
+		let mut metadata = [0u64; 6];
+		let (device, family, image) = {
+			let guard = unsafe { self.device.as_hal::<Vulkan>() }.ok_or(Error::State)?;
+			let mut ids = vk::PhysicalDeviceIDProperties::default();
+			let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+			unsafe {
+				guard
+					.shared_instance()
+					.raw_instance()
+					.get_physical_device_properties2(guard.raw_physical_device(), &mut props)
+			};
+			for (dst, src) in metadata[..4].iter_mut().zip(
+				ids.device_uuid
+					.chunks_exact(8)
+					.chain(ids.driver_uuid.chunks_exact(8)),
+			) {
+				*dst = u64::from_ne_bytes(src.try_into().unwrap());
+			}
+			metadata[4] = export.size();
+			metadata[5] = export.external.memory_type as u64;
+			let tex = unsafe { export._texture.as_hal::<Vulkan>() }.ok_or(Error::State)?;
+			(
+				guard.raw_device().clone(),
+				guard.queue_family_index(),
+				unsafe { tex.raw_handle() },
+			)
+		};
+		let mut encoder = self
+			.device
+			.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+				label: Some("display handoff"),
+			});
+		encoder.transition_resources(
+			std::iter::empty(),
+			std::iter::once(wgpu::TextureTransition {
+				texture: export._texture.as_ref(),
+				selector: None,
+				state: wgpu::TextureUses::COPY_SRC,
+			}),
+		);
+		let transition = encoder.finish();
+		// A raw encoder may not contain any wgpu API commands.
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		// Let wgpu establish a known layout first. There is deliberately no
+		// subsequent wgpu use: the registry lease only keeps the allocation alive.
+		unsafe {
+			encoder.as_hal_mut::<Vulkan, _, _>(|cmd| {
+				let cmd = cmd.ok_or(Error::State)?.raw_handle();
+				let barrier = vk::ImageMemoryBarrier::default()
+					.image(image)
+					.subresource_range(
+						vk::ImageSubresourceRange::default()
+							.aspect_mask(vk::ImageAspectFlags::COLOR)
+							.level_count(1)
+							.layer_count(1),
+					)
+					.src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+					.dst_access_mask(vk::AccessFlags::MEMORY_READ)
+					.old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+					.new_layout(vk::ImageLayout::GENERAL)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+				let all = vk::PipelineStageFlags::ALL_COMMANDS;
+				device.cmd_pipeline_barrier(
+					cmd,
+					all,
+					all,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[],
+					&[barrier],
+				);
+				let release = barrier
+					.old_layout(vk::ImageLayout::GENERAL)
+					.src_queue_family_index(family)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+					.dst_access_mask(vk::AccessFlags::empty());
+				device.cmd_pipeline_barrier(
+					cmd,
+					all,
+					all,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[],
+					&[release],
+				);
+				Ok::<(), Error>(())
+			})
+		}?;
+		let index = self.queue.submit([transition, encoder.finish()]);
+		// Synchronous one-way delivery. Never expose a pending allocation.
+		self.device
+			.poll(PollType::Wait {
+				submission_index: Some(index),
+				timeout: Some(time::Duration::from_secs(3)),
+			})
+			.map_err(|e| Error::Failed(format!("display handoff: {e:?}")))?;
+		Ok((fd, metadata))
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl GpuContext {
+	/// Give a synchronous external producer a fresh, device-local transfer buffer.
+	/// The producer must finish and release its mapping before returning. Only a
+	/// fully initialized buffer is handed to wgpu, which owns it through submission.
+	///
+	/// # Safety
+	/// On success the callback must initialize all requested bytes and leave no
+	/// outstanding external access. On failure no pending writes may remain.
+	pub unsafe fn stage_external_rgba(
+		&self,
+		token: u64,
+		write: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
+	) -> Option<()> {
+		unsafe { self.external_rgba(token, false, write) }
+	}
+
+	/// Read a packed working raster on another GPU API without staging in RAM.
+	/// The external user must complete the read and unmap before returning.
+	///
+	/// # Safety
+	/// The callback may only read the declared pixel bytes. No access or
+	/// imported handle may survive the call, including on error.
+	pub unsafe fn read_external_rgba(
+		&self,
+		token: u64,
+		read: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
+	) -> Option<()> {
+		unsafe { self.external_rgba(token, true, read) }
+	}
+
+	unsafe fn external_rgba(
+		&self,
+		token: u64,
+		read: bool,
+		transfer: impl FnOnce(OwnedFd, u64, [u8; 16], usize) -> bool,
+	) -> Option<()> {
+		use ash::vk;
+		use wgpu::hal::api::Vulkan;
+
+		let entry = lock(&self.textures).get(&token).cloned()?;
+		let row = entry.width.checked_mul(16)?;
+		let size = u64::from(row) * u64::from(entry.height);
+		if !self.ofx_zerocopy
+			|| self.device_lost()
+			|| entry.format != wgpu::TextureFormat::Rgba32Float
+			|| entry.texture.depth_or_array_layers() != 1
+			|| !entry.texture.usage().contains(if read {
+				wgpu::TextureUsages::COPY_SRC
+			} else {
+				wgpu::TextureUsages::COPY_DST
+			})
+			|| row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
+			|| size > self.device.limits().max_buffer_size
+			|| read
+				&& (size > self.device.limits().max_storage_buffer_binding_size as u64
+					|| size.div_ceil(4096)
+						> self.device.limits().max_compute_workgroups_per_dimension as u64
+					|| self.device.limits().max_compute_invocations_per_workgroup < 256
+					|| self.device.limits().max_compute_workgroup_size_x < 256)
+		{
+			return None;
+		}
+		let _external = self.external_lock.lock().unwrap_or_else(|e| e.into_inner());
+		let guard = unsafe { self.device.as_hal::<Vulkan>() }?;
+		let raw = guard.raw_device().clone();
+		let family = guard.queue_family_index();
+		let instance = guard.shared_instance().raw_instance();
+		let physical = guard.raw_physical_device();
+		let mut ids = vk::PhysicalDeviceIDProperties::default();
+		let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+		unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+		let types = unsafe { instance.get_physical_device_memory_properties(physical) };
+		let kind = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+		let usage = if read {
+			vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER
+		} else {
+			vk::BufferUsageFlags::TRANSFER_SRC
+		};
+		let query = vk::PhysicalDeviceExternalBufferInfo::default()
+			.usage(usage)
+			.handle_type(kind);
+		let mut caps = vk::ExternalBufferProperties::default();
+		unsafe {
+			instance.get_physical_device_external_buffer_properties(physical, &query, &mut caps)
+		};
+		if !caps
+			.external_memory_properties
+			.external_memory_features
+			.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+		{
+			return None;
+		}
+		let get_fd = ash_dispatch()?.get_memory_fd(raw.handle())?;
+		drop(guard);
+		struct Pending(ash::Device, vk::Buffer, vk::DeviceMemory);
+		impl Drop for Pending {
+			fn drop(&mut self) {
+				unsafe {
+					self.0.destroy_buffer(self.1, None);
+					self.0.free_memory(self.2, None);
+				}
+			}
+		}
+		let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
+		let desc = vk::BufferCreateInfo::default()
+			.size(size)
+			.usage(usage)
+			.push_next(&mut external);
+		let buffer = unsafe { raw.create_buffer(&desc, None) }.ok()?;
+		let mut pending = Pending(raw.clone(), buffer, vk::DeviceMemory::null());
+		let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
+		let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(kind);
+		let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+		let alloc = vk::MemoryAllocateInfo::default()
+			.allocation_size(req.size)
+			.memory_type_index(local_types(&types, req.memory_type_bits).next()?)
+			.push_next(&mut dedicated)
+			.push_next(&mut export);
+		pending.2 = unsafe { raw.allocate_memory(&alloc, None) }.ok()?;
+		unsafe { raw.bind_buffer_memory(buffer, pending.2, 0) }.ok()?;
+		let info = vk::MemoryGetFdInfoKHR::default()
+			.memory(pending.2)
+			.handle_type(kind);
+		let mut fd = -1;
+		if unsafe { get_fd(raw.handle(), &info, &mut fd) } != vk::Result::SUCCESS || fd < 0 {
+			return None;
+		}
+		let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+		let handoff = || transfer(fd, req.size, ids.device_uuid, size as usize);
+		// The producer must initialize the complete raster before wgpu adopts it.
+		// For input, record the full texture copy before letting the consumer read.
+		let mut handoff = Some(handoff);
+		if !read && !(handoff.take()?)() {
+			return None;
+		}
+		let hal =
+			unsafe { wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, pending.2, 0, req.size) };
+		pending.1 = vk::Buffer::null();
+		pending.2 = vk::DeviceMemory::null();
+		let source = unsafe {
+			self.device.create_buffer_from_hal::<Vulkan>(
+				hal,
+				&wgpu::BufferDescriptor {
+					label: Some("OFX device raster"),
+					size,
+					usage: if read {
+						wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE
+					} else {
+						wgpu::BufferUsages::COPY_SRC
+					},
+					mapped_at_creation: false,
+				},
+			)
+		};
+
+		if read {
+			let mut encoder = self.device.create_command_encoder(&Default::default());
+			encoder.copy_texture_to_buffer(
+				entry.texture.as_image_copy(),
+				wgpu::TexelCopyBufferInfo {
+					buffer: &source,
+					layout: wgpu::TexelCopyBufferLayout {
+						offset: 0,
+						bytes_per_row: Some(row),
+						rows_per_image: None,
+					},
+				},
+				entry.texture.size(),
+			);
+			// Match the CPU scrub bit-for-bit. Integer masks preserve signed
+			// zeros, subnormals, negative values and highlights in ACEScg.
+			let pipeline = self.input_scrub.get_or_init(|| {
+				let module = self
+					.device
+					.create_shader_module(wgpu::ShaderModuleDescriptor {
+						label: Some("OFX scrub input"),
+						source: wgpu::ShaderSource::Wgsl(
+							r#"
+@group(0) @binding(0) var<storage,read_write> pixels: array<vec4<u32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+	if id.x >= arrayLength(&pixels) { return; }
+	let v = pixels[id.x];
+	let mask = vec4<u32>(0x7f800000u);
+	pixels[id.x] = select(v, vec4<u32>(0u), (v & mask) == mask);
+}
+"#
+							.into(),
+						),
+					});
+				self.device
+					.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+						label: Some("OFX scrub input"),
+						layout: None,
+						module: &module,
+						entry_point: Some("main"),
+						compilation_options: Default::default(),
+						cache: None,
+					})
+			});
+			let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+				label: None,
+				layout: &pipeline.get_bind_group_layout(0),
+				entries: &[wgpu::BindGroupEntry {
+					binding: 0,
+					resource: source.as_entire_binding(),
+				}],
+			});
+			{
+				let mut pass = encoder.begin_compute_pass(&Default::default());
+				pass.set_pipeline(pipeline);
+				pass.set_bind_group(0, &bind, &[]);
+				pass.dispatch_workgroups(size.div_ceil(4096) as u32, 1, 1);
+			}
+			let mut release = self.device.create_command_encoder(&Default::default());
+			unsafe {
+				release.as_hal_mut::<Vulkan, _, _>(|cmd| {
+					let barrier = vk::BufferMemoryBarrier::default()
+						.buffer(buffer)
+						.size(size)
+						.src_queue_family_index(family)
+						.dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+						.src_access_mask(vk::AccessFlags::SHADER_WRITE);
+					raw.cmd_pipeline_barrier(
+						cmd?.raw_handle(),
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[barrier],
+						&[],
+					);
+					Some(())
+				})?;
+			}
+			let index = self.queue.submit([encoder.finish(), release.finish()]);
+			self.device
+				.poll(wgpu::PollType::Wait {
+					submission_index: Some(index),
+					timeout: Some(std::time::Duration::from_secs(5)),
+				})
+				.ok()?;
+			return (handoff.take()?)().then_some(());
+		}
+		// CUDA has finished the write. Acquire ownership before reading the
+		// buffer in a separate wgpu command encoder on this queue.
+		let mut acquire = self.device.create_command_encoder(&Default::default());
+		unsafe {
+			acquire.as_hal_mut::<Vulkan, _, _>(|cmd| {
+				let barrier = vk::BufferMemoryBarrier::default()
+					.buffer(buffer)
+					.size(size)
+					.src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+					.dst_queue_family_index(family)
+					.dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+				raw.cmd_pipeline_barrier(
+					cmd?.raw_handle(),
+					vk::PipelineStageFlags::TOP_OF_PIPE,
+					vk::PipelineStageFlags::TRANSFER,
+					vk::DependencyFlags::empty(),
+					&[],
+					&[barrier],
+					&[],
+				);
+				Some(())
+			})?;
+		}
+		let mut copy = self.device.create_command_encoder(&Default::default());
+		copy.copy_buffer_to_texture(
+			wgpu::TexelCopyBufferInfo {
+				buffer: &source,
+				layout: wgpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(row),
+					rows_per_image: None,
+				},
+			},
+			entry.texture.as_image_copy(),
+			entry.texture.size(),
+		);
+		self.queue.submit([acquire.finish(), copy.finish()]);
+		Some(())
+	}
+}

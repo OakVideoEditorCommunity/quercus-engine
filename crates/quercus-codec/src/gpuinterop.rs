@@ -57,9 +57,14 @@ pub static HW_IMPORTS: AtomicU64 = AtomicU64::new(0);
 /// not a failure (M5 audit).
 pub static HW_IMPORT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
+/// CUDA device-to-device bytes copied into the Vulkan import pool, including
+/// plane row padding. A subsequent Vulkan import can still fail. This is
+/// device-local traffic, not a measurement of PCIe traffic.
+pub static CUDA_D2D_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Frames that took the staging path because no import path exists for
-/// this device/machine/configuration: NVDEC/CUDA has no public handle
-/// export, a per-platform switch is off, or the surface layout is not
+/// this device/machine/configuration: a platform switch is off, the CUDA
+/// pool is busy, or the surface layout is not
 /// importable. Observability only: neither counted as a fallback nor fed
 /// to the breaker.
 pub static HW_IMPORT_UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
@@ -117,6 +122,7 @@ fn switch_from_config(key: &str) -> bool {
 
 /// Reset the import counters (tests).
 pub fn reset_import_counters() {
+	CUDA_D2D_BYTES.store(0, Ordering::Relaxed);
 	HW_IMPORTS.store(0, Ordering::Relaxed);
 	HW_IMPORT_FALLBACKS.store(0, Ordering::Relaxed);
 	HW_IMPORT_UNSUPPORTED.store(0, Ordering::Relaxed);
@@ -169,7 +175,7 @@ pub struct ImportedHwFrame {
 
 impl ImportedHwFrame {
 	/// The YUV→RGB transform for the planes (the bit depth picks the
-	/// exact limited-range expansion: 8 for NV12, 16 for P010).
+	/// exact limited-range expansion: 8 for NV12, 10 for P010).
 	///
 	/// `matrix` is the conversion matrix resolved from the frame's metadata and
 	/// `full_range` whether the source is full (JPEG) rather than limited (MPEG)
@@ -177,7 +183,50 @@ impl ImportedHwFrame {
 	/// never restate it. Returns a plain value that cannot fail; the planes it
 	/// describes are the ones in `self.planes`.
 	pub fn transform(&self, matrix: YuvMatrix, full_range: bool) -> YuvTransform {
-		YuvTransform::from_matrix_depth(matrix, full_range, self.descriptor.storage.bit_depth())
+		decoded_transform(self.descriptor, matrix, full_range)
+	}
+}
+
+/// The FFmpeg import allowlists below use U16 only for ten-bit YUV.
+/// P010/P210 occupy the high bits, whereas YUVxxxP10LE uses the low bits.
+/// Convert R16Unorm's normalized samples to true ten-bit codes inside the
+/// matrix pass, without touching source pixels or changing the offsets.
+pub(crate) fn decoded_transform(
+	desc: PlanarDescriptor,
+	matrix: YuvMatrix,
+	full: bool,
+) -> YuvTransform {
+	use quercus_core::texture::{ColorModel, PlaneStorage};
+	let shift = match (desc.model, desc.storage) {
+		(ColorModel::YuvSemiPlanar, PlaneStorage::U16) => 6,
+		(ColorModel::YuvPlanar, PlaneStorage::U16) => 0,
+		_ => return YuvTransform::from_matrix_depth(matrix, full, desc.storage.bit_depth()),
+	};
+	let mut transform = YuvTransform::from_matrix_depth(matrix, full, 10);
+	for coefficient in transform.matrix.iter_mut().flatten() {
+		*coefficient *= 65535.0 / ((1023_u32 << shift) as f32);
+	}
+	transform
+}
+
+#[test]
+fn decoded_transform_preserves_both_ten_bit_packings() {
+	use quercus_core::texture::{PlaneStorage, Subsampling};
+	for (desc, shift) in [
+		(PlanarDescriptor::yuv_planar(Subsampling::Cs422, PlaneStorage::U16), 0),
+		(PlanarDescriptor::yuv_semi_planar(Subsampling::Cs420, PlaneStorage::U16), 6),
+	] {
+		for (full, black, white) in [(false, 64, 940), (true, 0, 1023)] {
+			let t = decoded_transform(desc, YuvMatrix::Bt709, full);
+			for code in [black, black + 1, 512, white] {
+				let y = (code << shift) as f32 / 65535.;
+				let c = (512 << shift) as f32 / 65535.;
+				let expected = (code - black) as f32 / (white - black) as f32;
+				for ([l, u, v], offset) in t.matrix.into_iter().zip(t.offset) {
+					assert!((l*y + u*c + v*c + offset - expected).abs() < 1e-6);
+				}
+			}
+		}
 	}
 }
 
@@ -799,15 +848,75 @@ struct CudaPlaneLayout {
 	ph: usize,
 }
 
+/// Pool acquisition is serialized by the pool mutex. Completion callbacks
+/// can run on any thread, so publish a single state with release ordering.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct SlotState(std::sync::atomic::AtomicU8);
+
+#[cfg(target_os = "linux")]
+impl SlotState {
+	const BUSY: u8 = 0;
+	const FREE: u8 = 1;
+	const QUARANTINED: u8 = 2;
+
+	fn idle(&self) -> bool {
+		self.0.load(Ordering::Acquire) == Self::FREE
+	}
+
+	fn claim(&self) {
+		self.0.store(Self::BUSY, Ordering::Release);
+	}
+
+	fn release(&self) {
+		self.0.store(Self::FREE, Ordering::Release);
+	}
+
+	fn quarantine(&self) {
+		self.0.store(Self::QUARANTINED, Ordering::Release);
+	}
+
+	fn recover(&self, sync: impl FnOnce() -> bool) -> bool {
+		if self.0.load(Ordering::Acquire) == Self::QUARANTINED {
+			if !sync() {
+				return false;
+			}
+			self.release();
+		}
+		true
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn cuda_slot_waits_for_successful_sync_before_reuse() {
+	let state = SlotState::default();
+	assert!(state.recover(|| panic!("in-flight slot")));
+	assert!(!state.idle());
+	for _ in 0..16 {
+		state.quarantine();
+		assert!(!state.recover(|| false));
+		assert!(!state.idle());
+		assert!(state.recover(|| true));
+		assert!(state.idle());
+		state.claim();
+		assert!(!state.idle());
+	}
+	state.release();
+	assert!(state.recover(|| panic!("already synchronized")));
+	assert!(state.idle());
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct CudaVmmSlot {
 	driver: cuda_driver::Driver,
 	ctx: *mut std::ffi::c_void,
+	// Keep the owning CUDA context alive even after the decoder closes.
+	device_ref: *mut sys::AVBufferRef,
 	planes: Vec<CudaVmmPlane>,
+	state: SlotState,
 	descriptor: PlanarDescriptor,
 	layouts: Vec<CudaPlaneLayout>,
-	gpu: Arc<GpuContext>,
-	free: std::sync::atomic::AtomicBool,
 }
 #[cfg(target_os = "linux")]
 struct CudaVmmPlane {
@@ -824,22 +933,27 @@ unsafe impl Sync for CudaVmmSlot {}
 impl Drop for CudaVmmSlot {
 	fn drop(&mut self) {
 		unsafe {
-			(self.driver.push)(self.ctx);
+			let pushed = (self.driver.push)(self.ctx) == 0;
 			for plane in &self.planes {
 				if plane.fd >= 0 {
 					close_fd(plane.fd);
 				}
+				if !pushed { continue; }
 				let _ = (self.driver.unmap)(plane.va, plane.size);
 				let _ = (self.driver.address_free)(plane.va, plane.size);
 				let _ = (self.driver.release)(plane.handle);
 			}
-			_ = (self.driver.pop)(std::ptr::null_mut());
+			if pushed {
+				_ = (self.driver.pop)(std::ptr::null_mut());
+			}
+			sys::av_buffer_unref(&mut self.device_ref);
 		}
 	}
 }
 
 #[cfg(target_os = "linux")]
-struct CudaSlotLease(Arc<CudaVmmSlot>);
+// Only a live import needs the device. Idle VMM slots survive between frames.
+struct CudaSlotLease(Arc<CudaVmmSlot>, Arc<GpuContext>);
 #[cfg(target_os = "linux")]
 impl Drop for CudaSlotLease {
 	fn drop(&mut self) {
@@ -847,9 +961,9 @@ impl Drop for CudaSlotLease {
 			eprintln!("[cuda-import] lease dropped; scheduling slot release");
 		}
 		let slot = self.0.clone();
-		let gpu = slot.gpu.clone();
+		let gpu = self.1.clone();
 		gpu.on_submitted_work_done(move || {
-			slot.free.store(true, std::sync::atomic::Ordering::Release);
+			slot.state.release();
 			if std::env::var_os("OAK_DEBUG_HW").is_some() {
 				eprintln!("[cuda-import] slot marked free");
 			}
@@ -969,7 +1083,10 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 			return ImportOutcome::Unsupported;
 		}
 		let texel = (components * bytes as usize).max(1);
-		let tex_w = ((pitch as usize) / texel).max(pw as usize);
+		if !(pitch as usize).is_multiple_of(texel) || (pitch as usize) / texel < pw as usize {
+			return ImportOutcome::Unsupported;
+		}
+		let tex_w = pitch as usize / texel;
 		layouts.push(CudaPlaneLayout {
 			offset: total,
 			pitch: pitch as usize,
@@ -983,8 +1100,13 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 	}
 	let mut device_id = 0i32;
 	unsafe {
-		(driver.push)(cuda_ctx);
-		_ = (driver.get_device)(&mut device_id);
+		if (driver.push)(cuda_ctx) != 0 {
+			return ImportOutcome::Failed;
+		}
+		if (driver.get_device)(&mut device_id) != 0 {
+			_ = (driver.pop)(std::ptr::null_mut());
+			return ImportOutcome::Failed;
+		}
 	}
 	let mut granularity = 2 * 1024 * 1024usize;
 	let prop = MemAllocationProp {
@@ -1006,18 +1128,32 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 	}
 	let slot = {
 		let mut pool = cuda_slots().lock().unwrap_or_else(|e| e.into_inner());
+		// A failed sync cannot prove the destination is idle. Retry only
+		// on its owning context, never reuse it on an unconfirmed fence.
+		for slot in pool.iter().filter(|slot| slot.ctx == cuda_ctx) {
+			if !slot.state.recover(|| unsafe { (driver.sync)() == 0 }) {
+				unsafe { _ = (driver.pop)(std::ptr::null_mut()) };
+				return ImportOutcome::Failed;
+			}
+		}
 		let found = pool.iter().position(|slot| {
-			slot.free.load(std::sync::atomic::Ordering::Acquire)
+			slot.state.idle()
+				&& slot.ctx == cuda_ctx
 				&& slot.descriptor == descriptor
 				&& slot.layouts.as_slice() == layouts.as_slice()
 		});
+		if found.is_none() && pool.len() >= 8 {
+			if let Some(idle) = pool.iter().position(|s| s.state.idle()) {
+				pool.swap_remove(idle);
+			}
+		}
 		match found {
 			Some(index) => {
 				if std::env::var_os("OAK_DEBUG_HW").is_some() {
 					eprintln!("[cuda-import] reusing slot {index}");
 				}
 				let slot = pool[index].clone();
-				slot.free.store(false, std::sync::atomic::Ordering::Release);
+				slot.state.claim();
 				Some(slot)
 			}
 			None if pool.len() >= 8 => {
@@ -1082,15 +1218,20 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 						break;
 					}
 				}
-				if planes.len() == layouts.len() {
+				let owner = if planes.len() == layouts.len() && !frames.device_ref.is_null() {
+					std::ptr::NonNull::new(unsafe { sys::av_buffer_ref(frames.device_ref) })
+				} else {
+					None
+				};
+				if let Some(owner) = owner {
 					let slot = Arc::new(CudaVmmSlot {
 						driver,
 						ctx: cuda_ctx,
+						device_ref: owner.as_ptr(),
+						state: SlotState::default(),
 						planes,
 						descriptor,
 						layouts: layouts.clone(),
-						gpu: ctx.clone(),
-						free: std::sync::atomic::AtomicBool::new(false),
 					});
 					pool.push(slot.clone());
 					Some(slot)
@@ -1115,6 +1256,8 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 		return ImportOutcome::Unsupported;
 	};
 	let mut copied = true;
+	let mut completed = 0;
+	let synchronized;
 	unsafe {
 		for (plane, layout) in layouts.iter().enumerate() {
 			let src = frame.data[plane] as u64;
@@ -1123,12 +1266,19 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 				copied = false;
 				break;
 			}
+			completed += layout.pitch * layout.ph;
 		}
-		_ = (driver.sync)();
+		synchronized = (driver.sync)() == 0;
 		_ = (driver.pop)(std::ptr::null_mut());
 	}
+	if !synchronized {
+		slot.state.quarantine();
+		return ImportOutcome::Failed;
+	}
+	CUDA_D2D_BYTES.fetch_add(completed as u64, Ordering::Relaxed);
 	if !copied {
-		return ImportOutcome::Unsupported;
+		slot.state.release();
+		return ImportOutcome::Failed;
 	}
 	if std::env::var_os("OAK_DEBUG_HW").is_some() {
 		eprintln!("[cuda-import] VMM copy complete; importing planes");
@@ -1167,12 +1317,14 @@ fn cuda_import(req: &HwImportRequest<'_>, ctx: &Arc<GpuContext>) -> ImportOutcom
 		for token in planes.drain(..) {
 			ctx.destroy_texture(token);
 		}
+		// These plane handles have never been submitted to a GPU queue.
+		slot.state.release();
 		return ImportOutcome::Failed;
 	}
 	ImportOutcome::Imported {
 		planes,
 		descriptor,
-		keep_alive: Some(Arc::new(CudaSlotLease(slot))),
+		keep_alive: Some(Arc::new(CudaSlotLease(slot, ctx.clone()))),
 		borrowed_planes: false,
 	}
 }

@@ -345,3 +345,78 @@ pub(crate) fn load_ove_resolves_relative_paths() {
 	}
 	let _ = std::fs::remove_file(&absolute);
 }
+
+/// A restored timeline row must still resolve both streams and its link partner.
+#[test]
+fn delete_area_restores_media_and_links() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let (project, seq, footage, media) = project_with_footage("restore_media");
+	let video = place_clip(&project, seq, footage, 0, 10);
+	let audio = place_footage_clip(&project, seq, footage, TrackType::Audio, 0, 0, 10, 0)
+		.expect("place audio");
+	set_clips_linked(&project, &[video, audio], true).unwrap();
+	let inputs = |id| lock(&project).graph.input_connections(id);
+	let expected = [inputs(video), inputs(audio)];
+	assert!(expected.iter().all(|edges| !edges.is_empty()));
+	delete_area(&project, seq, 0, 10, false).unwrap();
+	for cycle in 0..2 {
+		if cycle > 0 {
+			quercus_undo::global::redo().unwrap();
+		}
+		assert!(!lock(&project).graph.is_valid(video));
+		assert!(!lock(&project).graph.is_valid(audio));
+		let extra = quercus_timeline::util::block_clip_create(&project);
+		assert_ne!(extra.id.index(), video.index());
+		assert_ne!(extra.id.index(), audio.index());
+		quercus_undo::global::undo().unwrap();
+		assert_eq!([inputs(video), inputs(audio)], expected);
+		assert!(lock(&project).graph.links_of(audio).contains(&video));
+		assert!(lock(&project).graph.links_of(video).contains(&audio));
+	}
+	quercus_undo::global::clear().unwrap();
+	let _ = std::fs::remove_file(media);
+}
+
+#[test]
+fn bin_moves_reject_cycles_and_preserve_sequence_mounts() {
+	let _g = test_lock();
+	quercus_undo::global::clear().unwrap();
+	let project = create_project();
+	let root = lock(&project).root;
+	let a = create_folder(&project, "A").unwrap();
+	let seq = create_sequence(&project, "Sequence");
+	let b = create_folder(&project, "B").unwrap();
+	let children = |id| {
+		let p = lock(&project);
+		p.graph
+			.get(id)
+			.unwrap()
+			.behavior
+			.as_any()
+			.unwrap()
+			.downcast_ref::<FolderBehavior>()
+			.unwrap()
+			.children
+			.clone()
+	};
+	let before = children(root);
+	move_entry(&project, b, a).unwrap();
+	assert!(move_entry(&project, a, b).is_err());
+	assert!(move_entry(&project, b, b).is_err());
+	assert!(delete_entry(&project, a).is_err());
+	move_entry(&project, seq, b).unwrap();
+	ensure_sequences_mounted(&project);
+	assert_eq!(children(b), vec![seq]);
+	assert!(!children(root).contains(&seq));
+	quercus_undo::global::undo().unwrap();
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(children(root), before);
+	quercus_undo::global::redo().unwrap();
+	assert_eq!(children(a), vec![b]);
+	delete_entry(&project, b).unwrap();
+	assert!(children(a).is_empty());
+	quercus_undo::global::undo().unwrap();
+	assert_eq!(children(a), vec![b]);
+	quercus_undo::global::clear().unwrap();
+}

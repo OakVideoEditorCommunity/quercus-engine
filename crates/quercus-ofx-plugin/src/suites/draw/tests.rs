@@ -148,3 +148,37 @@ fn draw_text_requires_current_context() {
 	}
 	drop_context(ctx);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn translucent_rectangle_preserves_opaque_destination_alpha() {
+	use crate::{gl_bridge as gl, render};
+	if std::env::var_os("QUERCUS_GPU_TESTS").is_none() {
+		return;
+	}
+	let _guard = gl::acquire().expect("real GL");
+	let params = render::VideoParams {
+		width: 8,
+		height: 8,
+		format: render::PIXEL_FORMAT_F32,
+		..Default::default()
+	};
+	let texture = gl::create_output_texture(8, 8, &params).unwrap();
+	let fbo = gl::create_fbo(texture, 8, 8).unwrap();
+	gl::bind_fbo(fbo);
+	gl::set_viewport(8, 8);
+	let mut ctx = DrawContext::new((8., 8.), (1., 1.));
+	let rect = [OfxPointD { x: 0., y: 0. }, OfxPointD { x: 8., y: 8. }];
+	ctx.colour = [0., 0., 1., 1.];
+	gl_imp::render(&ctx, primitive::RECTANGLE, &rect).unwrap();
+	ctx.colour = [1., 0., 0., 0.5];
+	gl_imp::render(&ctx, primitive::RECTANGLE, &rect).unwrap();
+	let image = gl::read_pixels_to_image(8, 8, &params).unwrap();
+	gl::delete_fbo(fbo);
+	gl::delete_gl_texture(texture);
+	for pixel in image.data.as_slice().chunks_exact(16) {
+		for (bytes, expected) in pixel.chunks_exact(4).zip([0.5, 0., 0.5, 1.]) {
+			assert!((f32::from_ne_bytes(bytes.try_into().unwrap()) - expected).abs() < 1e-5);
+		}
+	}
+}

@@ -21,6 +21,7 @@
 
 use crate::factory;
 pub mod audio_dsp;
+mod basiclight;
 pub mod blur;
 mod checkerboard;
 mod chromakey;
@@ -30,6 +31,7 @@ mod colorcorrect;
 mod colordifferencekey;
 mod colormatrix;
 pub mod compositesource;
+mod composition;
 mod compressor;
 mod cornerpindistortnode;
 mod cropdistortnode;
@@ -85,6 +87,7 @@ pub mod textbackend;
 mod textv1;
 mod textv2;
 mod textv3;
+pub use textv3::TextGeneratorV3;
 mod threewaycolor;
 mod tiledistortnode;
 mod timeformat;
@@ -206,6 +209,8 @@ pub fn register_all() {
 	limiter::register(&mut meta);
 	gate::register(&mut meta);
 	ducking::register(&mut meta);
+	basiclight::register(&mut meta);
+	composition::register(&mut meta);
 
 	// Quercus-only virtual graph endpoints (see
 	// [`graphendpoints`](crate::nodes::graphendpoints)). No C++ menu

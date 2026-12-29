@@ -41,6 +41,7 @@ pub mod filefunctions;
 pub mod miscutils;
 pub mod ocioutils;
 pub mod oiioutils;
+pub mod pathmapping;
 pub mod qtutils;
 pub mod subtitleparams;
 pub mod videoparams;

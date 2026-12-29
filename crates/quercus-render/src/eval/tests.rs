@@ -178,7 +178,7 @@ fn text_presentation_clamps_before_interpolating_the_top_left_edge() {
 		channel.copy_from_slice(&1.0f32.to_le_bytes());
 	}
 	let mut params = NodeValueRow::new();
-	params.insert("tex_in".into(), texture_value(Texture::Cpu(frame)));
+	params.insert("tex_in".into(), texture_value(Texture::wrap_frame(frame)));
 	params.insert("size_in".into(), NodeValue::Vec2([4.0, 4.0]));
 	let job = Job::ShaderJob(ShaderJobPayload {
 		type_id: "org.olivevideoeditor.Olive.text3".into(),
@@ -344,7 +344,7 @@ fn plugin_job_host_failure_yields_purple_frame() {
 		))
 	})));
 	let host = crate::ofxhost::OfxHost::new(crate::ofxhost::OfxHostConfig {
-		host_bin: Some(std::path::PathBuf::from("/bin/false")),
+		host_bin: Some(std::path::PathBuf::from("false")),
 		max_failures: 1,
 		..Default::default()
 	})
@@ -555,7 +555,7 @@ fn solid_texture(r: f32, g: f32, b: f32, a: f32) -> Texture {
 			c.copy_from_slice(&v.to_le_bytes());
 		}
 	}
-	Texture::Cpu(frame)
+	Texture::wrap_frame(frame)
 }
 
 fn opacity_effect(enabled: bool, value: f64) -> crate::ticket::MontageEffect {
@@ -580,8 +580,11 @@ fn clip_with_effects(effects: Vec<crate::ticket::MontageEffect>) -> crate::ticke
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects,
+		routing: None,
 		audio_effects: Vec::new(),
 	}
 }
@@ -821,8 +824,11 @@ fn render_montage_frame_prefers_the_gpu_compositor() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -876,7 +882,7 @@ fn montage_plugin_effect_dispatches_with_params() {
 				c.copy_from_slice(&v.to_le_bytes());
 			}
 		}
-		Ok(Texture::Cpu(frame))
+		Ok(Texture::wrap_frame(frame))
 	})));
 	let clip = clip_with_effects(vec![crate::ticket::MontageEffect {
 		metadata: Default::default(),
@@ -892,6 +898,8 @@ fn montage_plugin_effect_dispatches_with_params() {
 		Rational::new(0, 1),
 	);
 	assert_eq!(first_pixel(&out), [0.25, 0.25, 0.25, 1.0]);
+	let doc=crate::composition::Project::load(br#"{"version":1,"root":{"size":[1,1],"duration":[1,1],"layers":[{"id":1,"source":{"solid":{"size":[1,1],"rgba":[0,0,0,255]}},"effects":[{"type_id":"com.example.darken","params":{"gain":0.25}}]}]}}"#).unwrap();
+	assert_eq!(doc.render([0, 1], &[]).unwrap(), [64, 64, 64, 255]);
 	set_plugin_executor(None);
 	set_plugin_instance_factory(None);
 }
@@ -1327,6 +1335,58 @@ fn gpu_chromakey_keys_green_with_ocio_stub() {
 	}
 	ctx.destroy_texture(dst);
 	ctx.destroy_texture(src);
+}
+
+#[test]
+fn gpu_chromakey_default_fallback_preserves_skin_and_explicit_tolerances() {
+	let Some(_ctx) = quercus_core::backend::shared_gpu_or_skip("an eval GPU test") else {
+		return;
+	};
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	if quercus_core::color::ocio_function_shader(
+		"SceneLinearToCIEXYZ_d65",
+		"scene_linear",
+		"cie_xyz_d65_interchange",
+	)
+	.is_none()
+	{
+		eprintln!("no OCIO config; skipping");
+		return;
+	}
+
+	let render = |rgba: [f32; 4], tolerances: Option<(f64, f64)>| {
+		let mut inputs = NodeValueRow::new();
+		inputs.insert("tex_in".into(), texture_value(filled_frame((1, 1), rgba)));
+		if let Some((lower, upper)) = tolerances {
+			inputs.insert("lower_tolerance_in".into(), NodeValue::Float(lower));
+			inputs.insert("upper_tolerance_in".into(), NodeValue::Float(upper));
+		}
+		let out = eval_node_row("org.olivevideoeditor.Olive.chromakey", inputs, None);
+		pixel_at(&out, 0, 0)
+	};
+
+	// With no tolerance params, the render fallback supplies the node's 2/10
+	// defaults. Correct unit-luminance Lab distances keep these skin tones.
+	for skin in [[0.63, 0.35, 0.22, 1.0], [0.35, 0.16, 0.09, 1.0]] {
+		let got = render(skin, None);
+		for (channel, (got, want)) in got.iter().zip(skin).enumerate() {
+			assert!(
+				(got - want).abs() < 1e-4,
+				"skin channel {channel}: expected {want}, got {got}"
+			);
+		}
+	}
+
+	let green = [0.0, 1.0, 0.0, 1.0];
+	assert_eq!(render(green, None), [0.0; 4], "default green keys out");
+	assert_eq!(
+		render(green, Some((0.0, 0.0))),
+		green,
+		"explicit zero tolerances are not replaced by fallback defaults"
+	);
 }
 
 /// Pixel readback helper for the GPU verification tests.
@@ -1803,6 +1863,10 @@ fn gpu_despill_average_caps_green() {
 /// both the decode and the shader pass ran inside the sweep.
 #[test]
 fn bfs_endpoint_sweep_renders_footage_through_position() {
+	// Compare both decodes under the same global working color space.
+	let _guard = working_space_test_lock()
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
 	use quercus_node::nodes::graphendpoints::{GRAPH_INPUT_FEED_INPUT, GRAPH_OUTPUT_INPUT};
 
 	if quercus_core::backend::shared_gpu_or_skip("an eval GPU test").is_none() {
@@ -2339,8 +2403,11 @@ fn mix_audio_montage_skips_clips_outside_the_range() {
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects: Vec::new(),
 	};
 	params.montage = vec![
@@ -2378,8 +2445,11 @@ fn audio_test_clip(
 		pan,
 		fade_in,
 		fade_out,
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects,
 	}
 }
@@ -2903,6 +2973,8 @@ fn wav_clip(
 	audio_effects: Vec<crate::ticket::MontageAudioEffect>,
 ) -> crate::ticket::MontageClip {
 	crate::ticket::MontageClip {
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: Default::default(),
 		filename: wav.filename(),
 		stream_index: 0,
@@ -2914,6 +2986,7 @@ fn wav_clip(
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects,
 	}
 }
@@ -4630,8 +4703,11 @@ fn montage_frame_into_rejects_bad_geometry_and_skips_uncovered_clips() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -4662,38 +4738,48 @@ fn resolve_planar_footage_rejects_non_wgpu_contexts() {
 
 #[test]
 fn decoded_frame_cache_dedups_breaks_and_prunes_planar() {
-	let key =
-		|n: i32| -> DecodedFrameKey { (format!("frame{n}.mp4"), 0, (n as i64, 1), 2, 2, false) };
+	let key = |n: i32| -> DecodedFrameKey {
+		(
+			format!("frame{n}.mp4"),
+			0,
+			(n as i64, 1),
+			2,
+			2,
+			false,
+			false,
+			false,
+		)
+	};
 
 	// A duplicate key is a no-op.
 	let mut cache = std::collections::HashMap::new();
-	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 1);
-	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 2);
+	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 1, 0);
+	insert_cached_frame(&mut cache, key(0), Texture::dummy(), 2, 0);
 	assert_eq!(cache.len(), 1);
 	let mut import_key = key(0);
 	import_key.5 = true;
-	insert_cached_frame(&mut cache, import_key, Texture::dummy(), 2);
+	insert_cached_frame(&mut cache, import_key, Texture::dummy(), 2, 0);
 	assert_eq!(cache.len(), 2, "CPU and import requests stay isolated");
 	// Planar insertions take the planar-pruning path.
-	insert_cached_frame(&mut cache, key(1), planar_texture((2, 2)), 3);
+	insert_cached_frame(&mut cache, key(1), planar_texture((2, 2)), 3, 0);
 	assert_eq!(cache.len(), 3);
 
 	// A cache full of tick-0 entries has no victim: the loop breaks.
 	let mut cache = std::collections::HashMap::new();
 	for i in 0..MAX_CACHED_FRAMES {
-		cache.insert(key(i as i32), (Texture::dummy(), 0));
+		cache.insert(key(i as i32), (Texture::dummy(), 0, 0));
 	}
-	insert_cached_frame(&mut cache, key(100), Texture::dummy(), 7);
+	insert_cached_frame(&mut cache, key(100), Texture::dummy(), 7, 0);
 	assert_eq!(cache.len(), MAX_CACHED_FRAMES + 1);
 
 	// Planar entries are pruned to the keep budget, LRU first.
 	let mut cache = std::collections::HashMap::new();
 	for i in 0..(MAX_CACHED_PLANAR_FRAMES + 3) {
-		cache.insert(key(i as i32), (planar_texture((2, 2)), i as u64 + 1));
+		cache.insert(key(i as i32), (planar_texture((2, 2)), i as u64 + 1, 0));
 	}
 	prune_planar_frames(&mut cache, 2);
 	assert_eq!(
-		cache.values().filter(|(t, _)| t.is_planar()).count(),
+		cache.values().filter(|(t, _, _)| t.is_planar()).count(),
 		2,
 		"planar entries pruned to the budget"
 	);
@@ -4701,7 +4787,17 @@ fn decoded_frame_cache_dedups_breaks_and_prunes_planar() {
 	assert!(cache.contains_key(&key(MAX_CACHED_PLANAR_FRAMES as i32 + 2)));
 	// At or under the budget: a no-op.
 	prune_planar_frames(&mut cache, 99);
-	assert_eq!(cache.values().filter(|(t, _)| t.is_planar()).count(), 2);
+	assert_eq!(cache.values().filter(|(t, _, _)| t.is_planar()).count(), 2);
+
+	// Byte pressure also evicts LRU first, while retaining one oversized frame
+	// so the newest request remains usable.
+	let mut cache = std::collections::HashMap::new();
+	cache.insert(key(200), (planar_texture((16_384, 16_384)), 1, 0));
+	cache.insert(key(201), (planar_texture((16_384, 16_384)), 2, 0));
+	prune_planar_frames(&mut cache, 4);
+	assert!(!cache.contains_key(&key(200)));
+	assert!(cache.contains_key(&key(201)));
+	assert_eq!(cache.values().filter(|(t, _, _)| t.is_planar()).count(), 1);
 }
 
 #[test]
@@ -5123,6 +5219,23 @@ fn build_three_step_project(path: &str) -> (Arc<Mutex<Project>>, quercus_node::i
 			.unwrap()
 			.track_lists
 			.push(tl);
+		// A temporal sample below the isolated adjustment has no layers,
+		// but the requested track is still a valid member of this sequence.
+		assert!(render_graph_stack(
+			graph,
+			Rational::new(1, 30),
+			(2, 2),
+			StackSample {
+				viewer: seq,
+				only_track: Some(v2),
+				stop_before: Some(v2),
+				depth: 1,
+				interactive: true,
+				captions: None,
+				remaining: Arc::new(Mutex::new(3)),
+			}
+		)
+		.is_ok());
 	}
 	(project, seq)
 }
@@ -5400,6 +5513,41 @@ fn quercus_perf_footage_decode_logs_and_reuses_sessions() {
 }
 
 #[test]
+fn release_cached_decoders_reopens_media_and_preserves_active_references() {
+	let _guard = ENV_TEST_LOCK.lock().unwrap();
+	let path = std::env::temp_dir().join(format!("quercus_release_{}.mp4", std::process::id()));
+	let name = path.to_string_lossy().into_owned();
+	let read = || {
+		let texture =
+			render_footage_frame(&name, 0, Rational::new(0, 1), (64, 64), PixelFormat::F32)
+				.unwrap();
+		pixel_at(&texture.to_frame().unwrap(), 32, 32)
+	};
+	quercus_codec::testmedia::write_test_clip_solid(&path, 64, 64, 10, 10, [0.9, 0.1, 0.1, 1.0])
+		.unwrap();
+	assert!(read()[0] > 0.3);
+	let first = open_decoder(&name, 0).unwrap();
+	assert!(Arc::ptr_eq(&first, &open_decoder(&name, 0).unwrap()));
+	release_cached_decoders();
+	let second = open_decoder(&name, 0).unwrap();
+	assert!(!Arc::ptr_eq(&first, &second));
+	drop(first);
+	drop(second);
+	release_cached_decoders();
+	release_cached_decoders();
+	std::fs::remove_file(&path).expect("cached decoder must not lock the clip");
+	quercus_codec::testmedia::write_test_clip_solid(&path, 64, 64, 10, 10, [0.1, 0.1, 0.9, 1.0])
+		.unwrap();
+	let pixel = read();
+	assert!(
+		pixel[2] > 4.0 * pixel[0],
+		"stale frame after replacement: {pixel:?}"
+	);
+	release_cached_decoders();
+	std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn shut_down_decode_service_falls_back_to_inline_decode() {
 	let _guard = ENV_TEST_LOCK.lock().unwrap();
 	let path = std::env::temp_dir().join(format!(
@@ -5546,6 +5694,124 @@ fn gpu_grading_job_splices_the_ocio_grading_stub() {
 	);
 }
 
+fn ocio_grading_test_job(type_id: &str, input: Texture) -> ShaderJobPayload {
+	ShaderJobPayload {
+		type_id: type_id.into(),
+		shader_id: "rgb".into(),
+		effect_input: "tex_in".into(),
+		params: NodeValueRow::from([("tex_in".into(), texture_value(input))]),
+		..ShaderJobPayload::default()
+	}
+}
+
+#[test]
+fn ocio_linear_grading_job_value_falls_back_to_cpu_f32() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let input = echo_gpu_texture((2, 2), [0.2, 0.2, 0.2, 1.0], 0x0BAD_6101);
+	let mut payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+		input,
+	);
+	for (key, value) in [
+		("ocio_grading_primary_exposure", [2.0, 2.0, 2.0]),
+		("ocio_grading_primary_contrast", [1.0, 1.0, 1.0]),
+		("ocio_grading_primary_offset", [0.0, 0.0, 0.0]),
+	] {
+		payload.params.insert(key.into(), NodeValue::Vec3(value));
+	}
+	for (key, value) in [
+		("ocio_grading_primary_saturation", 1.0),
+		("ocio_grading_primary_pivot", 0.18),
+		("ocio_grading_primary_clampBlack", -1.0),
+		("ocio_grading_primary_clampWhite", 2.0),
+	] {
+		payload.params.insert(key.into(), NodeValue::Float(value));
+	}
+	let out = RenderEvalHooks::new().process_shader_job_value(&payload, 0, &mut HashSet::new());
+	let NodeValue::Texture(handle) = &out else {
+		panic!("CPU grading fallback returned {out:?}");
+	};
+	let texture = unsafe { quercus_node::handle::get_checked::<Texture>(&handle) }
+		.expect("CPU grading fallback texture");
+	assert!(matches!(texture, Texture::Cpu(_)));
+	let px = first_pixel(texture);
+	for channel in &px[..3] {
+		assert!(
+			(channel - 0.4).abs() < 1e-3,
+			"+1 stop must not pass the 0.2 input through: {px:?}"
+		);
+	}
+	assert_eq!(px[3], 1.0);
+}
+
+#[test]
+fn ocio_log_grading_cpu_fallback_applies_lift() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let mut payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.OCIO_NAMESPACEgradingtransformlog",
+		filled_frame((2, 2), [0.2, 0.2, 0.2, 1.0]),
+	);
+	for (key, value) in [
+		("ocio_grading_primary_brightness", [0.1, 0.1, 0.1]),
+		("ocio_grading_primary_contrast", [1.0, 1.0, 1.0]),
+		("ocio_grading_primary_gamma", [1.0, 1.0, 1.0]),
+	] {
+		payload.params.insert(key.into(), NodeValue::Vec3(value));
+	}
+	for (key, value) in [
+		("ocio_grading_primary_saturation", 1.0),
+		("ocio_grading_primary_pivot", -0.2),
+		("ocio_grading_primary_pivotBlack", 0.0),
+		("ocio_grading_primary_pivotWhite", 1.0),
+		("ocio_grading_primary_clampBlack", -1.0),
+		("ocio_grading_primary_clampWhite", 2.0),
+	] {
+		payload.params.insert(key.into(), NodeValue::Float(value));
+	}
+	let out =
+		RenderEvalHooks::process_ocio_grading_cpu(&payload, quercus_core::color::GradingStyle::Log)
+			.expect("log grading CPU fallback");
+	let px = first_pixel(&out);
+	for channel in &px[..3] {
+		assert!((channel - 0.3).abs() < 1e-3, "lift must apply: {px:?}");
+	}
+	assert_eq!(px[3], 1.0);
+}
+
+#[test]
+fn ocio_grading_job_value_reports_an_unusable_cpu_fallback() {
+	if quercus_core::color::set_up_default_config().is_err() {
+		eprintln!("bundled OCIO missing; skipping");
+		return;
+	}
+	let frame = generate_frame(Rational::new(0, 1), (2, 2), PixelFormat::U8).unwrap();
+	let input = Texture::gpu(
+		Arc::new(FrameEchoCtx { frame }),
+		0x0BAD_6102,
+		2,
+		2,
+		PixelFormat::U8,
+	);
+	let payload = ocio_grading_test_job(
+		"org.olivevideoeditor.Olive.ociogradingtransformlinear",
+		input,
+	);
+	let result = checked_plugins(false, || {
+		let out = RenderEvalHooks::new().process_shader_job_value(&payload, 0, &mut HashSet::new());
+		assert!(matches!(out, NodeValue::None));
+		Ok::<(), Error>(())
+	});
+	let message = result.expect_err("grading failure must escape").to_string();
+	assert!(message.contains("OCIO grading failed"), "{message}");
+	assert!(message.contains("F32 RGBA"), "{message}");
+}
+
 #[test]
 fn gpu_composite_reads_foreign_textures_and_rejects_planar() {
 	let Some(ctx) = quercus_core::backend::shared_gpu_or_skip("an eval GPU test") else {
@@ -5615,8 +5881,11 @@ fn montage_params_with_effect(
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: vec![unknown_effect(effect_type_id)],
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -5686,7 +5955,7 @@ fn montage_rejects_planar_textures_from_clip_effects() {
 fn montage_effect_uses_the_installed_ofx_host() {
 	let _guard = PLUGIN_TEST_LOCK.lock().unwrap();
 	let host = crate::ofxhost::OfxHost::new(crate::ofxhost::OfxHostConfig {
-		host_bin: Some(std::path::PathBuf::from("/bin/false")),
+		host_bin: Some(std::path::PathBuf::from("false")),
 		max_failures: 1,
 		..Default::default()
 	})
@@ -6332,8 +6601,11 @@ fn montage_params_for_clip(path: &str) -> crate::ticket::VideoTicketParams {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -7418,4 +7690,162 @@ fn explicit_sidechain_preserves_legacy_prefix_and_cycle_outputs() {
 		bus(2, vec![duck(Some(Track(1)))]),
 	];
 	assert!(run(&p) < 0.1);
+}
+
+#[test]
+fn preview_light_scopes_relative_white_and_preserves_outer_state() {
+	assert_eq!(preview_scale(16), 1.0);
+	let ((), hdr) = preview_light(|| {
+		assert_eq!(preview_scale(1), 1.0);
+		assert_eq!(preview_light(|| preview_scale(2)), (1.0, false));
+		assert_eq!(
+			preview_light(|| preview_scale(16)),
+			(1.0 / PREVIEW_WHITE, true)
+		);
+		assert_eq!(PREVIEW_HDR.get(), Some(false));
+		assert!((preview_scale(18) * quercus_core::colormath::hlg_eotf(0.75) - 1.0).abs() < 1e-6);
+	});
+	assert!(hdr);
+	assert_eq!(preview_scale(16), 1.0);
+}
+
+#[test]
+fn nested_audio_crops_the_child_envelope_without_restarting_fades() {
+	use quercus_node::keyframe::Interpolation;
+	let t = |n| Rational::new(n, 1);
+	let mut child = audio_test_clip(1., 0., t(2), t(2), vec![]);
+	child.out_time = t(10);
+	for (at, gain) in [(0, 0.2), (10, 0.9)] {
+		child
+			.gain_keyframes
+			.set_key(float_keyframe(t(at), gain, Interpolation::Linear));
+	}
+	let mut nested = child.clone();
+	crate::ticket::rebase_audio(
+		std::slice::from_mut(&mut nested),
+		&mut [],
+		t(7),
+		Some(quercus_core::TimeRange::new(t(8), t(16))),
+		0,
+		0,
+	);
+	let wire = crate::ipc::wire_montage_clip_from(&nested);
+	let restored = crate::ipc::montage_clip_from(&wire);
+	assert_eq!(restored.media_in, t(1));
+	let mut expected = [1.0; 80];
+	let mut actual = expected;
+	super::process_clip_audio(&mut expected, 80, 1, &child, 10, 10, None);
+	super::process_clip_audio(&mut actual, 80, 1, &restored, 80, 10, None);
+	for (sample, reference) in actual.into_iter().zip(expected) {
+		assert!((sample - reference).abs() < 1e-6);
+	}
+}
+
+#[test]
+fn nested_audio_retimes_the_child_mix_after_worker_round_trip() {
+	use crate::ticket::{AudioTicketParams, NestedClock};
+	let rate = 48000;
+	let input: Vec<_> = (0..4800).map(|i| i as f32 / 5000.).collect();
+	let wav = TempWav::write_mono_f32("nested_speed", rate, &input);
+	let t = |i| Rational::new(i, rate as i64);
+	for (scale, origin) in [(2., 0.), (-1., 0.1), (0.5, 0.)] {
+		let mut clip = wav_clip(&wav, t(0), t(4800), vec![]);
+		clip.nested_clock = Some(NestedClock {
+			composition: None,
+			scale,
+			origin,
+			start: 0.,
+			end: 0.05,
+			first_bus: 0,
+		});
+		let wire = crate::ipc::wire_montage_clip_from(&clip);
+		let params = AudioTicketParams {
+			range: TimeRange::new(t(100), t(2500)),
+			sample_rate: rate as i32,
+			channel_layout: 4,
+			montage: vec![crate::ipc::montage_clip_from(&wire)],
+			..Default::default()
+		};
+		let mut acc = vec![0.; 2400];
+		super::mix_audio_montage(&params, rate as i32, 1, 2400, &mut acc).unwrap();
+		for (i, x) in acc.iter().enumerate() {
+			let n = (i + 100) as f64;
+			let expected = if n >= 2400. {
+				0.
+			} else if scale < 0. {
+				(4799. - n) / 5000.
+			} else {
+				n * scale / 5000.
+			};
+			assert!(
+				(*x as f64 - expected).abs() < 1e-5,
+				"{scale} {i} {x} vs {expected}"
+			);
+		}
+	}
+}
+
+#[test]
+fn composition_audio_retimes_trimmed_samples_across_worker_chunks() {
+    use crate::ticket::{AudioTicketParams, NestedClock};
+    let input: Vec<_> = (0..9600).map(|i| i as f32 / 10000.).collect();
+    let wav = TempWav::write_mono_f32("effects_audio", 48000, &input);
+    let t = |i| Rational::new(i, 48000);
+    let document = r#"{"version":1,"root":{"duration":[1,5],"size":[64,32],"layers":[{"id":1,"source":{"audio":{"name":"a"}},"source_in":[1,100]}]}}"#;
+    let source = serde_json::from_value(
+        serde_json::json!({"document":document,"paths":{"a":wav.filename()}}),
+    )
+    .unwrap();
+    let render = |scale: f64, origin: f64, start: i64, end: i64, rate: i32| {
+        let mut clip = wav_clip(&wav, t(0), t(9600), vec![]);
+        clip.nested_clock = Some(NestedClock {
+            composition: Some(std::sync::Arc::clone(&source)),
+            scale,
+            origin,
+            start: 0.01,
+            end: 0.06,
+            first_bus: 0,
+        });
+        let wire = crate::ipc::wire_montage_clip_from(&clip);
+        let params = AudioTicketParams {
+            range: TimeRange::new(
+                Rational::new(start, rate as i64),
+                Rational::new(end, rate as i64),
+            ),
+            sample_rate: rate,
+            channel_layout: 3,
+            montage: vec![crate::ipc::montage_clip_from(&wire)],
+            ..Default::default()
+        };
+        let n = (end - start) as usize;
+        let mut acc = vec![0.; 2 * n];
+        super::mix_audio_montage(&params, rate, 2, n, &mut acc).unwrap();
+        acc
+    };
+    let reference = render(1., 0., 0, 3200, 48000);
+    let step = reference[2000] / 1480.;
+    assert!(step > 0.00001);
+    for rate in [48000, 44100] {
+        for (scale, origin) in [(1., -0.01), (2., 0.), (0.5, 0.), (-1., 0.12)] {
+            let full = render(scale, origin, 0, 3200, rate);
+            let mut split = render(scale, origin, 0, 913, rate);
+            split.extend(render(scale, origin, 913, 3200, rate));
+            for i in 0..3200 {
+                let time = i as f64 / rate as f64;
+                let pos =
+                    (time - origin) * scale * 48000. + 480. - if scale < 0. { 1. } else { 0. };
+                let expected = if (0.01..0.06).contains(&time) {
+                    pos as f32 * step
+                } else {
+                    0.
+                };
+                assert!(
+                    (full[2 * i] - expected).abs() < 1e-5,
+                    "{rate} {scale} {i}: {} vs {expected}",
+                    full[2 * i]
+                );
+                assert!((split[2 * i] - full[2 * i]).abs() < 1e-6);
+            }
+        }
+    }
 }

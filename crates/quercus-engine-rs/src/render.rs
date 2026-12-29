@@ -28,6 +28,29 @@ use crate::types::Rational;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_render_preview_f32_or_fd(
+		project: *const c_void,
+		viewer: u64,
+		track: u64,
+		time: Rational,
+		width: i32,
+		height: i32,
+		force_pq: bool,
+		dst: *mut f32,
+		dst_capacity: usize,
+		info: *mut u64,
+	) -> i32;
+	fn quercus_render_preview_f32(
+		project: *const c_void,
+		viewer: u64,
+		track: u64,
+		time: Rational,
+		width: i32,
+		height: i32,
+		force_pq: bool,
+		dst: *mut f32,
+		dst_capacity: usize,
+	) -> i32;
 	fn quercus_render_frame_f32(
 		project: *const c_void,
 		viewer: u64,
@@ -65,7 +88,9 @@ unsafe extern "C" {
 	fn quercus_render_manager_set_inline_project(project: *const c_void) -> bool;
 	fn quercus_render_manager_set_graph_snapshot(project: *const c_void, revision: u64) -> bool;
 	fn quercus_render_manager_resync_graph_snapshot(project: *const c_void, revision: u64) -> bool;
+	fn quercus_render_release_cached_decoders();
 	fn quercus_render_manager_clear_graph_snapshot();
+	fn quercus_render_gpu_shutdown() -> bool;
 	fn quercus_render_gpu_init(backend_kind: i32) -> bool;
 	fn quercus_render_gpu_install(
 		wgpu_device: *const c_void,
@@ -105,6 +130,114 @@ unsafe extern "C" {
 		dst: *mut u8,
 		pixel_count: usize,
 	) -> bool;
+}
+
+/// Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
+///
+/// SDR is sRGB. HDR uses BT.2020 PQ with 203 nit reference white. Pass
+/// `None` for the entire viewer or a video track for an isolated angle.
+/// `force_pq` unifies mixed angles in a linear working space.
+pub fn render_preview_f32(
+	project: &Project,
+	viewer: NodeId,
+	track: Option<NodeId>,
+	time: Rational,
+	size: (u32, u32),
+	force_pq: bool,
+) -> Option<(Vec<f32>, bool)> {
+	let count = size.0.checked_mul(size.1)?.checked_mul(4)?;
+	if count == 0 || count > i32::MAX as u32 / 4 {
+		return None;
+	}
+	let mut dst = vec![0.0; count as usize];
+	let signal = unsafe {
+		quercus_render_preview_f32(
+			project.as_raw(),
+			viewer.raw(),
+			track.unwrap_or(NodeId::INVALID).raw(),
+			time,
+			size.0 as i32,
+			size.1 as i32,
+			force_pq,
+			dst.as_mut_ptr(),
+			dst.len(),
+		)
+	};
+	(signal >= 0).then_some((dst, signal == 1))
+}
+
+/// A completed preview. CPU pixels are written into the caller's scratch
+/// buffer only when no Vulkan allocation was exported.
+#[cfg(target_os = "linux")]
+pub struct DisplayAllocation {
+	/// File descriptor owned until successful import or drop.
+	pub fd: std::os::fd::OwnedFd,
+	/// Vulkan physical device UUID of the producer.
+	pub device_uuid: [u8; 16],
+	/// Vulkan driver UUID of the producer.
+	pub driver_uuid: [u8; 16],
+	/// Dedicated allocation size in bytes.
+	pub size: u64,
+	/// Device-local memory type index used by the producer.
+	pub memory_type: u32,
+}
+
+/// Render display-referred RGBA32F, optionally exporting Linux Vulkan OPAQUE_FD.
+/// The C caller supplies a valid fallback buffer and either NULL or seven u64s
+/// for info. On success `info[6]` is zero for CPU output, otherwise fd + 1
+/// (caller owns the fd and the pixels buffer is untouched). The first 32 bytes
+/// hold device and driver UUIDs, `info[4]` holds allocation bytes and `info[5]` the
+/// memory type index. Import only on a matching device and driver, acquire from
+/// EXTERNAL in GENERAL layout. Signal 0 is sRGB, 1 is BT.2020 PQ, -1 is failure.
+#[cfg(target_os = "linux")]
+pub fn render_preview_f32_or_fd(
+	project: &Project,
+	viewer: NodeId,
+	track: Option<NodeId>,
+	time: Rational,
+	size: (u32, u32),
+	force_pq: bool,
+	pixels: &mut [f32],
+) -> Option<(Option<DisplayAllocation>, bool)> {
+	use std::os::fd::{FromRawFd, OwnedFd};
+	let mut info = [0_u64; 7];
+	let signal = unsafe {
+		quercus_render_preview_f32_or_fd(
+			project.as_raw(),
+			viewer.raw(),
+			track.unwrap_or(NodeId::INVALID).raw(),
+			time,
+			size.0.try_into().ok()?,
+			size.1.try_into().ok()?,
+			force_pq,
+			pixels.as_mut_ptr(),
+			pixels.len(),
+			info.as_mut_ptr(),
+		)
+	};
+	if signal < 0 {
+		return None;
+	}
+	let allocation = if info[6] == 0 {
+		None
+	} else {
+		// SAFETY: the ABI transfers a fresh, completed allocation to the caller.
+		let fd = unsafe { OwnedFd::from_raw_fd((info[6] - 1).try_into().ok()?) };
+		let uuid = |i: usize| {
+			let mut bytes = [0; 16];
+			bytes[..8].copy_from_slice(&info[i].to_ne_bytes());
+			bytes[8..].copy_from_slice(&info[i + 1].to_ne_bytes());
+			bytes
+		};
+		Some(DisplayAllocation {
+			fd,
+			device_uuid: uuid(0),
+			driver_uuid: uuid(2),
+			size: info[4],
+			memory_type: info[5].try_into().ok()?,
+		})
+	};
+	Some((allocation, signal == 1))
 }
 
 /// Renders a sequence or video-footage viewer at `time`, returning tight
@@ -307,6 +440,13 @@ pub fn manager_set_graph_snapshot(project: &Project, revision: u64) -> bool {
 /// Re-uploads the snapshot although the undo revision did not change.
 pub fn manager_resync_graph_snapshot(project: &Project, revision: u64) -> bool {
 	unsafe { quercus_render_manager_resync_graph_snapshot(project.as_raw(), revision) }
+}
+
+/// Releases cached inline decoders and decoded frames across the process. Active renders retain
+/// their own references. Stop scheduling and drain outstanding work first
+/// when replacing source files on platforms with mandatory file locks.
+pub fn release_cached_decoders() {
+	unsafe { quercus_render_release_cached_decoders() }
 }
 
 /// Drops the manager's current snapshot (project close).
@@ -588,4 +728,22 @@ mod tests {
 				.all(|(display, family)| { !display.is_empty() && !family.is_empty() })
 		);
 	}
+}
+
+/// Permanently release the process GPU slot after stopping all render clients.
+/// Call only at process exit. Repeated calls are safe.
+pub fn gpu_shutdown() -> bool {
+	unsafe { quercus_render_gpu_shutdown() }
+}
+
+unsafe extern "C" {
+	fn quercus_render_manager_init_ofx_worker(worker: *const u8, worker_len: usize) -> bool;
+}
+
+/// Start the thread pipeline with OFX rendering in a trusted quercus-worker (absolute UTF-8 path). Discovery and UI remain local. Success confirms spawn and handshake write, not plugin readiness. Drain external renders before manager shutdown.
+pub fn manager_init_ofx_worker(worker: &path::Path) -> bool {
+	let Some(path) = worker.to_str() else {
+		return false;
+	};
+	unsafe { quercus_render_manager_init_ofx_worker(path.as_ptr(), path.len()) }
 }

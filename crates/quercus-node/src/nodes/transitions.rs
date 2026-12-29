@@ -17,7 +17,7 @@
 //! Transition node: blends the two textures a timeline transition block
 //! sits between, driven by a `progress_in` factor.
 //!
-//! One behavior carries all four transition styles
+//! One behavior carries the timeline transition styles
 //! ([`TYPE_NAMES`]); the `type_in` combo picks the fragment shader
 //! through its shader id ([`SHADER_IDS`]) — the same
 //! `node->get_shader_code(shader_id)` dispatch the math nodes use. The
@@ -55,16 +55,33 @@ pub const PROGRESS_INPUT: &str = "progress_in";
 pub const TYPE_INPUT: &str = "type_in";
 
 /// Localized style names, in combo-index order.
-pub const TYPE_NAMES: [&str; 4] = ["Cross Dissolve", "Fade", "Wipe", "Slide"];
+pub const TYPE_NAMES: [&str; 8] = [
+	"Cross Dissolve",
+	"Fade",
+	"Wipe",
+	"Slide",
+	"Dip to White",
+	"Iris",
+	"Push",
+	"Zoom",
+];
 
 /// Shader ids for [`TYPE_NAMES`], by combo index. These are the strings
 /// the timeline transition block stores so the composite driver can ask
 /// the factory for the matching fragment source without instantiating
 /// this node in the project graph.
-pub const SHADER_IDS: [&str; 4] = ["crossdissolve", "fade", "wipe", "slide"];
+pub const SHADER_IDS: [&str; 8] = [
+	"crossdissolve",
+	"fade",
+	"wipe",
+	"slide",
+	"diptowhite",
+	"iris",
+	"push",
+	"zoom",
+];
 
-/// The shader id for a combo index, clamping out-of-range values onto
-/// cross dissolve (index `0`), the C++ default transition.
+/// The shader id for a combo index, clamped to the supported range.
 pub fn shader_id_for(index: i64) -> &'static str {
 	SHADER_IDS[index.clamp(0, SHADER_IDS.len() as i64 - 1) as usize]
 }
@@ -99,6 +116,19 @@ void main(void) {
     vec4 blend_col = texture(blend_in, ove_texcoord);
 
     frag_color = mix(tex_col, blend_col, progress_in);
+}
+"#;
+
+// Single-sided Fade keeps straight RGB intact. The stack compositor applies
+// coverage once, including any existing key/mask on this clip.
+const SHADER_EDGE_FADE: &str = r#"uniform sampler2D tex_in;
+uniform float progress_in;
+in vec2 ove_texcoord;
+out vec4 frag_color;
+
+void main(void) {
+    vec4 c = texture(tex_in, ove_texcoord);
+    frag_color = vec4(c.rgb, c.a * progress_in);
 }
 "#;
 
@@ -222,6 +252,79 @@ void main(void) {
 }
 "#;
 
+// Operate directly on premultiplied, scene-linear ACEScg. Never clamp
+// scene RGB: float images routinely contain negative and over-white values.
+macro_rules! transition_shader {
+	($body:literal) => {
+		concat!(
+			r#"uniform sampler2D tex_in;
+uniform sampler2D blend_in;
+uniform bool tex_in_enabled;
+uniform bool blend_in_enabled;
+uniform float progress_in;
+uniform vec2 resolution_in;
+
+in vec2 ove_texcoord;
+out vec4 frag_color;
+
+void main(void) {
+    vec2 uv = ove_texcoord;
+    float t = clamp(progress_in, 0.0, 1.0);
+    vec4 a = tex_in_enabled ? texture(tex_in, uv) : vec4(0.0);
+    vec4 b = blend_in_enabled ? texture(blend_in, uv) : vec4(0.0);
+    if (t <= 0.0 || !blend_in_enabled) {
+        frag_color = a;
+        return;
+    }
+    if (t >= 1.0 || !tex_in_enabled) {
+        frag_color = b;
+        return;
+    }
+"#,
+			$body,
+			"\n}\n"
+		)
+	};
+}
+
+// White is the neutral ACEScg triplet at reference white, not display code white.
+const SHADER_DIP_TO_WHITE: &str = transition_shader!(
+	r#"
+    frag_color = t < 0.5 ? mix(a, vec4(1.0), 2.0 * t)
+                         : mix(vec4(1.0), b, 2.0 * t - 1.0);
+"#
+);
+
+// A circular aperture measured in pixels keeps its shape on non-square rasters.
+const SHADER_IRIS: &str = transition_shader!(
+	r#"
+    vec2 size_px = max(resolution_in, vec2(1.0));
+    float radius = length(size_px) * 0.5 * t;
+    float distance_px = length((uv - vec2(0.5)) * size_px);
+    frag_color = mix(b, a, smoothstep(radius - 0.75, radius + 0.75, distance_px));
+"#
+);
+
+// Push vertically so existing horizontal Slide projects retain their direction.
+const SHADER_PUSH: &str = transition_shader!(
+	r#"
+    float y = uv.y + t;
+    frag_color = y < 1.0 ? texture(tex_in, vec2(uv.x, y))
+                         : texture(blend_in, vec2(uv.x, y - 1.0));
+"#
+);
+
+// Zoom into the outgoing centre as the incoming shot settles at native scale.
+const SHADER_ZOOM: &str = transition_shader!(
+	r#"
+    vec2 offset_uv = uv - vec2(0.5);
+    float weight = smoothstep(0.0, 1.0, t);
+    vec4 outgoing = texture(tex_in, vec2(0.5) + offset_uv / (1.0 + t));
+    vec4 incoming = texture(blend_in, vec2(0.5) + offset_uv / (2.0 - t));
+    frag_color = mix(outgoing, incoming, weight);
+"#
+);
+
 /// Transition node. Unit-like: the style rides in `type_in`, so there is
 /// no per-instance state.
 pub struct TransitionNode;
@@ -232,8 +335,13 @@ impl TransitionNode {
 	fn shader_frag(shader_id: &str) -> &'static str {
 		match shader_id {
 			"fade" => SHADER_FADE,
+			"edgefade" => SHADER_EDGE_FADE,
 			"wipe" => SHADER_WIPE,
 			"slide" => SHADER_SLIDE,
+			"diptowhite" => SHADER_DIP_TO_WHITE,
+			"iris" => SHADER_IRIS,
+			"push" => SHADER_PUSH,
+			"zoom" => SHADER_ZOOM,
 			_ => SHADER_CROSSDISSOLVE,
 		}
 	}

@@ -67,7 +67,11 @@ fn create_wires_inputs_and_flags() {
 		ty.properties.first(),
 		Some(&(
 			"combobox_strings".to_string(),
-			NodeValue::Binary("Cross Dissolve,Fade,Wipe,Slide".as_bytes().to_vec())
+			NodeValue::Binary(
+				"Cross Dissolve,Fade,Wipe,Slide,Dip to White,Iris,Push,Zoom"
+					.as_bytes()
+					.to_vec()
+			)
 		))
 	);
 }
@@ -78,7 +82,11 @@ fn shader_ids_cover_every_type_name() {
 	assert_eq!(shader_id_for(0), "crossdissolve");
 	assert_eq!(shader_id_for(3), "slide");
 	assert_eq!(shader_id_for(-1), "crossdissolve");
-	assert_eq!(shader_id_for(7), "slide");
+	assert_eq!(shader_id_for(4), "diptowhite");
+	assert_eq!(shader_id_for(5), "iris");
+	assert_eq!(shader_id_for(6), "push");
+	assert_eq!(shader_id_for(7), "zoom");
+	assert_eq!(shader_id_for(8), "zoom");
 }
 
 #[test]

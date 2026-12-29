@@ -10,9 +10,13 @@ impl RenderEvalHooks {
 			ticket: None,
 			frame_size: None,
 			sequence_size: None,
+			still_extent: None,
+			still_path: HashSet::new(),
 			layer_progress: None,
 			adjustment: None,
 			stack: None,
+			sequence_stack: None,
+			nested_frame: None,
 		}
 	}
 
@@ -46,7 +50,9 @@ impl RenderEvalHooks {
 		let mut tex = tex;
 		if let Texture::Cpu(frame) = &mut tex {
 			// The CPU leg converts in place (real OCIO `convert_frame`).
-			payload.color_processor.convert_frame(frame)?;
+			payload
+				.color_processor
+				.convert_frame(std::sync::Arc::make_mut(frame))?;
 			return Ok(tex);
 		}
 		// GPU leg: bake the processor into a 3D LUT and run the GPU color
@@ -110,8 +116,11 @@ impl RenderEvalHooks {
 			));
 		};
 		let generated = generate_frame(time, (frame.width, frame.height), frame.format)?;
-		frame.data = generated.data;
-		frame.timestamp = time;
+		*frame = std::sync::Arc::new(Frame {
+			data: generated.data,
+			timestamp: time,
+			..**frame
+		});
 		Ok(())
 	}
 
@@ -158,7 +167,15 @@ impl RenderEvalHooks {
 		note_context(type_id);
 		let size = src.size();
 		if let Some(host) = crate::ofxhost::client() {
-			return match host.submit(spec, &src) {
+			// Graph evaluation derives src from the named input or the first
+			// input. The worker already resolves those slots in the same order.
+			// Keep explicit sources for standalone jobs with no named inputs.
+			let wire_src = if inputs.is_empty() {
+				&src
+			} else {
+				&Texture::dummy()
+			};
+			return match host.submit(spec, wire_src) {
 				Ok(frame) => Ok(Texture::wrap_frame(frame)),
 				Err(err) => {
 					plugin_failure(type_id, &err);
@@ -287,11 +304,17 @@ impl RenderEvalHooks {
 		&mut self,
 		payload: &FootageJobPayload,
 	) -> Option<NodeValue> {
-		let size = self.frame_size.unwrap_or((0, 0));
+		// Keep the entire source, including pixels outside the sequence, until
+		// the first transform. Reuse the single decoded texture at every time.
+		let (size, time) = if self.still_extent.is_some() {
+			((0, 0), Rational::new(0, 1))
+		} else {
+			(self.frame_size.unwrap_or((0, 0)), payload.time)
+		};
 		match render_footage_frame(
 			&payload.filename,
 			payload.stream_index,
-			payload.time,
+			time,
 			size,
 			PixelFormat::F32,
 		) {
@@ -308,16 +331,18 @@ impl RenderEvalHooks {
 	/// `mrg` chain), execute the pass, and replace the box with the result
 	/// texture. A failed or un-runnable job falls back to the effect input
 	/// texture from the now-resolved param row (a pass-through — C++ leaves
-	/// the failed shader's output as its input); a row without the effect
-	/// input resolves to `NodeValue::None`.
+	/// the failed shader's output as its input). OCIO grading jobs instead
+	/// retry through the real CPU F32 processor and report a frame error if
+	/// that also fails; a row without the effect input resolves to
+	/// `NodeValue::None`.
 	///
 	/// `payload` is the shader job whose `params` row is resolved in place;
 	/// `depth`/`in_flight` are the recursion state, and each param value is
 	/// resolved at the same `depth` (nested payload recursion happens inside
-	/// [`Self::resolve_value`]/[`Self::process_shader_job`]). Always returns
-	/// a value: the rendered texture, the effect-input value, or
+	/// [`Self::resolve_value`]/[`Self::process_shader_job`]). Returns the
+	/// rendered texture, a CPU grading result, the effect-input value, or
 	/// `NodeValue::None`.
-	fn process_shader_job_value(
+	pub(super) fn process_shader_job_value(
 		&mut self,
 		payload: &ShaderJobPayload,
 		depth: usize,
@@ -335,14 +360,194 @@ impl RenderEvalHooks {
 				.map(texture_value)
 				.unwrap_or(NodeValue::None);
 		}
-		match self.process_shader_job(&payload) {
-			Some(texture) => texture_value(texture),
-			None => payload
-				.params
-				.get(&payload.effect_input)
-				.cloned()
-				.unwrap_or(NodeValue::None),
+		let placement = self.still_extent.filter(|_| payload.type_id == "org.olivevideoeditor.Olive.transform");
+		if let Some(extent) = placement {
+			self.map_still(&mut payload, extent);
 		}
+		match self.process_shader_job(&payload) {
+			Some(texture) => {
+				if placement.is_some() {
+					self.still_extent = None;
+				}
+				texture_value(texture)
+			}
+			None => {
+				if let Some((_, style)) = OCIO_GRADING_STUBS
+					.iter()
+					.find(|(id, _)| *id == payload.type_id)
+					.copied()
+				{
+					return match Self::process_ocio_grading_cpu(&payload, style) {
+						Ok(texture) => texture_value(texture),
+						Err(err) => {
+							eprintln!("OCIO grading shader and CPU fallback failed: {err:#}");
+							plugin_failure(&payload.type_id, format!("OCIO grading failed: {err}"));
+							NodeValue::None
+						}
+					};
+				}
+				payload
+					.params
+					.get(&payload.effect_input)
+					.cloned()
+					.unwrap_or(NodeValue::None)
+			}
+		}
+	}
+
+	pub(super) fn process_ocio_grading_cpu(
+		payload: &ShaderJobPayload,
+		style: quercus_core::color::GradingStyle,
+	) -> Result<Texture> {
+		let Some(NodeValue::Texture(handle)) = payload.params.get(&payload.effect_input) else {
+			return Err(Error::Invalid);
+		};
+		let texture = (unsafe { quercus_node::handle::get_checked::<Texture>(handle) })
+			.cloned()
+			.ok_or(Error::Invalid)?;
+		let mut frame = texture.to_frame()?;
+		if grading_scalar(payload, "ocio_grading_primary_localBypass")?.unwrap_or(0.0) != 0.0 {
+			return Ok(Texture::wrap_frame(frame));
+		}
+		if frame.format != PixelFormat::F32 || frame.channels != 4 {
+			return Err(Error::Failed(
+				"OCIO grading CPU fallback requires an F32 RGBA frame".into(),
+			));
+		}
+		let processor = quercus_core::color::ColorProcessor::create_grading_primary(style)
+			.filter(|p| p.is_valid())
+			.ok_or_else(|| Error::Failed("OCIO grading processor is unavailable".into()))?;
+		let cpu = processor
+			.processor()
+			.and_then(|p| p.default_cpu_processor().ok())
+			.ok_or_else(|| Error::Failed("OCIO grading CPU processor is unavailable".into()))?;
+		#[allow(deprecated)]
+		let property = cpu.get_dynamic_property(3).ok_or_else(|| {
+			Error::Failed("OCIO grading CPU dynamic property is unavailable".into())
+		})?;
+		let mut values = property
+			.grading_primary_value()
+			.map_err(|err| Error::Failed(format!("OCIO grading values: {err}")))?;
+		// The payload holds shader uniforms. Undo OCIO's precomputation
+		// before setting the dynamic CPU property.
+		for (target, key, master) in [
+			(&mut values.brightness, "ocio_grading_primary_brightness", 0.0),
+			(&mut values.contrast, "ocio_grading_primary_contrast", 1.0),
+			(&mut values.gamma, "ocio_grading_primary_gamma", 1.0),
+			(&mut values.offset, "ocio_grading_primary_offset", 0.0),
+			(&mut values.exposure, "ocio_grading_primary_exposure", 0.0),
+		] {
+			let Some(rgb) = grading_vec3(payload, key)? else { continue };
+			let positive = matches!(key, "ocio_grading_primary_exposure" | "ocio_grading_primary_gamma");
+			if rgb.iter().any(|v| !v.is_finite() || (positive && *v <= 0.0)) {
+				return Err(Error::Failed(format!("Invalid OCIO parameter {key}")));
+			}
+			let map = |v: f64| match key {
+				"ocio_grading_primary_exposure" => v.log2(),
+				"ocio_grading_primary_brightness" => v * 1023.0 / 6.25,
+				"ocio_grading_primary_gamma" => v.recip(),
+				_ => v,
+			};
+			target.red = map(rgb[0]);
+			target.green = map(rgb[1]);
+			target.blue = map(rgb[2]);
+			target.master = master;
+		}
+		for (key, target) in [
+			("ocio_grading_primary_saturation", &mut values.saturation),
+			("ocio_grading_primary_pivotBlack", &mut values.pivot_black),
+			("ocio_grading_primary_pivotWhite", &mut values.pivot_white),
+		] {
+			if let Some(value) = grading_scalar(payload, key)? {
+				*target = value;
+			}
+		}
+		if let Some(pivot) = grading_scalar(payload, "ocio_grading_primary_pivot")? {
+			values.pivot = match style {
+				quercus_core::color::GradingStyle::Log => 2.0 * pivot - 1.0,
+				quercus_core::color::GradingStyle::Lin if pivot > 0.0 => (pivot / 0.18).log2(),
+				_ => values.pivot,
+			};
+		}
+		if let Some(value) = grading_scalar(payload, "ocio_grading_primary_clampBlack")? {
+			if value != -1.0 {
+				values.clamp_black = value;
+			}
+		}
+		if let Some(value) = grading_scalar(payload, "ocio_grading_primary_clampWhite")? {
+			if value != 2.0 {
+				values.clamp_white = value;
+			}
+		}
+		property
+			.set_grading_primary_value(&values)
+			.map_err(|err| Error::Failed(format!("OCIO grading values: {err}")))?;
+		if frame.data.len() % 4 != 0 {
+			return Err(Error::Failed("OCIO grading pixel buffer is not F32".into()));
+		}
+		let pixels = i64::try_from(frame.pixel_count())
+			.map_err(|_| Error::Failed("OCIO grading frame is too large".into()))?;
+		// Every bit pattern is valid for f32. Reject unaligned byte buffers.
+		let (head, samples, tail) = unsafe { frame.data.align_to_mut::<f32>() };
+		if !head.is_empty() || !tail.is_empty() {
+			return Err(Error::Invalid);
+		}
+		cpu.try_apply_rgba_pixels(samples, pixels, 4)
+			.map_err(|err| Error::Failed(format!("OCIO grading CPU apply: {err}")))?;
+		Ok(Texture::wrap_frame(frame))
+	}
+
+	// The transform shader maps sequence-centred coordinates back to source
+	// pixels. Normalize the inverse by the image dimensions, not the viewport.
+	fn map_still(&self, payload: &mut ShaderJobPayload, extent: (i32, i32)) {
+		let canvas = self.sequence_size.or(self.frame_size).unwrap_or(extent);
+		if let Some(NodeValue::Matrix(m)) = payload.params.get_mut("transform_in") {
+			for (row, (size, src)) in [(canvas.0, extent.0), (canvas.1, extent.1)]
+				.into_iter()
+				.enumerate()
+			{
+				for value in &mut m[4 * row..4 * row + 4] {
+					*value *= size as f64 / src as f64;
+				}
+			}
+		}
+		payload
+			.params
+			.insert("still_canvas".into(), NodeValue::Boolean(true));
+	}
+
+	pub(super) fn place_still(
+		&self,
+		texture: Texture,
+		time: Rational,
+		extent: (i32, i32),
+	) -> Result<Texture> {
+		if self.sequence_size == Some(extent) && self.frame_size == Some(texture.size()) {
+			return Ok(texture);
+		}
+		let mut identity = [0.; 16];
+		for i in [0, 5, 10, 15] {
+			identity[i] = 1.;
+		}
+		let mut payload = ShaderJobPayload {
+			time,
+			type_id: "org.olivevideoeditor.Olive.transform".into(),
+			effect_input: "tex_in".into(),
+			params: NodeValueRow::from([
+				("tex_in".into(), texture_value(texture)),
+				("transform_in".into(), NodeValue::Matrix(identity)),
+			]),
+			..Default::default()
+		};
+		self.map_still(&mut payload, extent);
+		if let Some(rendered) = self.process_shader_job(&payload) {
+			return Ok(rendered);
+		}
+		payload.params.insert(
+			"size_in".into(),
+			NodeValue::Vec2([extent.0 as f64, extent.1 as f64]),
+		);
+		self.present_raster(&payload, false).ok_or(Error::State)
 	}
 
 	/// Place a shape-sized text raster on the actual output frame. Text is
@@ -369,6 +574,10 @@ impl RenderEvalHooks {
 				});
 			}
 		}
+		self.present_raster(payload, true)
+	}
+
+	fn present_raster(&self, payload: &ShaderJobPayload, premultiplied: bool) -> Option<Texture> {
 		let NodeValue::Texture(handle) = payload.params.get(&payload.effect_input)? else {
 			return None;
 		};
@@ -456,7 +665,15 @@ impl RenderEvalHooks {
 				}
 				let src_x = local_x / shape_w * src_w as f64 - 0.5;
 
-				let pixel = sample(src_x, src_y);
+				// Filter glyph edges in premultiplied space. The track compositor
+				// expects straight RGB and applies alpha itself, including fades.
+				let mut pixel = sample(src_x, src_y);
+				let alpha = pixel[3];
+				if premultiplied && alpha > 0.0 && alpha < 1.0 {
+					for channel in &mut pixel[..3] {
+						*channel /= alpha;
+					}
+				}
 				let at = y as usize * dst_stride + x as usize * 16;
 				for channel in 0..4 {
 					let value = if channel == 3 {
@@ -491,6 +708,12 @@ impl RenderEvalHooks {
 		else {
 			return Err(Error::Invalid);
 		};
+		if super::TEMPORAL_QUERY
+			.get()
+			.is_some_and(|query| !query(payload.instance.0, &payload.type_id))
+		{
+			return Ok(Vec::new());
+		}
 		let needed = if let Some(host) = crate::ofxhost::client() {
 			host.plan(spec, src)?
 		} else if let Some(planner) = plugin_frames_needed() {
@@ -790,11 +1013,26 @@ impl RenderEvalHooks {
 
 		// The emitting node behavior: the type id selects the fragment
 		// source (C++ `node->get_shader_code(shader_id)`).
-		let Some((_, behavior)) =
+		let Some((core, behavior)) =
 			quercus_node::factory::Factory::global().create_any(&payload.type_id)
 		else {
 			warn("unknown node type");
 			return None;
+		};
+
+		// Missing chroma-key params use the constructor defaults instead of
+		// zero-filled uniforms. Values already present in the job always win.
+		let mut default_params;
+		let params = if payload.type_id == "org.olivevideoeditor.Olive.chromakey" {
+			default_params = payload.params.clone();
+			for input in &core.inputs {
+				default_params
+					.entry(input.id.clone())
+					.or_insert_with(|| input.default.clone());
+			}
+			&default_params
+		} else {
+			&payload.params
 		};
 
 		// OCIO-based nodes splice the auto-generated OCIO function into
@@ -947,7 +1185,7 @@ impl RenderEvalHooks {
 
 		// The effect input binds first: `run_effect` falls back to
 		// `inputs.first()` for the shader's first declared sampler.
-		let effect_value = payload.params.get(&payload.effect_input).cloned();
+		let effect_value = params.get(&payload.effect_input).cloned();
 		if let Some(value) = &effect_value {
 			bind(
 				&payload.effect_input,
@@ -958,7 +1196,7 @@ impl RenderEvalHooks {
 				&mut size,
 			);
 		}
-		for (key, value) in &payload.params {
+		for (key, value) in params {
 			if key == &payload.effect_input {
 				continue;
 			}
@@ -974,7 +1212,13 @@ impl RenderEvalHooks {
 		// Generators bind no texture: render at the requested frame size
 		// (the graph driver sets it to the sequence size); 1x1 only when
 		// nobody knows better.
-		let size = size.or(self.frame_size).unwrap_or((1, 1));
+		let size = if params.contains_key("still_canvas") {
+			self.frame_size
+		} else {
+			size
+		}
+		.or(self.frame_size)
+		.unwrap_or((1, 1));
 
 		// `resolution_in` anchors to the sequence square resolution, not
 		// the render target (C++ inserts the NodeGlobals square
@@ -993,21 +1237,21 @@ impl RenderEvalHooks {
 		// row is only cloned when something actually needs inserting.
 		let mut anchored_row;
 		let needs_resolution = self.sequence_size.is_some()
-			&& !payload.params.contains_key("resolution_in")
+			&& !params.contains_key("resolution_in")
 			&& compiled
 				.translated
 				.uniforms
 				.iter()
 				.any(|u| u.name == "resolution_in");
 		let needs_progress = self.layer_progress.is_some()
-			&& !payload.params.contains_key("progress_in")
+			&& !params.contains_key("progress_in")
 			&& compiled
 				.translated
 				.uniforms
 				.iter()
 				.any(|u| u.name == "progress_in");
 		let params = if needs_resolution || needs_progress {
-			anchored_row = payload.params.clone();
+			anchored_row = params.clone();
 			if needs_resolution {
 				let (w, h) = self.sequence_size.unwrap();
 				anchored_row.insert(
@@ -1028,7 +1272,7 @@ impl RenderEvalHooks {
 			}
 			&anchored_row
 		} else {
-			&payload.params
+			params
 		};
 
 		let dst = match ctx.create_texture(size.0.max(1), size.1.max(1)) {
@@ -1074,6 +1318,37 @@ impl RenderEvalHooks {
 			}
 		}
 	}
+}
+
+fn grading_vec3(payload: &ShaderJobPayload, key: &str) -> Result<Option<[f64; 3]>> {
+	match payload.params.get(key) {
+		None => Ok(None),
+		Some(NodeValue::Vec3(value)) => Ok(Some(*value)),
+		Some(NodeValue::Color(value)) => Ok(Some(value[..3].try_into().unwrap())),
+		Some(_) => Err(Error::Failed(format!(
+			"OCIO grading parameter {key} must be a vec3"
+		))),
+	}
+}
+
+fn grading_scalar(payload: &ShaderJobPayload, key: &str) -> Result<Option<f64>> {
+	let value = match payload.params.get(key) {
+		None => return Ok(None),
+		Some(NodeValue::Float(value)) => *value,
+		Some(NodeValue::Int(value) | NodeValue::Combo(value)) => *value as f64,
+		Some(NodeValue::Boolean(value)) => f64::from(u8::from(*value)),
+		Some(_) => {
+			return Err(Error::Failed(format!(
+				"OCIO grading parameter {key} must be scalar"
+			)))
+		}
+	};
+	if !value.is_finite() {
+		return Err(Error::Failed(format!(
+			"OCIO grading parameter {key} must be finite"
+		)));
+	}
+	Ok(Some(value))
 }
 
 fn blank_text_rows(data: &[u8], stride: usize, height: i32, y: f64) -> bool {

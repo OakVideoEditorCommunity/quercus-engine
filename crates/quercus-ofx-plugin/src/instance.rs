@@ -910,15 +910,17 @@ impl Instance {
 		// 4. Feed back (HS:1721-1740: each clip's negotiation result is written
 		// back to the instance properties).
 		let mut output_components = "OfxImageComponentRGBA".to_string();
-		let output_depth = depth::requested(
-			&self.props,
-			&out,
-			&crate::host::clip_pref_prop(CLIP_PREF_DEPTH, "Output"),
-			default_depth,
-		)?;
 		let multiple = [depth::MULTIPLE, depth::LEGACY]
 			.iter()
 			.any(|name| matches!(self.props.get(name, 0), Some(Value::Int(1))));
+		let output_name = crate::host::clip_pref_prop(CLIP_PREF_DEPTH, "Output");
+		// Mixed-depth descriptors list the union of clip capabilities. Only
+		// a per-clip request tells us which subset the output can accept.
+		let output_depth = if multiple {
+			depth::clip_request(&self.props, &out, &output_name)?.unwrap_or(default_depth)
+		} else {
+			depth::requested(&self.props, &out, &output_name, default_depth)?
+		};
 		let mut output_par = 1.0;
 		let premult = out
 			.get(PROP_PREMULT, 0)
@@ -942,8 +944,8 @@ impl Instance {
 					_ => "OfxImageComponentRGBA".to_string(),
 				})
 				.unwrap_or_else(|| "OfxImageComponentRGBA".to_string());
-			let depth = if multiple {
-				depth::requested(&self.props, &out, &depth_name, default_depth)?
+			let depth = if multiple && clip.name != "Output" {
+				depth::clip_request(&self.props, &out, &depth_name)?.unwrap_or(default_depth)
 			} else {
 				output_depth
 			};
@@ -2174,7 +2176,7 @@ impl Instance {
 	/// Dispatches an instance-level action without holding any instance state
 	/// lock. Destroyed instances and unloaded plug-ins fail closed before the
 	/// plug-in entry point can be touched.
-	fn dispatch_lifecycle_action(
+	pub(crate) fn dispatch_lifecycle_action(
 		&self,
 		action: &'static str,
 		in_args: Option<&PropertySet>,

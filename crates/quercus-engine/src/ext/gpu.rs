@@ -115,6 +115,14 @@ pub extern "C" fn quercus_render_gpu_init(backend_kind: i32) -> bool {
 	panic::catch_unwind(panic::AssertUnwindSafe(|| GpuContext::init_shared(kind))).unwrap_or(false)
 }
 
+/// Retire the shared GPU at process exit. Stop all render clients first.
+/// Idempotent. The context cannot be initialized again in this process.
+/// Returns false on timeout, device loss or outstanding context owners.
+#[unsafe(no_mangle)]
+pub extern "C" fn quercus_render_gpu_shutdown() -> bool {
+	panic::catch_unwind(GpuContext::shutdown_shared).unwrap_or(false)
+}
+
 /// The shared context's backend as a [`BackendKind`] discriminant (0..=4),
 /// or -1 when no context exists.
 #[unsafe(no_mangle)]

@@ -359,6 +359,12 @@ pub trait GpuContextLike: Send + Sync {
 /// the whole present path is zero-copy. `_instance`/`_adapter` are then
 /// `None` (the adopter owns them).
 pub struct GpuContext {
+	// One bounded staging slot per device. Never cache a pending or failed map.
+	preview_readback: Mutex<Option<wgpu::Buffer>>,
+	// Reuse only after the queue has finished reading and remapped the buffer.
+	working_upload: Mutex<Option<(wgpu::Buffer, Arc<AtomicBool>)>>,
+	#[cfg(target_os = "linux")]
+	input_scrub: std::sync::OnceLock<wgpu::ComputePipeline>,
 	// Kept alive for the whole context: the instance must outlive the
 	// adapter on native backends. `None` for an adopted context.
 	_instance: Option<wgpu::Instance>,
@@ -744,55 +750,24 @@ fn readback_worker() -> &'static std::sync::mpsc::Sender<ReadbackJob> {
 	})
 }
 
-/// Copy a GPU texture back into a CPU [`Frame`] of `PixelFormat::F32`.
-///
-/// `Rgba32Float` is copied as-is and `Rgba16Float` is converted half→f32;
-/// any other format is rejected. The copy goes through a `MAP_READ` staging
-/// buffer whose rows are padded to 256 bytes and then repacked tightly into
-/// `frame.data`. Because this may run on the readback thread, the device is
-/// polled incrementally (never a blocking `PollType::Wait`) with a 30-second
-/// deadline. Counted in [`gpu_transfer_counters`] as a GPU→CPU transfer.
-///
-/// # Errors
-///
-/// `Error::Failed` for an unsupported format, a failed/timed-out map, or a
-/// device lost while polling (a `panic` from `device.poll` counts as lost).
-fn download_texture(
+fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+	device.create_buffer(&wgpu::BufferDescriptor {
+		label: Some("quercusrender-download"),
+		size,
+		usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+		mapped_at_creation: false,
+	})
+}
+
+fn copy_and_map(
 	device: &wgpu::Device,
 	queue: &wgpu::Queue,
 	texture: &wgpu::Texture,
-	format: wgpu::TextureFormat,
-	width: u32,
-	height: u32,
-) -> Result<Frame> {
-	GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
-	// The packed formats are the export boundary's readback: the GPU has
-	// already applied the delivery color transform, so the frame carries
-	// 8-bit or 16-bit (10-bit-capable) RGBA instead of float RGBA.
-	let (bpp, convert_half, frame_format) = match format {
-		TextureFormat::Rgba32Float => (16usize, false, PixelFormat::F32),
-		TextureFormat::Rgba16Float => (8usize, true, PixelFormat::F32),
-		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
-			(4usize, false, PixelFormat::U8)
-		}
-		TextureFormat::Rgba16Unorm => (8usize, false, PixelFormat::U16),
-		other => {
-			return Err(Error::Failed(format!(
-				"texture download: unsupported format {other:?}"
-			)))
-		}
-	};
-	let w = width as usize;
-	let h = height as usize;
-	let linesize = w * bpp;
-	// copy_texture_to_buffer requires a 256-byte-aligned row stride.
-	let padded = (linesize + 255) & !255;
-	let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-		label: Some("quercusrender-download"),
-		size: (padded * h) as u64,
-		usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-		mapped_at_creation: false,
-	});
+	buffer: &wgpu::Buffer,
+	padded: usize,
+	w: usize,
+	h: usize,
+) -> Result<()> {
 	let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
 		label: Some("quercusrender-download"),
 	});
@@ -804,7 +779,7 @@ fn download_texture(
 			aspect: TextureAspect::All,
 		},
 		wgpu::TexelCopyBufferInfo {
-			buffer: &buffer,
+			buffer,
 			layout: wgpu::TexelCopyBufferLayout {
 				offset: 0,
 				bytes_per_row: Some(padded as u32),
@@ -849,6 +824,54 @@ fn download_texture(
 	if !mapped_ok {
 		return Err(Error::Failed("texture download map failed".into()));
 	}
+	Ok(())
+}
+
+/// Copy a GPU texture back into a CPU [`Frame`] of `PixelFormat::F32`.
+///
+/// `Rgba32Float` is copied as-is and `Rgba16Float` is converted half→f32;
+/// any other format is rejected. The copy goes through a `MAP_READ` staging
+/// buffer whose rows are padded to 256 bytes and then repacked tightly into
+/// `frame.data`. Because this may run on the readback thread, the device is
+/// polled incrementally (never a blocking `PollType::Wait`) with a 30-second
+/// deadline. Counted in [`gpu_transfer_counters`] as a GPU→CPU transfer.
+///
+/// # Errors
+///
+/// `Error::Failed` for an unsupported format, a failed/timed-out map, or a
+/// device lost while polling (a `panic` from `device.poll` counts as lost).
+fn download_texture(
+	device: &wgpu::Device,
+	queue: &wgpu::Queue,
+	texture: &wgpu::Texture,
+	format: wgpu::TextureFormat,
+	width: u32,
+	height: u32,
+) -> Result<Frame> {
+	GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+	// The packed formats are the export boundary's readback: the GPU has
+	// already applied the delivery color transform, so the frame carries
+	// 8-bit or 16-bit (10-bit-capable) RGBA instead of float RGBA.
+	let (bpp, convert_half, frame_format) = match format {
+		TextureFormat::Rgba32Float => (16usize, false, PixelFormat::F32),
+		TextureFormat::Rgba16Float => (8usize, true, PixelFormat::F32),
+		TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => {
+			(4usize, false, PixelFormat::U8)
+		}
+		TextureFormat::Rgba16Unorm => (8usize, false, PixelFormat::U16),
+		other => {
+			return Err(Error::Failed(format!(
+				"texture download: unsupported format {other:?}"
+			)));
+		}
+	};
+	let w = width as usize;
+	let h = height as usize;
+	let linesize = w * bpp;
+	// copy_texture_to_buffer requires a 256-byte-aligned row stride.
+	let padded = (linesize + 255) & !255;
+	let buffer = staging_buffer(device, (padded * h) as u64);
+	copy_and_map(device, queue, texture, &buffer, padded, w, h)?;
 	let mapped = buffer.slice(..).get_mapped_range();
 	let mut data = if padded == linesize {
 		// Tight rows: one bulk copy instead of `height` per-row memcpys.
@@ -1025,6 +1048,10 @@ impl GpuContext {
 				used: AtomicBool::new(false),
 				device_lost,
 				external_lock: Arc::new(Mutex::new(())),
+				preview_readback: Mutex::new(None),
+				working_upload: Mutex::new(None),
+				#[cfg(target_os = "linux")]
+				input_scrub: Default::default(),
 				ofx_zerocopy: zerocopy_requested(),
 			}));
 		}
@@ -1068,6 +1095,10 @@ impl GpuContext {
 			used: AtomicBool::new(false),
 			device_lost: Arc::new(AtomicBool::new(false)),
 			external_lock: Arc::new(Mutex::new(())),
+			preview_readback: Mutex::new(None),
+			working_upload: Mutex::new(None),
+			#[cfg(target_os = "linux")]
+			input_scrub: Default::default(),
 			ofx_zerocopy: zerocopy_requested(),
 		})
 	}
@@ -1082,6 +1113,14 @@ impl GpuContext {
 	/// (adopted contexts do not own an adapter).
 	pub fn adapter_name(&self) -> Option<String> {
 		self._adapter.as_ref().map(|a| a.get_info().name)
+	}
+
+	/// Software Vulkan and GL devices can expose compute features without
+	/// hardware acceleration. Adopted devices have no adapter to query.
+	pub fn is_software_adapter(&self) -> bool {
+		self._adapter
+			.as_ref()
+			.is_some_and(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
 	}
 
 	/// True once the context has created a GPU resource (texture or
@@ -2806,6 +2845,77 @@ impl GpuContext {
 		Ok(())
 	}
 
+	/// Fill a tightly packed RGBA32F upload directly from a synchronous producer.
+	/// A declined transfer never submits a partial image to the GPU.
+	pub fn stage_working_pixels(
+		&self,
+		token: u64,
+		write: impl FnOnce(wgpu::WriteOnly<'_, [u8]>) -> bool,
+	) -> bool {
+		let Some(entry) = lock(&self.textures).get(&token).cloned() else {
+			return false;
+		};
+		let row = entry.width * 16;
+		let size = u64::from(row) * u64::from(entry.height);
+		if self.device_lost()
+			|| entry.format != TextureFormat::Rgba32Float
+			|| entry.texture.depth_or_array_layers() != 1
+			|| !entry
+				.texture
+				.usage()
+				.contains(wgpu::TextureUsages::COPY_DST)
+			|| row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT != 0
+			|| size > self.device.limits().max_buffer_size
+		{
+			return false;
+		}
+		let previous = lock(&self.working_upload).take();
+		let buffer = previous
+			.filter(|(buffer, ready)| buffer.size() == size && ready.load(Ordering::Acquire))
+			.map(|(buffer, _)| buffer)
+			.unwrap_or_else(|| {
+				self.device.create_buffer(&wgpu::BufferDescriptor {
+					label: Some("working raster upload"),
+					size,
+					usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+					mapped_at_creation: true,
+				})
+			});
+		let filled = write(buffer.slice(..).get_mapped_range_mut().slice(..));
+		buffer.unmap();
+		if !filled {
+			return false;
+		}
+		let mut encoder = self.device.create_command_encoder(&Default::default());
+		encoder.copy_buffer_to_texture(
+			wgpu::TexelCopyBufferInfo {
+				buffer: &buffer,
+				layout: wgpu::TexelCopyBufferLayout {
+					offset: 0,
+					bytes_per_row: Some(row),
+					rows_per_image: None,
+				},
+			},
+			entry.texture.as_image_copy(),
+			wgpu::Extent3d {
+				width: entry.width,
+				height: entry.height,
+				depth_or_array_layers: 1,
+			},
+		);
+		self.queue.submit([encoder.finish()]);
+		if size <= 128 * 1024 * 1024 {
+			let ready = Arc::new(AtomicBool::new(false));
+			let mapped = ready.clone();
+			buffer.slice(..).map_async(MapMode::Write, move |result| {
+				mapped.store(result.is_ok(), Ordering::Release);
+			});
+			*lock(&self.working_upload) = Some((buffer, ready));
+		}
+		GPU_UPLOADS.fetch_add(1, Ordering::Relaxed);
+		true
+	}
+
 	/// Download a texture into a CPU frame. Counted as a GPU→CPU transfer
 	/// ([`gpu_transfer_counters`]); the playback path must never take it.
 	///
@@ -2831,6 +2941,65 @@ impl GpuContext {
 			entry.width,
 			entry.height,
 		)
+	}
+
+	/// Copy final RGBA32F display pixels directly into a caller-owned output.
+	/// The destination can be uninitialized. Success fills it exactly, excluding
+	/// WebGPU row padding. A mismatched extent or format leaves it untouched.
+	pub fn read_display_f32(
+		&self,
+		token: u64,
+		size: (i32, i32),
+		dst: &mut [std::mem::MaybeUninit<f32>],
+	) -> Result<()> {
+		let entry = lock(&self.textures)
+			.get(&token)
+			.cloned()
+			.ok_or(Error::NotFound)?;
+		let (w, h) = (entry.width as usize, entry.height as usize);
+		if self.device_lost()
+			|| entry.format != TextureFormat::Rgba32Float
+			|| size != (w as i32, h as i32)
+			|| dst.len() != w * h * 4
+		{
+			return Err(Error::Failed("incompatible display readback".into()));
+		}
+		let _external = self.external_lock.lock().unwrap_or_else(|e| e.into_inner());
+		let stride = w * 16;
+		let padded = (stride + 255) & !255;
+		let bytes = (padded * h) as u64;
+		let mut slot = lock(&self.preview_readback);
+		let buffer = slot
+			.take()
+			.filter(|b| b.size() == bytes)
+			.unwrap_or_else(|| staging_buffer(&self.device, bytes));
+		GPU_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+		copy_and_map(
+			&self.device,
+			&self.queue,
+			&entry.texture,
+			&buffer,
+			padded,
+			w,
+			h,
+		)?;
+		let mapped = buffer.slice(..).get_mapped_range();
+		let chunk = if padded == stride { stride * h } else { padded };
+		let row = if padded == stride { stride * h } else { stride };
+		for (src, out) in mapped
+			.chunks_exact(chunk)
+			.zip(dst.chunks_exact_mut(row / 4))
+		{
+			// SAFETY: mapped storage is disjoint from the caller's exclusive slice.
+			// Each output segment holds row bytes, with row <= chunk.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), row)
+			};
+		}
+		drop(mapped);
+		buffer.unmap();
+		*slot = Some(buffer);
+		Ok(())
 	}
 
 	/// Download a texture this context already owns (not a registry token)
@@ -3182,6 +3351,35 @@ impl GpuContext {
 			slot.decided = true;
 		}
 		slot.ctx.clone()
+	}
+
+	/// Permanently retire the process GPU after all clients have stopped.
+	/// Release the slot before waiting so completion callbacks can query it.
+	pub fn shutdown_shared() -> bool {
+		// On timeout retain the device until process termination. Dropping a
+		// stalled device can wait indefinitely on outstanding submissions.
+		static RESULT: std::sync::OnceLock<Option<Arc<GpuContext>>> =
+			std::sync::OnceLock::new();
+		RESULT
+			.get_or_init(|| {
+				let context = {
+					let mut slot = lock(shared_slot());
+					slot.decided = true;
+					slot.host_installed = false;
+					slot.ctx.take()
+				};
+				if let Some(context) = context {
+					let idle = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+						!context.device_lost() && context.wait_idle_for(time::Duration::from_secs(5))
+					}))
+					.unwrap_or(false);
+					if !idle || context.device_lost() || Arc::strong_count(&context) != 1 {
+						return Some(context);
+					}
+				}
+				None
+			})
+			.is_none()
 	}
 
 	/// Eagerly create the engine-owned shared context with an explicit
@@ -3580,10 +3778,29 @@ impl GpuContext {
 	/// ACEScg: this is the export boundary's GPU packing step, replacing the
 	/// CPU row-wise color transform plus the F32→u8 conversion.
 	pub fn pack_output(&self, src: u64, dst: u64, params: &PackParams) -> Result<()> {
+		self.pack_display_pass(src, dst, params, false)
+	}
+
+	/// A graph texture must contain full precision samples before display.
+	pub fn is_working_texture(&self, token: u64) -> bool {
+		self.texture_format(token) == Some(TextureFormat::Rgba32Float)
+	}
+
+	/// Apply the display transform to a floating-point preview texture.
+	/// Match the CPU display transform, which only touches RGB. The export
+	/// pass deliberately clamps alpha to its output range.
+	pub fn pack_preview(&self, src: u64, dst: u64, params: &PackParams) -> Result<()> {
+		self.pack_display_pass(src, dst, params, true)
+	}
+
+	fn pack_display_pass(&self, src: u64, dst: u64, params: &PackParams, preview: bool) -> Result<()> {
 		let format = {
 			let reg = lock(&self.textures);
 			reg.get(&dst).ok_or(Error::NotFound)?.format
 		};
+		if preview && (!self.is_working_texture(src) || format != TextureFormat::Rgba32Float) {
+			return Err(Error::Invalid);
+		}
 		if format != TextureFormat::Rgba8Unorm
 			&& format != TextureFormat::Rgba16Unorm
 			&& format != TextureFormat::Rgba16Float
@@ -3610,7 +3827,8 @@ impl GpuContext {
 			uniforms.extend_from_slice(&0.0f32.to_le_bytes());
 		}
 		uniforms.extend_from_slice(&(params.transfer as f32).to_le_bytes());
-		uniforms.extend_from_slice(&[0u8; 12]);
+		uniforms.extend_from_slice(&(u8::from(preview) as f32).to_le_bytes());
+		uniforms.extend_from_slice(&[0u8; 8]);
 		self.run_shader_pass(&program, &uniforms, &[src], dst)
 	}
 
@@ -3738,7 +3956,7 @@ fn main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         encode(lin.r, id),
         encode(lin.g, id),
         encode(lin.b, id),
-        clamp(c.a, 0.0, 1.0)
+        select(clamp(c.a, 0.0, 1.0), c.a, u.info.y > 0.5)
     );
 }
 "#;
@@ -4209,12 +4427,9 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    let p = pos[vi];
+    // Generate the oversized triangle without a function-local array
+    // (some SPIR-V writers decorate that array with an invalid ArrayStride).
+    let p = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 4.0 - vec2<f32>(1.0);
     return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(0.5 + 0.5 * p.x, 0.5 - 0.5 * p.y));
 }
 "#;
@@ -4261,12 +4476,10 @@ const BLIT_WGSL: &str = r#"
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    return vec4<f32>(pos[vi], 0.0, 1.0);
+    // Generate the oversized triangle without a function-local array
+    // (some SPIR-V writers decorate that array with an invalid ArrayStride).
+    let p = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 4.0 - vec2<f32>(1.0);
+    return vec4<f32>(p, 0.0, 1.0);
 }
 
 @fragment
@@ -4482,7 +4695,7 @@ impl DisplayRenderer {
 					return Err(Error::Invalid);
 				}
 				let h = frame.height as usize;
-				frame
+				std::sync::Arc::make_mut(frame)
 					.data
 					.copy_from_slice(unsafe { slice::from_raw_parts(pixels, stride * h) });
 				Ok(())
@@ -4545,6 +4758,7 @@ impl DisplayRenderer {
 				if sf.width != df.width || sf.height != df.height {
 					return Err(Error::Invalid);
 				}
+				let df = std::sync::Arc::make_mut(df);
 				df.data.clear();
 				df.data.extend_from_slice(&sf.data);
 				if let Some(p) = processor {

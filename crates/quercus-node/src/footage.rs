@@ -25,11 +25,21 @@ use crate::input::Input;
 use crate::node::{Category, NodeBehavior, NodeCore};
 use crate::value::{AudioParams, NodeValue, NodeValueRow, NodeValueTable, ValueType, VideoParams};
 
-/// Whether the footage's proxy state value means "the proxy file is
-/// ready on disk" (the C++ `ProxyState::Ready` = 2; the footage behavior
-/// stores it raw to avoid a codec-crate dependency here).
-pub(crate) fn proxymanager_proxy_state_ready(state: i32) -> bool {
-	state == 2
+thread_local! {
+	static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope proxy selection to synchronous viewer traversal. Background graph
+/// evaluation defaults to original media, including after nested calls or panic.
+pub fn with_preview_media<T>(preview: bool, render: impl FnOnce() -> T) -> T {
+	struct Restore(bool);
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			PREVIEW.set(self.0);
+		}
+	}
+	let _restore = Restore(PREVIEW.replace(preview));
+	render()
 }
 
 /// One media stream inside a footage file.
@@ -51,6 +61,8 @@ pub struct StreamInfo {
 /// Footage behavior.
 #[derive(Clone)]
 pub struct FootageBehavior {
+	/// Signed output rows by native input channel, before any decoder downmix.
+	pub routing: Option<(u64, Vec<f32>)>,
 	/// Absolute file path.
 	pub filename: String,
 	/// Probed streams (empty until [`FootageBehavior::probe`]).
@@ -84,6 +96,29 @@ pub struct FootageBehavior {
 }
 
 impl FootageBehavior {
+	/// Resolve the first video stream. A legacy proxy with no recorded
+	/// stream index can only stand in for that first stream.
+	pub fn video_media(&self, preview: bool) -> Option<(String, i32)> {
+		let first = self.streams.iter().find(|s| s.is_video)?;
+		// Generation publishes via a working file. The final file may have
+		// appeared after this project saved an in-progress state.
+		let proxy = preview
+			&& self.proxy_enabled
+			&& (self.proxy_video_stream_index == first.index
+				|| self.proxy_video_stream_index == -1)
+			&& quercus_core::configstore::ConfigStore::instance().get_bool(
+				None,
+				"UseProxyMedia",
+				1,
+			) != 0
+			&& std::path::Path::new(&self.proxy).is_file();
+		Some(if proxy {
+			(self.proxy.clone(), 0)
+		} else {
+			(self.filename.clone(), first.index)
+		})
+	}
+
 	/// Create for `filename` (unprobed).
 	///
 	/// `filename` is stored verbatim (the path is not resolved, so it may
@@ -92,6 +127,7 @@ impl FootageBehavior {
 	/// [`Self::probe`] to fill in the stream inventory.
 	pub fn new(filename: &str) -> Self {
 		FootageBehavior {
+			routing: None,
 			filename: filename.to_string(),
 			streams: Vec::new(),
 			proxy: String::new(),
@@ -374,6 +410,7 @@ impl NodeBehavior for FootageBehavior {
 
 	fn duplicate(&self, _core: &NodeCore) -> Option<Box<dyn NodeBehavior>> {
 		Some(Box::new(FootageBehavior {
+			routing: self.routing.clone(),
 			filename: self.filename.clone(),
 			streams: self.streams.clone(),
 			proxy: self.proxy.clone(),
@@ -405,26 +442,8 @@ impl NodeBehavior for FootageBehavior {
 		if self.filename.is_empty() {
 			return;
 		}
-		let Some(stream) = self.streams.iter().find(|s| s.is_video) else {
+		let Some((filename, stream_index)) = self.video_media(PREVIEW.get()) else {
 			return;
-		};
-		// Proxy selection mirrors the montage path's
-		// `preview_footage_media`: enabled + Ready state, and the proxy
-		// replaces the first video stream only (C++ matches the proxy's
-		// video stream index against the footage's first video stream).
-		// `proxy_video_stream_index == -1` (a proxy generated before the
-		// stream index was recorded) still matches the FIRST video stream
-		// — a strict equality would silently disable the proxy and decode
-		// the 4K original again (the "preview stopped moving" report).
-		let proxy_ready = proxymanager_proxy_state_ready(self.proxy_state);
-		let use_proxy = self.proxy_enabled
-			&& !self.proxy.is_empty()
-			&& proxy_ready
-			&& (self.proxy_video_stream_index == stream.index || self.proxy_video_stream_index < 0);
-		let (filename, stream_index) = if use_proxy {
-			(self.proxy.clone(), 0)
-		} else {
-			(self.filename.clone(), stream.index)
 		};
 		let payload = crate::jobs::Job::FootageJob(crate::jobs::FootageJobPayload {
 			filename,
@@ -446,6 +465,20 @@ impl NodeBehavior for FootageBehavior {
 		let _ = core;
 		if !self.filename.is_empty() {
 			writer.text_element("filename", &self.filename);
+			if let Some((layout, gains)) = &self.routing {
+				writer.text_element(
+					"audio_routing",
+					&format!(
+						"{} {}",
+						layout,
+						gains
+							.iter()
+							.map(f32::to_string)
+							.collect::<Vec<_>>()
+							.join(" ")
+					),
+				);
+			}
 		}
 		if self.timestamp != 0 {
 			writer.text_element("timestamp", &self.timestamp.to_string());
@@ -529,6 +562,29 @@ impl NodeBehavior for FootageBehavior {
 		while reader.next_start_element() {
 			match reader.name() {
 				"filename" => self.filename = reader.read_element_text(),
+				"audio_routing" => {
+					let text = reader.read_element_text();
+					let mut parts = text.split_whitespace();
+					let mask = parts
+						.next()
+						.and_then(|m| m.parse::<u64>().ok())
+						.unwrap_or(0);
+					let inputs = mask.count_ones() as usize;
+					if let Ok(gains) = parts
+						.take(513)
+						.map(str::parse::<f32>)
+						.collect::<Result<Vec<_>, _>>()
+					{
+						if inputs > 0
+							&& !gains.is_empty()
+							&& gains.len() <= 8 * inputs
+							&& gains.len() % inputs == 0
+							&& gains.iter().all(|v| v.abs() <= 4.0)
+						{
+							self.routing = Some((mask, gains));
+						}
+					}
+				}
 				"timestamp" => {
 					self.timestamp = reader.read_element_text().trim().parse().unwrap_or(0)
 				}
@@ -821,6 +877,41 @@ fn stream_duration_seconds(duration: i64, time_base: (i32, i32)) -> quercus_core
 mod tests {
 	use super::*;
 	use quercus_codec::footagedescription::{FootageDescription, StreamEntry};
+
+	#[test]
+	fn proxy_is_scoped_to_preview_and_falls_back_to_source() {
+		let mut f = FootageBehavior::new("original");
+		assert_eq!(f.video_media(true), None);
+		f.streams.push(StreamInfo {
+			index: 3,
+			is_video: true,
+			video: None,
+			audio: None,
+			duration: quercus_core::Rational::new(1, 1),
+		});
+		let file = std::env::current_exe().unwrap();
+		let path = file.to_str().unwrap();
+		let original = Some(("original".to_string(), 3));
+		f.set_proxy(path, 2, 3, 1, true);
+		let current = || f.video_media(PREVIEW.get());
+		assert_eq!(current(), original);
+		with_preview_media(true, || {
+			assert_eq!(current(), Some((path.into(), 0)));
+			assert_eq!(with_preview_media(false, current), original);
+			assert_eq!(current(), Some((path.into(), 0)));
+		});
+		assert_eq!(current(), original);
+		f.set_proxy(path, 1, 3, 1, true);
+		assert_eq!(f.video_media(true), Some((path.into(), 0)));
+		f.set_proxy(path, 2, -1, 1, true);
+		assert_eq!(f.video_media(true), Some((path.into(), 0)));
+		for (name, state, stream, enabled) in
+			[(path, 2, 4, true), (path, 2, 3, false), ("", 2, 3, true)]
+		{
+			f.set_proxy(name, state, stream, 1, enabled);
+			assert_eq!(f.video_media(true), original);
+		}
+	}
 
 	fn video_entry(stream_index: i32, duration: i64) -> StreamEntry {
 		let mut vp = quercus_core::videoparams::VideoParams::new_basic(

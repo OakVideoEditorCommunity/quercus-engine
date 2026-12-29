@@ -1374,7 +1374,29 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn waveform_can_stop_between_audio_chunks_and_retry() {
+		let wav = write_stereo_sine_wav_seconds("wave_cancel", 48_000, 0.25, 2);
+		let path = wav.0.to_str().unwrap();
+		let mut checks = 0;
+		let stopped = crate::audio_analysis::extract_waveform(path, 0, 256, || {
+			checks += 1;
+			checks == 2
+		});
+		assert!(stopped.is_err());
+		assert_eq!(checks, 2);
+		let complete = crate::audio_analysis::extract_waveform(path, 0, 256, || false).unwrap();
+		assert_eq!(complete.points.len(), 375 * 2);
+		let prefix =
+			crate::audio_analysis::extract_prefix(path, 0, 256, Some(1), || false).unwrap();
+		assert_eq!(prefix.points.len(), 188 * 2);
+	}
+
 	fn write_stereo_sine_wav(tag: &str, rate: i32, amp: f32) -> TempWav {
+		write_stereo_sine_wav_seconds(tag, rate, amp, 1)
+	}
+
+	fn write_stereo_sine_wav_seconds(tag: &str, rate: i32, amp: f32, seconds: i32) -> TempWav {
 		let path = std::env::temp_dir().join(format!(
 			"quercus_engine_audio_norm_{tag}_{}.wav",
 			std::process::id()
@@ -1401,7 +1423,9 @@ mod tests {
 			samples.push(v);
 			samples.push(v);
 		}
-		enc.write_audio(&samples, rate).expect("write wav");
+		for _ in 0..seconds {
+			enc.write_audio(&samples, rate).expect("write wav");
+		}
 		let _ = enc.flush();
 		enc.close();
 		TempWav(path)
@@ -2333,6 +2357,158 @@ mod tests {
 
 		unsafe { quercus_editor_release(session_ptr) };
 		quercus_undo::global::clear().unwrap();
+	}
+
+	#[test]
+	fn audio_effect_move_preserves_keyframes_and_rejects_bad_buffers() {
+		use crate::editor::quercus_editor_move_clip_audio_effect as slide;
+		use crate::editor_params::{
+			QuercusParamKeyframe, quercus_editor_clip_audio_effect_keys as read,
+		};
+		use quercus_node::block::{
+			AUDIO_EFFECT_PAN_TYPE_ID, AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_VOLUME_INPUT,
+		};
+		use quercus_undo::global;
+		let _lock = crate::editor_commands::test_lock();
+		global::clear().unwrap();
+		let ptr = quercus_editor_new();
+		assert!(!ptr.is_null());
+		let project = unsafe { &*ptr }.project();
+		let seq = crate::editor_commands::create_sequence(&project, "Automation");
+		let wav = write_stereo_sine_wav("audio_keys_ffi", 48000, 0.3);
+		let clip = attach_wav_clip(&project, seq, &wav.0);
+		let id = clip.identity();
+		let lane = AUDIO_VOLUME_INPUT;
+		let keys = |index, buf: &mut [QuercusParamKeyframe]| unsafe {
+			read(
+				ptr,
+				id,
+				index,
+				lane.as_ptr(),
+				lane.len(),
+				buf.as_mut_ptr(),
+				buf.len(),
+			)
+		};
+		for (index, kind) in [AUDIO_EFFECT_VOLUME_TYPE_ID, AUDIO_EFFECT_PAN_TYPE_ID]
+			.into_iter()
+			.enumerate()
+		{
+			crate::editor_commands::add_clip_audio_effect(&project, clip, kind, index).unwrap();
+		}
+		let gain = quercus_node::block::AUDIO_GAIN_INPUT;
+		let gain_keys = |index, buf: &mut [QuercusParamKeyframe]| unsafe {
+			read(
+				ptr,
+				id,
+				index,
+				gain.as_ptr(),
+				gain.len(),
+				buf.as_mut_ptr(),
+				buf.len(),
+			)
+		};
+		assert_eq!(gain_keys(-1, &mut []), 0);
+		assert_eq!(gain_keys(-2, &mut []), -1);
+		crate::editor_commands::upsert_clip_audio_keyframe(
+			&project,
+			clip,
+			None,
+			gain,
+			Rational::new(1, 5),
+			0.375,
+			quercus_node::keyframe::Interpolation::Bezier,
+			(-0.01, 0.2),
+			(0.01, 0.3),
+		)
+		.unwrap();
+		assert_eq!(gain_keys(-1, &mut []), 1);
+		// SAFETY: the session and input are live. A null output queries the count.
+		assert_eq!(
+			unsafe {
+				read(
+					ptr,
+					id,
+					-1,
+					gain.as_ptr(),
+					gain.len(),
+					std::ptr::null_mut(),
+					1,
+				)
+			},
+			1
+		);
+		let mut base = [QuercusParamKeyframe::default()];
+		assert_eq!(gain_keys(-1, &mut base), 1);
+		assert_eq!(base[0].value.pod.f[0], 0.375);
+		assert_eq!((base[0].time.num, base[0].time.den), (1, 5));
+		assert_eq!(base[0].bezier_in_y, 0.2);
+		assert_eq!(gain_keys(0, &mut []), 0);
+		global::undo().unwrap();
+		assert_eq!(gain_keys(-1, &mut []), 0);
+		assert_eq!(keys(0, &mut []), 0);
+		assert_eq!(keys(-1, &mut []), -1);
+		assert_eq!(keys(2, &mut []), -1);
+		for t in 0..2 {
+			crate::editor_commands::upsert_clip_audio_keyframe(
+				&project,
+				clip,
+				Some(0),
+				lane,
+				Rational::new(t, 10),
+				0.25 + 0.5 * t as f64,
+				quercus_node::keyframe::Interpolation::Bezier,
+				(-0.01, 0.2),
+				(0.01, 0.3),
+			)
+			.unwrap();
+		}
+		let before = global::index().unwrap();
+		let mut buf = [QuercusParamKeyframe::default(); 2];
+		buf[0].interpolation = 99;
+		unsafe {
+			assert_eq!(
+				read(
+					ptr,
+					id,
+					0,
+					lane.as_ptr(),
+					lane.len(),
+					std::ptr::null_mut(),
+					0
+				),
+				2
+			);
+			assert_eq!(
+				read(ptr, id, 0, std::ptr::null(), 0, buf.as_mut_ptr(), 2),
+				-1
+			);
+			assert!(!slide(ptr, id, 0, 2));
+			assert!(!slide(ptr, id, -1, 0));
+			assert!(slide(ptr, id, 0, 0));
+			assert_eq!(global::index().unwrap(), before);
+			assert!(slide(ptr, id, 0, 1));
+		}
+		assert_eq!(global::index().unwrap(), before + 1);
+		assert_eq!(keys(0, &mut buf), 0);
+		assert_eq!(keys(1, &mut buf[..1]), 2);
+		assert_eq!(buf[0].interpolation, 99);
+		let mut check = |index| {
+			assert_eq!(keys(index, &mut buf), 2);
+			assert_eq!(buf.map(|k| (k.time.num, k.time.den)), [(0, 1), (1, 10)]);
+			assert_eq!(buf.map(|k| k.value.pod.f[0]), [0.25, 0.75]);
+			assert!(buf.iter().all(|k| k.value.has_pod
+				&& k.interpolation == 2
+				&& k.bezier_in_y == 0.2
+				&& k.bezier_out_y == 0.3));
+		};
+		check(1);
+		global::undo().unwrap();
+		check(0);
+		global::redo().unwrap();
+		check(1);
+		global::clear().unwrap();
+		unsafe { quercus_editor_release(ptr) };
 	}
 
 	#[test]

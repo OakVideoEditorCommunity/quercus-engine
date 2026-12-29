@@ -220,12 +220,12 @@ fn glow_blurs_the_coverage_under_the_text() {
 		"text over glow",
 	);
 
-	// Yellow is premultiplied: [a, a, 0, a].
-	let a = |v: f32| [v, v, 0.0, v];
+	// The track compositor expects straight yellow with blurred coverage.
+	let a = |v: f32| [1.0, 1.0, 0.0, v];
 	assert_pixel(
 		pixel_at(&frame, 3, 8),
 		a(32.0 / 81.0),
-		"glow 4px left of the block",
+		"glow 1px left of the block",
 	);
 	assert_pixel(
 		pixel_at(&frame, 2, 8),
@@ -283,7 +283,7 @@ fn outline_and_glow_glow_the_stroke() {
 
 	// Past the stroke edge the glow shows again, dimmer the wider the
 	// blur source (the stroke) is than the bare coverage.
-	let a = |v: f32| [v, v, 0.0, v];
+	let a = |v: f32| [1.0, 1.0, 0.0, v];
 	assert_pixel(
 		pixel_at(&frame, 1, 8),
 		a(4.0 / 9.0),

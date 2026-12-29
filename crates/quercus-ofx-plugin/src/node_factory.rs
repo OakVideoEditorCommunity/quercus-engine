@@ -77,6 +77,15 @@ fn instances() -> &'static Mutex<HashMap<u64, Arc<RefBox<Instance>>>> {
 	INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Resolve a borrowed OFX effect handle without dereferencing plug-in input.
+// The registry ID is never reused, even if the same address is recycled.
+pub(crate) fn registered_effect_id(handle: *mut std::ffi::c_void) -> Option<u64> {
+	use crate::suites::tag;
+	instances().lock().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(&id, inst)| {
+		(tag::make(&inst.value.props, tag::INSTANCE) == handle).then_some(id)
+	})
+}
+
 /// Registers an instance and returns a non-zero handle key (the identity of
 /// the C++ `Instance*` pointer).
 /// The instance lives for the process lifetime (matching the C++ factory's
@@ -410,6 +419,7 @@ pub fn push_button_clicked(instance: u64, param_name: &str) -> Result<(), String
 			self.0.edit_end();
 		}
 	}
+	let _scope = inst.value.instance_edit_scope().map_err(|e| e.to_string())?;
 	inst.value.edit_begin_with_label(Some(param_name));
 	let _finish = Finish(&inst.value);
 	p.set_ofx(ParamValue::PushButton);
@@ -1045,6 +1055,11 @@ fn build_core(inst: &Instance) -> NodeCore {
 			None => Input::new(&input_id, value_type, NodeValue::None),
 		};
 
+		// Persistant (OFX spelling) defaults to true. Only an explicit
+		// zero excludes the value from project and recovery snapshots.
+		if matches!(def.props.get(ofx::P_PERSISTANT, 0), Some(PropValue::Int(0))) {
+			input.flags |= input_flags::TRANSIENT;
+		}
 		if is_secret {
 			input.flags |= input_flags::HIDDEN;
 		}
@@ -1238,6 +1253,22 @@ fn explicit_contexts() -> [(&'static str, &'static str); 3] {
 		("ofx:tracker:", crate::host::TRACKER),
 		("ofx:paint:", crate::host::PAINT),
 	]
+}
+
+/// Return the plug-in's authored menu hierarchy without conflating it
+/// with the render context. Explicit context aliases use the same descriptor.
+pub fn plugin_grouping(type_id: &str) -> String {
+	let identifier = explicit_contexts()
+		.into_iter()
+		.find_map(|(prefix, _)| type_id.strip_prefix(prefix))
+		.unwrap_or(type_id);
+	let Some(plugin) = Host::global().cache.find(identifier) else {
+		return String::new();
+	};
+	match plugin.descriptor.props.get("OfxImageEffectPluginPropGrouping", 0) {
+		Some(PropValue::String(text)) => text.to_string_lossy().into_owned(),
+		_ => String::new(),
+	}
 }
 
 /// Maps an OFX image-effect context to the factory's display sub-category.
@@ -1779,6 +1810,11 @@ pub fn install_render_executor() {
 		)));
 		quercus_render::eval::set_plugin_executor(Some(Arc::new(execute_plugin_job)));
 		quercus_render::eval::set_plugin_frames_needed(Some(Arc::new(plugin_frames_needed)));
+		quercus_render::eval::set_plugin_temporal_query(|id, name| {
+			instance_from_id(id)
+				.filter(|inst| inst.value.plugin.identifier == name)
+				.is_none_or(|inst| inst.value.uses_temporal_access())
+		});
 		quercus_render::eval::set_plugin_instance_factory(Some(Arc::new(shared_plugin_instance)));
 		quercus_render::eval::set_plugin_gpu_query(Some(Arc::new(|identifier: &str| {
 			if std::env::var_os("QUERCUS_OFX_GL").is_none() {

@@ -1636,6 +1636,8 @@ fn time_changed_is_deduplicated_per_instance() {
 	);
 }
 
+// Keep independent callback counts isolated while each test can still spawn workers.
+static CHANGE_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 static CONCURRENT_CHANGED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn entry_count_concurrent_changes(
@@ -1652,6 +1654,7 @@ unsafe extern "C" fn entry_count_concurrent_changes(
 
 #[test]
 fn concurrent_instance_changed_does_not_drop_queued_events() {
+	let _guard = CHANGE_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	CONCURRENT_CHANGED_CALLS.store(0, Ordering::SeqCst);
 	let inst = make_instance(entry_count_concurrent_changes, vec![]);
 	let mut workers = Vec::new();
@@ -1677,6 +1680,7 @@ fn concurrent_instance_changed_does_not_drop_queued_events() {
 
 #[test]
 fn change_drain_allows_64_and_recovers_after_aborted_queues() {
+	let _guard = CHANGE_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	CONCURRENT_CHANGED_CALLS.store(0, Ordering::SeqCst);
 	let inst = make_instance(entry_count_concurrent_changes, vec![]);
 	let key = &inst.props as *const _ as usize;

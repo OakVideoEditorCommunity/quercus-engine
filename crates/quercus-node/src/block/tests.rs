@@ -312,6 +312,20 @@ fn roundtrip_block_core(core: &BlockCore) -> (String, BlockCore) {
 	(xml, loaded)
 }
 
+#[test]
+fn afv_mute_follows_runtime_copies_but_is_not_saved() {
+	let core = BlockCore {
+		enabled: false,
+		afv_muted: true,
+		..Default::default()
+	};
+	assert!(core.clone().afv_muted);
+	let (xml, loaded) = roundtrip_block_core(&core);
+	assert!(!xml.contains("afv_muted"));
+	assert!(!loaded.enabled);
+	assert!(!loaded.afv_muted);
+}
+
 /// Base clip gain keyframes and Volume effect keyframes survive XML save/load
 /// losslessly, and empty tracks omit `<audio_keyframes>` altogether.
 #[test]

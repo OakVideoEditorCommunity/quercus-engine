@@ -427,3 +427,64 @@ fn footage_probe() {
 	f.set_cancel(true);
 	assert!(f.is_cancelled());
 }
+
+#[test]
+fn render_snapshot_preserves_holes_generations_and_connections() {
+	let project = Project::new();
+	let mut p = project.lock().unwrap();
+	p.initialize().unwrap();
+	let stale = add_test_node(&mut p.graph);
+	let hole = add_test_node(&mut p.graph);
+	let target = add_test_node(&mut p.graph);
+	p.graph.remove_node(stale).unwrap();
+	let reused = add_test_node(&mut p.graph);
+	assert_ne!(stale, reused);
+	let owner = std::sync::Arc::new(());
+	let _removed = p.graph.take_for_undo(hole, &owner).unwrap();
+	p.graph.connect(reused, target, "val_in", -1).unwrap();
+	let snapshot = p.render_snapshot().unwrap();
+	let mut copy = snapshot.lock().unwrap();
+	assert_eq!(copy.graph.node_ids(), p.graph.node_ids());
+	assert_eq!(
+		copy.graph.output_connections_all(),
+		p.graph.output_connections_all()
+	);
+	assert!(copy.graph.get(stale).is_none());
+	assert!(copy.graph.get(hole).is_none());
+	assert!(copy.graph.get(reused).is_some());
+	let next = add_test_node(&mut copy.graph);
+	assert_eq!(next.index(), hole.index());
+	assert_ne!(next, hole);
+	assert!(p.graph.get(next).is_none());
+}
+
+#[test]
+fn render_snapshot_refuses_missing_behaviors() {
+	struct SingleInstance;
+	impl NodeBehavior for SingleInstance {
+		fn name(&self) -> &str {
+			"Single instance"
+		}
+		fn type_id(&self) -> &str {
+			"test.no-duplicate"
+		}
+		fn duplicate(&self, _: &NodeCore) -> Option<Box<dyn NodeBehavior>> {
+			None
+		}
+	}
+	let project = Project::new();
+	let mut p = project.lock().unwrap();
+	let id = p.graph.add_node(NodeCore::new(), Box::new(SingleInstance));
+	assert!(p.render_snapshot().is_err());
+	assert!(p.graph.is_valid(id));
+}
+
+#[test]
+fn render_snapshot_does_not_replace_unavailable_plugins() {
+	let project = Project::new();
+	let mut p = project.lock().unwrap();
+	let (core, behavior) = quercus_node::nodes::plugin::create();
+	let id = p.graph.add_node(core, behavior);
+	assert!(p.render_snapshot().is_err());
+	assert!(p.graph.is_valid(id));
+}

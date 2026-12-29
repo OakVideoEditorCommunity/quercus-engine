@@ -256,6 +256,13 @@ mod win32 {
 use win32::{dl_open, dl_sym, dlclose, dlsym_fn};
 
 pub(crate) mod cuda;
+pub use cuda::with_readback_storage;
+#[cfg(all(
+	target_os = "linux",
+	target_pointer_width = "64",
+	target_endian = "little"
+))]
+mod cuda_external;
 #[cfg(test)]
 pub(crate) use cuda::test_factory;
 pub(crate) use cuda::{CudaActionContext, CudaBuffer, CudaMemory, CudaStream};
@@ -321,6 +328,12 @@ type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
 /// this object. Failure to resolve any required render symbol rejects the
 /// whole driver; stream symbols are optional and negotiated separately.
 struct CudaApi {
+	#[cfg(all(
+		target_os = "linux",
+		target_pointer_width = "64",
+		target_endian = "little"
+	))]
+	external: Option<cuda_external::ExternalApi>,
 	_library: DynamicLibrary,
 	init: CuInit,
 	device_get_count: CuDeviceGetCount,
@@ -380,6 +393,12 @@ impl CudaApi {
 		unsafe {
 			Some(Self {
 				_library: library,
+				#[cfg(all(
+					target_os = "linux",
+					target_pointer_width = "64",
+					target_endian = "little"
+				))]
+				external: cuda_external::ExternalApi::load(handle),
 				init: dlsym_fn(handle, "cuInit")?,
 				device_get_count: dlsym_fn(handle, "cuDeviceGetCount")?,
 				device_get: dlsym_fn(handle, "cuDeviceGet")?,
@@ -618,6 +637,42 @@ fn global_ofx_host() -> *mut OfxHost {
 		let host = Host::global();
 		Box::into_raw(Box::new(OfxHost {
 			host: &host.props as *const PropertySet as *mut c_void,
+			fetch_suite: host_fetch_suite,
+		})) as usize
+	}) as *mut OfxHost
+}
+
+// These openfx-misc and CImg builds parse *every* advertised context
+// with the ofxs closed enum during Load. An unknown extension throws
+// before Describe, leaving the bundle with a partially initialized host.
+// Give them a stable independent view without changing the capabilities
+// advertised to plugins supporting Quercus's tracker context.
+fn props_for_plugin(identifier: &str) -> &'static PropertySet {
+	if !identifier.starts_with("net.sf.openfx.") && !identifier.starts_with("net.sf.cimg.") {
+		return &Host::global().props;
+	}
+	static PROPS: OnceLock<PropertySet> = OnceLock::new();
+	PROPS.get_or_init(|| {
+		let props = Host::global().props.clone();
+		let contexts = read_contexts(&props)
+			.into_iter()
+			.filter(|name| name != TRACKER)
+			.map(|name| Value::String(cs(&name)))
+			.collect();
+		props.define(PROP_SUPPORTED_CONTEXTS, contexts);
+		props
+	})
+}
+
+fn host_for_plugin(identifier: &str) -> *mut OfxHost {
+	let props = props_for_plugin(identifier);
+	if std::ptr::eq(props, &Host::global().props) {
+		return global_ofx_host();
+	}
+	static PTR: OnceLock<usize> = OnceLock::new();
+	*PTR.get_or_init(|| {
+		Box::into_raw(Box::new(OfxHost {
+			host: props as *const PropertySet as *mut c_void,
 			fetch_suite: host_fetch_suite,
 		})) as usize
 	}) as *mut OfxHost
@@ -1101,7 +1156,9 @@ impl Plugin {
 			None => null_mut(),
 		};
 		let action = cs(action);
-		unsafe { (self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr) }
+		crate::suites::dialog::during_action(handle, || unsafe {
+			(self.entry)(action.as_ptr(), handle as *const c_void, in_ptr, out_ptr)
+		})
 	}
 
 	/// Calls through a given entry function (an interact's overlay entry can differ from
@@ -1572,7 +1629,7 @@ impl PluginCache {
 		// struct is a process-level static (ofxs only stores the pointer; see
 		// global_ofx_host).
 		if let Some(f) = ofx_ref.set_host {
-			unsafe { f(global_ofx_host()) };
+			unsafe { f(host_for_plugin(&identifier)) };
 		}
 
 		let plugin = Plugin {
@@ -1618,7 +1675,7 @@ impl PluginCache {
 		// Supported contexts (a describe product; HS reads them from props).
 		let contexts = read_contexts(&plugin.descriptor.props);
 		// An interactive-only effect needs a callable overlay before it can be offered.
-		let available = read_contexts(&Host::global().props);
+		let available = read_contexts(props_for_plugin(&plugin.identifier));
 		let mut contexts: Vec<String> = contexts
 			.into_iter()
 			.filter(|c| {

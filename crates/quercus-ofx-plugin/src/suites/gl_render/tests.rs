@@ -106,64 +106,115 @@ fn prop_string(props: &PropertySet, name: &str, index: usize) -> String {
 	}
 }
 
-/// GL pixel-depth negotiation matrix (ofxGPURender.h
-/// kOfxOpenGLPropPixelDepth): undeclared/contains Float → pipeline F32
-/// feasible; declared without Float → None (GL mode not feasible, fall back
-/// to CPU).
+const GL_DEPTHS: [&str; 4] = [
+	"OfxBitDepthFloat",
+	"OfxBitDepthHalf",
+	"OfxBitDepthShort",
+	"OfxBitDepthByte",
+];
+
+/// Every advertised subset selects its highest shared depth in either order;
+/// only a missing or empty list gets the Float default.
 #[test]
-fn pick_gl_pixel_depth_matrix() {
+fn pick_gl_pixel_depth_all_subsets_and_orders() {
 	let props = PropertySet::new();
 	assert_eq!(pick_gl_pixel_depth(&props), Some("OfxBitDepthFloat"));
 
-	let props2 = PropertySet::new();
-	props2.define(
-		crate::host::PROP_GL_PIXEL_DEPTH,
-		vec![
-			Value::String(cs("OfxBitDepthHalf")),
-			Value::String(cs("OfxBitDepthByte")),
-		],
-	);
-	assert_eq!(pick_gl_pixel_depth(&props2), None);
-
-	let props3 = PropertySet::new();
-	props3.define(
-		crate::host::PROP_GL_PIXEL_DEPTH,
-		vec![
-			Value::String(cs("OfxBitDepthByte")),
-			Value::String(cs("OfxBitDepthFloat")),
-		],
-	);
-	assert_eq!(pick_gl_pixel_depth(&props3), Some("OfxBitDepthFloat"));
-
-	let props4 = PropertySet::new();
-	props4.define(
-		crate::host::PROP_GL_PIXEL_DEPTH,
-		vec![Value::String(cs("OfxBitDepthFloat"))],
-	);
-	assert_eq!(pick_gl_pixel_depth(&props4), Some("OfxBitDepthFloat"));
-
-	// List present but its elements are not strings → skipped; no Float → None.
-	let props5 = PropertySet::new();
-	props5.define(crate::host::PROP_GL_PIXEL_DEPTH, vec![Value::Int(4)]);
-	assert_eq!(pick_gl_pixel_depth(&props5), None);
+	for mask in 0..16u8 {
+		let expected = if mask == 0 {
+			Some("OfxBitDepthFloat")
+		} else {
+			GL_DEPTHS
+				.iter()
+				.enumerate()
+				.find(|(index, _)| mask & (1u8 << index) != 0)
+				.map(|(_, depth)| *depth)
+		};
+		for reverse in [false, true] {
+			let mut advertised: Vec<&str> = GL_DEPTHS
+				.iter()
+				.enumerate()
+				.filter(|(index, _)| mask & (1u8 << index) != 0)
+				.map(|(_, depth)| *depth)
+				.collect();
+			if reverse {
+				advertised.reverse();
+			}
+			let props = PropertySet::new();
+			props.define(
+				crate::host::PROP_GL_PIXEL_DEPTH,
+				advertised
+					.iter()
+					.map(|depth| Value::String(cs(depth)))
+					.collect(),
+			);
+			assert_eq!(
+				pick_gl_pixel_depth(&props),
+				expected,
+				"advertised depths: {advertised:?}"
+			);
+		}
+	}
 }
 
-/// Texture request formats follow the OFX bit-depth contract.
+/// Unknown names and non-string values do not participate in negotiation.
 #[test]
-fn format_validation_matrix() {
-	assert_eq!(validate_format(None), Ok(()));
-	assert_eq!(validate_format(Some("OfxBitDepthFloat")), Ok(()));
-	for depth in [
-		"OfxBitDepthNone",
-		"OfxBitDepthByte",
-		"OfxBitDepthShort",
-		"OfxBitDepthHalf",
-	] {
-		assert_eq!(validate_format(Some(depth)), Err(status::ERR_UNSUPPORTED));
+fn pick_gl_pixel_depth_ignores_invalid_entries() {
+	let props = PropertySet::new();
+	props.define(
+		crate::host::PROP_GL_PIXEL_DEPTH,
+		vec![
+			Value::Int(32),
+			Value::String(cs("OfxBitDepthNone")),
+			Value::String(cs("bogus")),
+			Value::Double(16.0),
+		],
+	);
+	assert_eq!(pick_gl_pixel_depth(&props), None);
+
+	props.define(
+		crate::host::PROP_GL_PIXEL_DEPTH,
+		vec![
+			Value::String(cs("OfxBitDepthByte")),
+			Value::Int(16),
+			Value::String(cs("OfxBitDepthHalf")),
+			Value::String(cs("OfxBitDepthShort")),
+		],
+	);
+	assert_eq!(pick_gl_pixel_depth(&props), Some("OfxBitDepthHalf"));
+}
+
+/// NULL and an exact negotiated-depth match succeed; standardized mismatches
+/// are unsupported and names outside the OFX bit-depth contract are invalid.
+#[test]
+fn format_validation_uses_negotiated_depth() {
+	for negotiated in GL_DEPTHS {
+		assert_eq!(validate_format(None, negotiated), Ok(()));
+		for requested in GL_DEPTHS {
+			let expected = if requested == negotiated {
+				Ok(())
+			} else {
+				Err(status::ERR_UNSUPPORTED)
+			};
+			assert_eq!(
+				validate_format(Some(requested), negotiated),
+				expected,
+				"requested {requested}, negotiated {negotiated}"
+			);
+		}
+		assert_eq!(
+			validate_format(Some("OfxBitDepthNone"), negotiated),
+			Err(status::ERR_UNSUPPORTED)
+		);
+		for invalid in ["bogus", "OfxImageEffectGLFormatRGBA"] {
+			assert_eq!(
+				validate_format(Some(invalid), negotiated),
+				Err(status::ERR_VALUE)
+			);
+		}
 	}
-	assert_eq!(validate_format(Some("bogus")), Err(status::ERR_VALUE));
 	assert_eq!(
-		validate_format(Some("OfxImageEffectGLFormatRGBA")),
+		validate_format(Some("bogus"), "bogus"),
 		Err(status::ERR_VALUE)
 	);
 }
@@ -468,7 +519,7 @@ fn clip_load_texture_input_clip() {
 	let s = suite_v1();
 	let c = clip("Source");
 	c.set_input_texture(Some(f32_texture(2, 2, 0.5)), 0.0);
-	crate::suites::set_gl_ctx(Some(gl_ctx(crate::render::Texture::dummy(), None)));
+	crate::suites::set_gl_ctx(Some(gl_ctx(crate::render::Texture::dummy(), _gl.as_ref().map(|_| 1))));
 
 	// Empty canonical region.
 	let region = crate::instance::OfxRectD::default();
@@ -574,12 +625,12 @@ fn clip_load_texture_input_clip() {
 		2 * 4 * 4
 	);
 	assert_eq!(prop_int(&props, GL_TEXTURE_TARGET, 0), GL_TEXTURE_2D);
-	// Not GL (Linux/Windows stub) → index 0; on macOS with GL it is > 0.
+	// An acquired GL context requires a real input texture.
 	let index = match props.get(GL_TEXTURE_INDEX, 0) {
 		Some(Value::Int(i)) => i,
 		other => panic!("OpenGLTextureIndex should be Int, got {other:?}"),
 	};
-	if crate::gl_bridge::gl_available() {
+	if _gl.is_some() {
 		assert!(
 			index > 0,
 			"input texture should have a real GL name when GL is available"
@@ -643,6 +694,56 @@ fn clip_load_texture_input_clip() {
 		assert_eq!((s.clip_free_texture)(h2), status::OK);
 		assert_eq!((s.clip_free_texture)(handle), status::OK);
 	}
+	crate::suites::set_gl_ctx(None);
+}
+
+/// An externally imported F32 texture is returned directly only when Float
+/// was negotiated. Other depths fall through to the normal input path.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn clip_load_texture_f32_direct_import_requires_float_depth() {
+	let _lock = suite_lock();
+	let s = suite_v1();
+	let c = clip("Source");
+	c.set_input_gl_texture(Some(crate::gl_bridge::GlMemoryTexture {
+		name: 57,
+		memory: 0,
+		width: 2,
+		height: 2,
+	}));
+
+	for negotiated in GL_DEPTHS {
+		let mut ctx = gl_ctx(crate::render::Texture::dummy(), None);
+		ctx.gl_pixel_depth = negotiated;
+		crate::suites::set_gl_ctx(Some(ctx));
+		let mut handle: *mut c_void = std::ptr::null_mut();
+		let result = unsafe {
+			(s.clip_load_texture)(
+				clip_handle(&c),
+				0.0,
+				std::ptr::null(),
+				std::ptr::null(),
+				&mut handle,
+			)
+		};
+		if negotiated == "OfxBitDepthFloat" {
+			assert_eq!(result, status::OK);
+			let props = handle_props(handle);
+			assert_eq!(prop_int(&props, GL_TEXTURE_INDEX, 0), 57);
+			assert_eq!(
+				prop_string(&props, crate::image::K_IMAGE_EFFECT_PROP_PIXEL_DEPTH, 0),
+				negotiated
+			);
+			unsafe {
+				assert_eq!((s.clip_free_texture)(handle), status::OK);
+			}
+		} else {
+			assert_eq!(result, status::FAILED, "negotiated {negotiated}");
+			assert!(handle.is_null());
+		}
+	}
+
+	c.set_input_gl_texture(None);
 	crate::suites::set_gl_ctx(None);
 }
 
@@ -720,7 +821,7 @@ fn purge_leftovers_keeps_outputs() {
 	let input = clip("Source");
 	input.set_input_texture(Some(f32_texture(2, 2, 0.0)), 0.0);
 	let out_clip = clip("Output");
-	crate::suites::set_gl_ctx(Some(gl_ctx(f32_texture(2, 2, 0.0), Some(1))));
+	crate::suites::set_gl_ctx(Some(gl_ctx(f32_texture(2, 2, 0.0), None)));
 	let mut input_handle: *mut c_void = std::ptr::null_mut();
 	let mut out_handle: *mut c_void = std::ptr::null_mut();
 	unsafe {

@@ -89,6 +89,11 @@ unsafe extern "C" {
 	fn quercus_footage_audio_stream_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_footage_subtitle_stream_count(project: *const c_void, id: u64) -> i32;
 	fn quercus_footage_duration(project: *const c_void, id: u64) -> Rational;
+	fn quercus_footage_video_stream_length(
+		project: *const c_void,
+		id: u64,
+		ordinal: i32,
+	) -> Rational;
 	fn quercus_footage_video_length(project: *const c_void, id: u64) -> Rational;
 	fn quercus_footage_video_params(
 		project: *const c_void,
@@ -96,6 +101,13 @@ unsafe extern "C" {
 		ordinal: i32,
 		out: *mut StreamVideoParams,
 	) -> bool;
+	fn quercus_footage_audio_routing(
+		project: *const c_void,
+		id: u64,
+		inputs: *mut i32,
+		gains: *mut f32,
+		capacity: usize,
+	) -> i32;
 	fn quercus_footage_audio_params(
 		project: *const c_void,
 		id: u64,
@@ -198,6 +210,8 @@ unsafe extern "C" {
 	fn quercus_block_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_length(project: *const c_void, id: u64) -> Rational;
+	fn quercus_block_still_extent(project: *const c_void, id: u64, width: *mut i32, height: *mut i32) -> bool;
+	fn quercus_block_media_time(project: *const c_void, id: u64, time: Rational) -> Rational;
 	fn quercus_block_media_in(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_media_out(project: *const c_void, id: u64) -> Rational;
 	fn quercus_block_enabled(project: *const c_void, id: u64) -> bool;
@@ -209,6 +223,22 @@ unsafe extern "C" {
 	fn quercus_node_color(project: *const c_void, id: u64) -> i32;
 	fn quercus_block_footage(project: *const c_void, id: u64) -> u64;
 	fn quercus_block_multicam_source(project: *const c_void, id: u64) -> u64;
+	fn quercus_block_transition_info(
+		project: *const c_void,
+		id: u64,
+		previous: *mut u64,
+		next: *mut u64,
+		left: *mut Rational,
+		right: *mut Rational,
+		style: *mut i32,
+	) -> bool;
+	fn quercus_block_edit_transition(
+		project: *const c_void,
+		id: u64,
+		left: Rational,
+		right: Rational,
+		style: i32,
+	) -> bool;
 	fn quercus_block_transition_width(
 		project: *const c_void,
 		id: u64,
@@ -775,6 +805,14 @@ impl Project {
 		unsafe { quercus_footage_video_length(self.ptr, footage.0) }
 	}
 
+	/// Read the duration in seconds of one video stream by zero-based video ordinal.
+	/// Returns zero if unknown, or `None` when the stream does not exist.
+	pub fn footage_video_stream_length(&self, footage: NodeId, ordinal: usize) -> Option<Rational> {
+		let index = i32::try_from(ordinal).ok()?;
+		let length = unsafe { quercus_footage_video_stream_length(self.ptr, footage.0, index) };
+		(length.den != 0).then_some(length)
+	}
+
 	/// Returns the parameters of the `ordinal`-th video stream of `footage`
 	/// (zero-based; counts video streams only).
 	///
@@ -819,6 +857,27 @@ impl Project {
 		} else {
 			None
 		}
+	}
+
+	/// Return native channel count and output-major gains (empty for automatic conversion).
+	pub fn footage_audio_routing(&self, footage: NodeId) -> Option<(usize, Vec<f32>)> {
+		let mut inputs = 0;
+		let mut gains = vec![0f32; 64 * 8];
+		// SAFETY: the project is live and both output buffers are disjoint and writable.
+		let rows = unsafe {
+			quercus_footage_audio_routing(
+				self.ptr,
+				footage.0,
+				&mut inputs,
+				gains.as_mut_ptr(),
+				gains.len(),
+			)
+		};
+		if !(1..=64).contains(&inputs) || !(0..=8).contains(&rows) {
+			return None;
+		}
+		gains.truncate((rows * inputs) as usize);
+		Some((inputs as usize, gains))
 	}
 
 	/// Returns the per-footage proxy override, or `None` when global defaults apply.
@@ -1120,6 +1179,18 @@ impl Project {
 	/// trim. Returns the null rational (`den == 0`) for a non-block token.
 	pub fn block_media_in(&self, block: NodeId) -> Rational {
 		unsafe { quercus_block_media_in(self.ptr, block.0) }
+	}
+
+	/// Original footprint of an image placed at native size, in sequence pixels.
+	pub fn block_still_extent(&self, block: NodeId) -> Option<(i32, i32)> {
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: this project remains live and both outputs are writable.
+		unsafe { quercus_block_still_extent(self.ptr, block.0, &mut w, &mut h) }.then_some((w, h))
+	}
+
+	/// Map a timeline position to media time, including trims, speed and reversal.
+	pub fn block_media_time(&self, block: NodeId, time: Rational) -> Rational {
+		unsafe { quercus_block_media_time(self.ptr, block.0, time) }
 	}
 
 	/// Returns the block's media out-point in rational seconds: the source

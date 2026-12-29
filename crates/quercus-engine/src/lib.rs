@@ -23,6 +23,8 @@ pub mod codec;
 #[cfg(not(feature = "docs-only"))]
 pub mod colorproc;
 #[cfg(not(feature = "docs-only"))]
+pub mod composition;
+#[cfg(not(feature = "docs-only"))]
 pub mod corestate;
 #[cfg(not(feature = "docs-only"))]
 pub mod coretypes;

@@ -291,22 +291,42 @@ fn gamma_transfer_anchors() {
 fn lut_fast_transfer_matches_exact() {
 	// The LUT'd fast paths track the exact functions over the whole
 	// [0, 1] domain (and mirror negatives); far below 10-bit quanta.
-	let cases: &[(&std::sync::LazyLock<[f32; LUT_N + 1]>, fn(f32) -> f32, &str)] = &[
-		(&SRGB_EOTF_LUT, srgb_eotf, "srgb_eotf"),
-		(&SRGB_OETF_LUT, srgb_oetf, "srgb_oetf"),
-		(&GAMMA22_EOTF_LUT, |v| gamma_eotf(v, 2.2), "gamma22_eotf"),
-		(&GAMMA22_OETF_LUT, |v| gamma_oetf(v, 2.2), "gamma22_oetf"),
-		(&GAMMA28_EOTF_LUT, |v| gamma_eotf(v, 2.8), "gamma28_eotf"),
-		(&PQ_EOTF_LUT, pq_eotf, "pq_eotf"),
-		(&PQ_OETF_LUT, pq_oetf, "pq_oetf"),
-		(&HLG_EOTF_LUT, hlg_eotf, "hlg_eotf"),
-		(&HLG_OETF_LUT, hlg_oetf, "hlg_oetf"),
+	let cases: &[(fn(f32) -> f32, fn(f32) -> f32, &str)] = &[
+		(srgb_eotf_fast, srgb_eotf, "srgb_eotf"),
+		(srgb_oetf_fast, srgb_oetf, "srgb_oetf"),
+		(
+			decode_transfer_fn(SourceTransfer::Gamma22),
+			|v| gamma_eotf(v, 2.2),
+			"gamma22_eotf",
+		),
+		(
+			output_transfer_fn(OutputTransfer::Gamma22),
+			|v| gamma_oetf(v, 2.2),
+			"gamma22_oetf",
+		),
+		(
+			decode_transfer_fn(SourceTransfer::Gamma28),
+			|v| gamma_eotf(v, 2.8),
+			"gamma28_eotf",
+		),
+		(decode_transfer_fn(SourceTransfer::Pq), pq_eotf, "pq_eotf"),
+		(output_transfer_fn(OutputTransfer::Pq), pq_oetf, "pq_oetf"),
+		(
+			decode_transfer_fn(SourceTransfer::Hlg),
+			hlg_eotf,
+			"hlg_eotf",
+		),
+		(
+			output_transfer_fn(OutputTransfer::Hlg),
+			hlg_oetf,
+			"hlg_oetf",
+		),
 	];
-	for &(lut, exact, name) in cases {
+	for &(evaluate, exact, name) in cases {
 		for k in 0..=1000 {
 			let v = k as f32 / 1000.0;
-			for v in [v, -v] {
-				let fast = lut_tf(lut, exact, v);
+			for v in [v, -v, v.powi(4), -v.powi(4), 1.2, -1.2] {
+				let fast = evaluate(v);
 				let want = exact(v);
 				assert!(
 					(fast - want).abs() < 2e-4,
@@ -672,6 +692,28 @@ fn output_spec_to_xyz_d65_honors_transfer() {
 				"{transfer:?} white → XYZ mismatch at {i}: {} vs {}",
 				w[i],
 				expected[i]
+			);
+		}
+	}
+}
+
+#[test]
+fn output_lut_preserves_ten_bit_shadows() {
+	for (target, source) in [
+		(OutputTransfer::Pq, SourceTransfer::Pq),
+		(OutputTransfer::Hlg, SourceTransfer::Hlg),
+		(OutputTransfer::Gamma22, SourceTransfer::Gamma22),
+		(OutputTransfer::Srgb, SourceTransfer::SdrGamma),
+	] {
+		let decode = decode_transfer_fn(source);
+		let encode = output_transfer_fn(target);
+		for code in -1023..=1023 {
+			let value = code as f32 / 1023.0;
+			let round_trip = encode(decode(value)) * 1023.0;
+			assert_eq!(
+				round_trip.round() as i32,
+				code,
+				"{target:?} {code} -> {round_trip}"
 			);
 		}
 	}

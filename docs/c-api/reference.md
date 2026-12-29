@@ -5,10 +5,10 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `d5ec1dc6acc7eca6f60a5826270c7fb914485db165994177283d5aa76501ded7` |
-| Header lines | 1665 |
-| Functions | 789 |
-| Modules | 26 |
+| Header SHA-256 | `e07d1b6b76633f9f76be4145480377939f0d697b0688bc6efa088cc80a919307` |
+| Header lines | 1724 |
+| Functions | 845 |
+| Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
 | Enums | 16 |
@@ -40,32 +40,34 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | Module | Functions |
 | --- | ---: |
 | [`core`](#module-core) | 118 |
-| [`editor`](#module-editor) | 118 |
+| [`editor`](#module-editor) | 130 |
 | [`project`](#module-project) | 28 |
-| [`footage`](#module-footage) | 13 |
+| [`footage`](#module-footage) | 15 |
 | [`sequence`](#module-sequence) | 13 |
 | [`track`](#module-track) | 18 |
 | [`tracklist`](#module-tracklist) | 3 |
-| [`block`](#module-block) | 21 |
-| [`effect`](#module-effect) | 18 |
+| [`block`](#module-block) | 25 |
+| [`effect`](#module-effect) | 19 |
 | [`timeline`](#module-timeline) | 14 |
 | [`undo`](#module-undo) | 14 |
 | [`node`](#module-node) | 13 |
 | [`codec`](#module-codec) | 91 |
 | [`audio`](#module-audio) | 31 |
 | [`otio`](#module-otio) | 56 |
-| [`ofx`](#module-ofx) | 105 |
+| [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 35 |
-| [`storage`](#module-storage) | 28 |
-| [`task`](#module-task) | 23 |
+| [`render`](#module-render) | 40 |
+| [`storage`](#module-storage) | 40 |
+| [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
+| [`capture`](#module-capture) | 4 |
+| [`composition`](#module-composition) | 13 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **789** |
+| **Total** | **845** |
 
 ## Enums (16)
 
@@ -335,6 +337,9 @@ typedef uint32_t QuercusEditOp;
 #define QUERCUS_EDITOP_UPSERTCLIPAUDIOKEYFRAME 76U
 #define QUERCUS_EDITOP_REMOVECLIPAUDIOKEYFRAME 77U
 #define QUERCUS_EDITOP_SETNODEEXTRAPOLATION 78U
+#define QUERCUS_EDITOP_MOVEENTRY 79U
+#define QUERCUS_EDITOP_SETAUDIOROUTING 80U
+#define QUERCUS_EDITOP_ALIGNMULTICAMAUDIO 81U
 ```
 
 ### `RetrieveAudioStatus`
@@ -2030,7 +2035,7 @@ int32_t quercus_core_videoparams_effective_width(const VideoParams* params);
 bool quercus_core_videoparams_is_valid(const VideoParams* params);
 ```
 <a id="module-editor"></a>
-## Module: `editor` (118 functions)
+## Module: `editor` (130 functions)
 
 ### `quercus_editor_add_audio_bus_effect` — Appends an effect to the current sequence's master-bus chain at `index` (clamped to the chain length) as one undo entry.
 ```c
@@ -2084,6 +2089,10 @@ int32_t quercus_editor_captions_v1(const void* session, uint64_t sequence, uint8
 ```c
 bool quercus_editor_clip_audio_effect_info(const void* session, uint64_t clip, int32_t index, QuercusClipAudioEffectInfo* out);
 ```
+### `quercus_editor_clip_audio_effect_keys` — Read one clip audio effect automation lane. The C ABI also accepts index -1 and input "audio_gain" for base clip gain.
+```c
+int32_t quercus_editor_clip_audio_effect_keys(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, KeyframeRaw* out, size_t capacity);
+```
 ### `quercus_editor_clip_audio_effect_param` — Read the audio mix state and effect chain of one clip.
 ```c
 bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, int32_t index, const uint8_t* input, size_t input_len, double* out);
@@ -2091,6 +2100,10 @@ bool quercus_editor_clip_audio_effect_param(const void* session, uint64_t clip, 
 ### `quercus_editor_clip_audio_effect_sidechain_track` — Reads the explicit sidechain source track id of one clip audio effect entry.
 ```c
 bool quercus_editor_clip_audio_effect_sidechain_track(const void* session, uint64_t clip, int32_t index, uint64_t* out_track);
+```
+### `quercus_editor_clip_audio_keyframes_snapshot` — Snapshot base `audio_gain` (-1) or indexed Volume `volume_in` / Pan `panning_in`, including disabled effects. Invalid targets return null. Read parameter 0, element -1 (possibly empty), then release with `quercus_editor_params_release`.
+```c
+void* quercus_editor_clip_audio_keyframes_snapshot(const void* session, uint64_t clip, int32_t effect_index, const uint8_t* input_id, size_t input_id_len);
 ```
 ### `quercus_editor_clip_audio_state` — Read the audio mix state and effect chain of one clip.
 ```c
@@ -2196,6 +2209,10 @@ int64_t quercus_editor_graph_revision(const void* graph);
 ```c
 void* quercus_editor_graph_snapshot(void* session, uint64_t sequence, uint64_t clip);
 ```
+### `quercus_editor_import_sequences` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+uint64_t quercus_editor_import_sequences(const void* session, const void* source, uint64_t parent, const uint8_t* name, size_t name_len);
+```
 ### `quercus_editor_import_subtitles` — Imports an SRT file as Text clips on the current sequence and track.
 ```c
 int32_t quercus_editor_import_subtitles(const void* session, const uint8_t* path, size_t path_len, int32_t track_index);
@@ -2223,6 +2240,10 @@ int32_t quercus_editor_marker_name_at(const void* session, int32_t index, uint8_
 ### `quercus_editor_measure_loudness` — Mixes `range` through the normal preview-audio path and measures its approximate integrated LUFS and true peak. Returns `None` when the session has no current sequence or the audio render fails.
 ```c
 bool quercus_editor_measure_loudness(const void* session, const TimeRange* range, QuercusLoudness* out);
+```
+### `quercus_editor_move_clip_audio_effect` — Move a complete effect to its final zero-based position as a single undo command.
+```c
+bool quercus_editor_move_clip_audio_effect(const void* session, uint64_t clip, int32_t from, int32_t to);
 ```
 ### `quercus_editor_multicam_clip_at` — Finds the multicam clip covering `time` on a sequence's video tracks.
 ```c
@@ -2360,6 +2381,14 @@ int32_t quercus_editor_params_value_element_at(const void* params, int32_t param
 ```c
 int32_t quercus_editor_params_value_text_at(const void* params, int32_t param, int32_t element, uint8_t* buf, size_t len);
 ```
+### `quercus_editor_preview_subtitles_v1` — Preview UTF-8 srt, vtt or ass (no dot, seconds per frame) on new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_preview_subtitles_v1(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint8_t* buf, size_t buf_len);
+```
+### `quercus_editor_preview_subtitles_v2` — Preview UTF-8 srt, vtt or ass (seconds per frame) shifted by a nonnegative frame offset. Use zero-based track index or -1 for new tracks. Existing targets supply their language. Overlaps and ASS layers spill to new tracks. C output is JSON {document,warnings} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_preview_subtitles_v2(const uint8_t* doc, size_t doc_len, const uint8_t* data, size_t data_len, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, int32_t track_index, const uint8_t* language, size_t language_len, int64_t offset, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_editor_project` — A new safe handle to the same live project used by storage binding.
 ```c
 void* quercus_editor_project(const void* session);
@@ -2384,6 +2413,10 @@ bool quercus_editor_proxy_status(const void* session, uint64_t footage, RawProxy
 ```c
 void quercus_editor_release(const void* session);
 ```
+### `quercus_editor_relocate_path_prefix` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_relocate_path_prefix(const void* session, const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len);
+```
 ### `quercus_editor_remove_audio_bus_effect` — Removes one entry of the current sequence's master-bus chain.
 ```c
 bool quercus_editor_remove_audio_bus_effect(const void* session, int32_t index);
@@ -2407,6 +2440,14 @@ bool quercus_editor_replace_captions_v1(const void* session, uint64_t sequence, 
 ### `quercus_editor_save` — Saves through the storage backend selected by the path extension.
 ```c
 int32_t quercus_editor_save(const void* session, const uint8_t* path, size_t path_len, uint32_t options);
+```
+### `quercus_editor_save_to_bytes` — Captures OVE bytes for a recovery file or a copy, including editor markers and work area. Leaves the save target and dirty flag intact.
+```c
+int32_t quercus_editor_save_to_bytes(const void* session, uint8_t* buf, size_t cap);
+```
+### `quercus_editor_serialize_subtitles_v1` — Format one zero-based track as srt, vtt or ass (no dot, seconds per frame). C output is UTF-8 JSON {text} or {error}, query with null then reserve returned bytes + NUL, -1 on overflow.
+```c
+int32_t quercus_editor_serialize_subtitles_v1(const uint8_t* doc, size_t doc_len, size_t track_index, const uint8_t* ext, size_t ext_len, int32_t tb_num, int32_t tb_den, uint32_t width, uint32_t height, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_editor_set_audio_bus_effect_enabled` — Enable or disable one entry of the current sequence's master-bus effect chain, as one undo row.
 ```c
@@ -2444,6 +2485,10 @@ bool quercus_editor_set_clip_pan(const void* session, uint64_t clip, double pan)
 ```c
 bool quercus_editor_set_current_sequence(void* session, uint64_t id);
 ```
+### `quercus_editor_set_path_mappings` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_editor_set_path_mappings(const uint8_t* json, size_t json_len);
+```
 ### `quercus_editor_set_subtitle_style` — Applies `style` to the Text clip `clip` as one undoable edit.
 ```c
 bool quercus_editor_set_subtitle_style(const void* session, uint64_t clip, const QuercusSubtitleStyle* style);
@@ -2475,6 +2520,14 @@ bool quercus_editor_subtitle_style(const void* session, uint64_t clip, QuercusSu
 ### `quercus_editor_subtitle_style_default` — The engine's default subtitle style (the text3 defaults).
 ```c
 QuercusSubtitleStyle quercus_editor_subtitle_style_default(void);
+```
+### `quercus_editor_text_extent` — Measure the text box in sequence pixels at a clip-local timestamp.
+```c
+int32_t quercus_editor_text_extent(const void* session, uint64_t node, Rational time, int32_t* width, int32_t* height);
+```
+### `quercus_editor_text_has_caption_design` — Check a Text generator for a caption presentation override even behind effects. C returns 1 for rich, 0 for plain, -1 for invalid.
+```c
+int32_t quercus_editor_text_has_caption_design(const void* session, uint64_t node);
 ```
 ### `quercus_editor_track_audio_effect_count` — Read an audio track's effect chain.
 ```c
@@ -2620,11 +2673,15 @@ bool quercus_project_unset_setting(const void* project, const uint8_t* key, size
 int32_t quercus_project_uuid(const void* project, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-footage"></a>
-## Module: `footage` (13 functions)
+## Module: `footage` (15 functions)
 
 ### `quercus_footage_audio_params` — Returns the parameters of the `ordinal`-th audio stream of `footage` (zero-based; counts audio streams only).
 ```c
 bool quercus_footage_audio_params(const void* project, uint64_t id, int32_t ordinal, StreamAudioParams* out);
+```
+### `quercus_footage_audio_routing` — Return native channel count and output-major gains (empty for automatic conversion).
+```c
+int32_t quercus_footage_audio_routing(const void* project, uint64_t id, int32_t* inputs, float* gains, size_t capacity);
 ```
 ### `quercus_footage_audio_stream_count` — Returns the number of audio streams in the footage's probed media; `0` for a non-footage token or an unprobed file. Stream ordinals for `Project::footage_audio_params` count audio streams only.
 ```c
@@ -2673,6 +2730,10 @@ bool quercus_footage_video_params(const void* project, uint64_t id, int32_t ordi
 ### `quercus_footage_video_stream_count` — Returns the number of video streams in the footage's probed media; `0` for a non-footage token or an unprobed file. Stream ordinals for `Project::footage_video_params` count video streams only.
 ```c
 int32_t quercus_footage_video_stream_count(const void* project, uint64_t id);
+```
+### `quercus_footage_video_stream_length` — Read the duration in seconds of one video stream by zero-based video ordinal.
+```c
+Rational quercus_footage_video_stream_length(const void* project, uint64_t id, int32_t ordinal);
 ```
 <a id="module-sequence"></a>
 ## Module: `sequence` (13 functions)
@@ -2820,7 +2881,7 @@ uint64_t quercus_tracklist_track_at(const void* project, uint64_t id, int32_t in
 int32_t quercus_tracklist_track_count(const void* project, uint64_t id);
 ```
 <a id="module-block"></a>
-## Module: `block` (21 functions)
+## Module: `block` (25 functions)
 
 ### `quercus_block_create_adjustment` — Creates an adjustment block.
 ```c
@@ -2837,6 +2898,10 @@ uint64_t quercus_block_create_gap(const void* project);
 ### `quercus_block_create_transition` — Creates a transition block.
 ```c
 uint64_t quercus_block_create_transition(const void* project);
+```
+### `quercus_block_edit_transition` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_block_edit_transition(const void* project, uint64_t id, Rational left, Rational right, int32_t style);
 ```
 ### `quercus_block_enabled` — Whether the block is enabled; disabled clips, gaps, transitions and adjustments contribute nothing to playback or render.
 ```c
@@ -2870,6 +2935,10 @@ Rational quercus_block_media_in(const void* project, uint64_t id);
 ```c
 Rational quercus_block_media_out(const void* project, uint64_t id);
 ```
+### `quercus_block_media_time` — Map a timeline position to media time, including trims, speed and reversal.
+```c
+Rational quercus_block_media_time(const void* project, uint64_t id, Rational time);
+```
 ### `quercus_block_multicam_source` — The multicam source the block reads from, when its texture input is a multicam node.
 ```c
 uint64_t quercus_block_multicam_source(const void* project, uint64_t id);
@@ -2898,16 +2967,24 @@ bool quercus_block_set_media_in(const void* project, uint64_t block, Rational va
 ```c
 double quercus_block_speed(const void* project, uint64_t id);
 ```
+### `quercus_block_still_extent` — Original footprint of an image placed at native size, in sequence pixels.
+```c
+bool quercus_block_still_extent(const void* project, uint64_t id, int32_t* width, int32_t* height);
+```
 ### `quercus_block_track` — Returns the track that currently holds `block`, or `None` when the block is not placed on a track, is stale, or is not a block.
 ```c
 uint64_t quercus_block_track(const void* project, uint64_t id);
+```
+### `quercus_block_transition_info` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_block_transition_info(const void* project, uint64_t id, uint64_t* previous, uint64_t* next, Rational* left, Rational* right, int32_t* style);
 ```
 ### `quercus_block_transition_width` — The width of the transition on one edge of the clip, if any.
 ```c
 Rational quercus_block_transition_width(const void* project, uint64_t id, bool start_edge);
 ```
 <a id="module-effect"></a>
-## Module: `effect` (18 functions)
+## Module: `effect` (19 functions)
 
 ### `quercus_effect_chain_at` — The effect chain of `host`, closest-to-source first (signal order).
 ```c
@@ -2940,6 +3017,10 @@ int32_t quercus_effect_factory_count(void);
 ### `quercus_effect_factory_dynamic_count` — The runtime-registered (OpenFX plugin) factory table, in registration order. Empty until `crate::ofx::scan` + `register_plugin_nodes` ran.
 ```c
 int32_t quercus_effect_factory_dynamic_count(void);
+```
+### `quercus_effect_factory_dynamic_grouping_at` — Read the plugin-authored grouping path at a registration-order index in `dynamic_factory_entries`. An empty path denotes an ungrouped plugin.
+```c
+int32_t quercus_effect_factory_dynamic_grouping_at(int32_t index, uint8_t* buf, size_t buf_len);
 ```
 ### `quercus_effect_factory_dynamic_name_at` — The runtime-registered (OpenFX plugin) factory table, in registration order. Empty until `crate::ofx::scan` + `register_plugin_nodes` ran.
 ```c
@@ -3876,7 +3957,7 @@ bool quercus_otio_transition_set_offset(void* c, bool is_in, RationalTime offset
 int32_t quercus_otio_transition_type(const void* c, uint8_t* buf, size_t buf_len);
 ```
 <a id="module-ofx"></a>
-## Module: `ofx` (105 functions)
+## Module: `ofx` (107 functions)
 
 ### `quercus_ofx_alive_count` — Live instance count (leak diagnostic).
 ```c
@@ -3953,6 +4034,14 @@ int32_t quercus_ofx_curveset_to_json(const void* set, uint8_t* buf, size_t buf_l
 ### `quercus_ofx_curveset_upsert_point` — Inserts or overwrites the control point at `key` (key order is maintained; slopes are recomputed).
 ```c
 bool quercus_ofx_curveset_upsert_point(const void* set, int32_t curve, double key, double value);
+```
+### `quercus_ofx_dialog_bind` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_bind(void);
+```
+### `quercus_ofx_dialog_pump` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+bool quercus_ofx_dialog_pump(void);
 ```
 ### `quercus_ofx_get_plugin_message` — Reads one persistent message without taking ownership of the instance's registry handle. Returns `None` for an unknown instance or invalid index.
 ```c
@@ -4342,7 +4431,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (35 functions)
+## Module: `render` (40 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4412,6 +4501,10 @@ bool quercus_render_gpu_set_display_lut(uint32_t edge, const float* lo, const fl
 ```c
 void quercus_render_gpu_set_display_transform_required(bool required);
 ```
+### `quercus_render_gpu_shutdown` — Permanently release the process GPU slot after stopping all render clients.
+```c
+bool quercus_render_gpu_shutdown(void);
+```
 ### `quercus_render_manager_clear_graph_snapshot` — Drops the manager's current snapshot (project close).
 ```c
 void quercus_render_manager_clear_graph_snapshot(void);
@@ -4419,6 +4512,10 @@ void quercus_render_manager_clear_graph_snapshot(void);
 ### `quercus_render_manager_init` — Initializes the process-wide render manager. The render/export tasks (`crate::task::export`) need a manager — or a worker pool — to render. False when already initialized.
 ```c
 bool quercus_render_manager_init(int32_t backend);
+```
+### `quercus_render_manager_init_ofx_worker` — Start the thread pipeline with OFX rendering in a trusted quercus-worker (absolute UTF-8 path). Discovery and UI remain local. Success confirms spawn and handshake write, not plugin readiness. Drain external renders before manager shutdown.
+```c
+bool quercus_render_manager_init_ofx_worker(const uint8_t* worker, size_t worker_len);
 ```
 ### `quercus_render_manager_is_initialized` — Whether the render manager is initialized.
 ```c
@@ -4447,6 +4544,18 @@ void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, ui
 ### `quercus_render_manager_shutdown` — Shuts the render manager down (drains pending work).
 ```c
 void quercus_render_manager_shutdown(void);
+```
+### `quercus_render_preview_f32` — Render a display-ready preview, returning tight RGBA pixels and a PQ flag.
+```c
+int32_t quercus_render_preview_f32(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity);
+```
+### `quercus_render_preview_f32_or_fd` — Render display-referred RGBA32F, optionally exporting Linux Vulkan OPAQUE_FD.
+```c
+int32_t quercus_render_preview_f32_or_fd(const void* project, uint64_t viewer, uint64_t track, Rational time, int32_t width, int32_t height, bool force_pq, float* dst, size_t dst_capacity, uint64_t* info);
+```
+### `quercus_render_release_cached_decoders` — Releases cached inline decoders and decoded frames across the process. Active renders retain their own references. Stop scheduling and drain outstanding work first when replacing source files on platforms with mandatory file locks.
+```c
+void quercus_render_release_cached_decoders(void);
 ```
 ### `quercus_render_swizzle_bgra8_to_rgba8` — Swizzles BGRA8 pixels to RGBA8 (B/G/R/A -> R/G/B/A; alpha passes through).
 ```c
@@ -4485,7 +4594,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (28 functions)
+## Module: `storage` (40 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4502,6 +4611,10 @@ int32_t quercus_storage_backend_name_at(int32_t index, uint8_t* buf, size_t buf_
 ### `quercus_storage_backend_scheme_at` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
 int32_t quercus_storage_backend_scheme_at(int32_t index, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_close_sqlite_copy` — Close the cached connection for an exclusively owned SQLite copy.
+```c
+int32_t quercus_storage_close_sqlite_copy(const uint8_t* uri, size_t uri_len);
 ```
 ### `quercus_storage_default_library_uri` — The configured default library URI (`None` when storage is disabled).
 ```c
@@ -4535,6 +4648,18 @@ int64_t quercus_storage_library_created_at(const uint8_t* uri, size_t uri_len, i
 ```c
 int32_t quercus_storage_library_delete(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len);
 ```
+### `quercus_storage_library_delete_at` — Delete the backed-up row only while its identity, name and revision still match.
+```c
+int32_t quercus_storage_library_delete_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, int64_t row, int64_t sequence);
+```
+### `quercus_storage_library_delete_if_named` — Delete only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+```c
+int32_t quercus_storage_library_delete_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len);
+```
+### `quercus_storage_library_details_json` — Fetch one project’s manager statistics and modification time on demand.
+```c
+int32_t quercus_storage_library_details_json(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_storage_library_duplicate` — Copies the library row `uuid` into a new row with a fresh uuid.
 ```c
 int32_t quercus_storage_library_duplicate(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
@@ -4555,6 +4680,14 @@ int32_t quercus_storage_library_footage_count(const uint8_t* uri, size_t uri_len
 ```c
 int32_t quercus_storage_library_import(const uint8_t* uri, size_t uri_len, const uint8_t* file_uri, size_t file_uri_len, uint8_t* new_uuid_buf, size_t new_uuid_buf_len);
 ```
+### `quercus_storage_library_lease` — Acquire (0), renew (1) or release (2) a 90 second database writer lease.
+```c
+int64_t quercus_storage_library_lease(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len, const uint8_t* owner, size_t owner_len, int32_t operation, uint8_t* buf, size_t buf_len);
+```
+### `quercus_storage_library_list_json` — List UUIDs, names and `modified_at` timestamps (Unix seconds) as JSON in backend order.
+```c
+int32_t quercus_storage_library_list_json(const uint8_t* uri, size_t uri_len, uint8_t* buf, size_t buf_len);
+```
 ### `quercus_storage_library_modified_at` — Lists the project rows of the library at `uri`.
 ```c
 int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, int32_t index);
@@ -4563,9 +4696,33 @@ int64_t quercus_storage_library_modified_at(const uint8_t* uri, size_t uri_len, 
 ```c
 int32_t quercus_storage_library_name_at(const uint8_t* uri, size_t uri_len, int32_t index, uint8_t* buf, size_t buf_len);
 ```
+### `quercus_storage_library_open_at` — Read a retained library revision only if the row and head still match.
+```c
+void* quercus_storage_library_open_at(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected_head, int64_t seq);
+```
 ### `quercus_storage_library_rename` — Renames the library row `uuid` at `uri` to `new_name`.
 ```c
 int32_t quercus_storage_library_rename(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* new_name, size_t new_name_len);
+```
+### `quercus_storage_library_rename_if_named` — Rename only if the UUID and expected library name still match. Missing or renamed rows return a not-found error.
+```c
+int32_t quercus_storage_library_rename_if_named(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len);
+```
+### `quercus_storage_library_rename_leased` — Rename the current library row without releasing its writer lease or changing its journal revision.
+```c
+int32_t quercus_storage_library_rename_leased(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, const uint8_t* expected, size_t expected_len, const uint8_t* new_name, size_t new_name_len, int64_t row, int64_t sequence, const uint8_t* session, size_t session_len);
+```
+### `quercus_storage_library_revision` — Read the journal revision and write the row identity to row_id, or a negative storage error. Read from the same snapshot as the project.
+```c
+int64_t quercus_storage_library_revision(const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t* row_id);
+```
+### `quercus_storage_library_save_at` — Save a matching project at the expected revision, returning the resulting revision or a negative storage error. A stale or deleted row returns E_STATE and must not be retried with a refreshed token.
+```c
+int64_t quercus_storage_library_save_at(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected);
+```
+### `quercus_storage_library_save_leased` — Save at the specified row and journal revision only if the writer lease is still valid.
+```c
+int64_t quercus_storage_library_save_leased(const void* project, const uint8_t* uri, size_t uri_len, const uint8_t* uuid, size_t uuid_len, int64_t row_id, int64_t expected, const uint8_t* session, size_t session_len);
 ```
 ### `quercus_storage_library_supported` — Whether the backend claiming `uri` implements the project-library operations (`projects/create/delete/rename/duplicate/import/export`).
 ```c
@@ -4600,7 +4757,7 @@ bool quercus_storage_unregister_transport(int32_t slot);
 bool quercus_storage_uri_is_valid(const uint8_t* uri, size_t uri_len);
 ```
 <a id="module-task"></a>
-## Module: `task` (23 functions)
+## Module: `task` (24 functions)
 
 ### `quercus_task_audio_render` — Starts asynchronous audio mixing for a sequence or footage range.
 ```c
@@ -4694,6 +4851,10 @@ bool quercus_task_wait(uint64_t id);
 ```c
 uint64_t quercus_task_waveform_extract(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point);
 ```
+### `quercus_task_waveform_prefix` — Starts an asynchronous waveform analysis limited to the first positive `max_seconds` seconds. Use `Task::take_waveform` after successful completion.
+```c
+uint64_t quercus_task_waveform_prefix(const uint8_t* filename, size_t filename_len, int32_t stream_index, int32_t samples_per_point, int32_t max_seconds);
+```
 <a id="module-thumbnail"></a>
 ## Module: `thumbnail` (4 functions)
 
@@ -4750,6 +4911,80 @@ int32_t quercus_worker_run(const uint8_t* backend, size_t backend_len);
 ```c
 uint64_t quercus_generator_create(const void* project, const uint8_t* type_id, size_t type_id_len);
 ```
+<a id="module-capture"></a>
+## Module: `capture` (4 functions)
+
+### `quercus_capture_open` — Pass the exact device name, or an empty string for the default input. The C API returns null on failure. Read, stop and release the handle on the opening thread. Release exactly once.
+```c
+void* quercus_capture_open(const uint8_t* name, size_t len, int32_t* rate);
+```
+### `quercus_capture_read` — Read up to 1048576 mono samples. Zero means no data is queued. The C API returns -1 on failure (None in Rust).
+```c
+int32_t quercus_capture_read(void* handle, float* samples, size_t capacity);
+```
+### `quercus_capture_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_capture_release(void* handle);
+```
+### `quercus_capture_stop` — Stop recording. Drain pending samples until a read returns zero before releasing.
+```c
+void quercus_capture_stop(void* handle);
+```
+<a id="module-composition"></a>
+## Module: `composition` (13 functions)
+
+### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_add_ref(const void* handle);
+```
+### `quercus_composition_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_copy(const void* handle, uint32_t operation, int32_t num, int32_t den, const uint8_t* frames, size_t frame_len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_import_aep` — Convert an AEP into UTF-8 JSON with compositions, assets and import warnings.
+```c
+size_t quercus_composition_import_aep(const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_load` — Load a v1 UTF-8 composition document. Invalid documents return None.
+```c
+const void* quercus_composition_load(const uint8_t* data, size_t len);
+```
+### `quercus_composition_player_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_add_ref(const void* handle);
+```
+### `quercus_composition_player_audio` — Mix interleaved stereo at 48 kHz starting at the given sample frame.
+```c
+size_t quercus_composition_player_audio(const void* handle, int64_t start, float* dst, size_t capacity);
+```
+### `quercus_composition_player_backend` — Active compositor name, including CPU fallback.
+```c
+size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_copy` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
+```
+### `quercus_composition_player_export` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
+```
+### `quercus_composition_player_new` — Bind approved local files by name using UTF-8 JSON and a cache budget up to 1024 MiB.
+```c
+const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_player_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_player_release(const void* handle);
+```
+### `quercus_composition_player_replace` — Swap preview content and reset the frame cache while retaining GPU pipelines.
+```c
+int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+void quercus_composition_release(const void* handle);
+```
 <a id="module-folder"></a>
 ## Module: `folder` (3 functions)
 
@@ -4794,6 +5029,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 720 | 789 |
-| Functions (neutral fallback) | 69 | 789 |
+| Functions (Rust SDK summary) | 761 | 845 |
+| Functions (neutral fallback) | 84 | 845 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

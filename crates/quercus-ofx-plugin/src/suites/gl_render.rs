@@ -50,11 +50,10 @@
 //! - Input textures in GL mode are uploaded through
 //!   [`crate::gl_bridge::create_input_texture`] (CPU frame → GL texture);
 //!   in CPU mode (no GL context) the CPU texture from [`crate::render`] is
-//!   kept. Texture format: under the end-to-end F32 constraint the pixel
-//!   depth follows the clip negotiation result (always F32). The `format`
-//!   argument uses kOfxBitDepth* names: NULL and Float are accepted; other
-//!   standardized depths return kOfxStatErrUnsupported and unknown names
-//!   return kOfxStatErrValue because this F32 pipeline cannot satisfy them.
+//!   kept. The texture handle's pixel depth follows the GL negotiation result.
+//!   The `format` argument uses kOfxBitDepth* names: NULL and the negotiated
+//!   depth are accepted; other standardized depths return
+//!   kOfxStatErrUnsupported and unknown names return kOfxStatErrValue.
 //!   ofxGPURender.h notes that the host need not remap the
 //!   image to the plugin's requested bit depth per Clip Preferences, so
 //!   the plugin goes by the texture handle's PixelDepth/Components.
@@ -95,15 +94,10 @@ pub(crate) const GL_TEXTURE_2D: i32 = 0x0DE1;
 /// kOfxOpenGLPropPixelDepth): the list of GL-render bit depths the plugin
 /// descriptor declares as supported (optional).
 ///
-/// A `Some(actual depth)` means GL mode is feasible; `None` means the
-/// pipeline cannot satisfy the plugin's declaration → the host should fall
-/// back to CPU rendering (ofxGPURender.h "the host will
-/// try to provide buffers/textures in one of the supported formats";
-/// phase 2 is end-to-end F32 and cannot provide other bit depths):
-/// - list missing/empty → Some(Float) (host's choice, spec default);
-/// - list contains Float → Some(Float);
-/// - list present without Float → None (pipeline constraint; GL mode not
-///   feasible).
+/// A `Some(actual depth)` means GL mode is feasible; `None` means no shared
+/// supported depth was advertised and the host should fall back to CPU
+/// rendering. A missing/empty list retains the spec's Float default. Otherwise,
+/// the highest advertised shared depth wins: Float > Half > Short > Byte.
 pub(crate) fn pick_gl_pixel_depth(
 	plugin_props: &crate::property::PropertySet,
 ) -> Option<&'static str> {
@@ -112,14 +106,12 @@ pub(crate) fn pick_gl_pixel_depth(
 	if dim == 0 {
 		return Some("OfxBitDepthFloat");
 	}
-	for i in 0..dim {
-		if let Some(Value::String(s)) = plugin_props.get(crate::host::PROP_GL_PIXEL_DEPTH, i) {
-			if s.to_string_lossy() == "OfxBitDepthFloat" {
-				return Some("OfxBitDepthFloat");
-			}
-		}
-	}
-	None
+	crate::instance::depth::DEPTHS.into_iter()
+		.map(|depth| depth.to_ofx())
+		.find(|depth| (0..dim).any(|index| matches!(
+			plugin_props.get(crate::host::PROP_GL_PIXEL_DEPTH, index),
+			Some(Value::String(name)) if name.as_bytes() == depth.as_bytes()
+		)))
 }
 
 // ---- Live texture table --------------------------------------------------
@@ -319,16 +311,23 @@ fn make_texture_props(
 	props
 }
 
-/// Validates the requested texture sample format against the F32 pipeline.
-/// NULL lets the host choose Float; standardized but unsupported depths are
+/// Validates the requested texture sample format against the negotiated depth.
+/// NULL lets the host choose that depth; standardized mismatches are
 /// distinguished from names outside the OFX bit-depth contract.
-fn validate_format(format: Option<&str>) -> Result<(), c_int> {
+fn validate_format(format: Option<&str>, negotiated_depth: &str) -> Result<(), c_int> {
 	match format {
-		None | Some("OfxBitDepthFloat") => Ok(()),
-		Some("OfxBitDepthNone")
-		| Some("OfxBitDepthByte")
-		| Some("OfxBitDepthShort")
-		| Some("OfxBitDepthHalf") => Err(status::ERR_UNSUPPORTED),
+		None => Ok(()),
+		Some(
+			depth @ ("OfxBitDepthFloat" | "OfxBitDepthHalf" | "OfxBitDepthShort"
+			| "OfxBitDepthByte"),
+		) => {
+			if depth == negotiated_depth {
+				Ok(())
+			} else {
+				Err(status::ERR_UNSUPPORTED)
+			}
+		}
+		Some("OfxBitDepthNone") => Err(status::ERR_UNSUPPORTED),
 		Some(_) => Err(status::ERR_VALUE),
 	}
 }
@@ -336,8 +335,8 @@ fn validate_format(format: Option<&str>) -> Result<(), c_int> {
 /// clipLoadTexture: loads the clip's image at `time` as a GL texture.
 ///
 /// `format` is the requested texture bit depth (kOfxBitDepth*;
-/// NULL = the host decides from the plugin's kOfxOpenGLPropPixelDepth —
-/// phase 2 is end-to-end F32). `region` (spec coordinates, nullable) is
+/// NULL = the host uses the depth negotiated from the plugin's
+/// kOfxOpenGLPropPixelDepth). `region` (spec coordinates, nullable) is
 /// clipped to the clip's RoD — phase 2 supports only full frames (NULL); a
 /// sub-region request returns Failed (the plugin continues per the spec,
 /// treating it as black).
@@ -352,13 +351,13 @@ fn validate_format(format: Option<&str>) -> Result<(), c_int> {
 /// The `Output` clip returns the already-attached output texture (`format`
 /// is ignored; size comes from [`texture_size`]) with `OpenGLTextureIndex`
 /// set to the real GL texture name created by the host (0 = CPU fallback).
-/// Input clips prefer the zero-copy path on Linux/Windows: the render
-/// driver has already imported the same GPU memory into GL, so the real
-/// name is returned directly and download/upload is skipped (that entry
-/// does not delete the GL texture on release; the driver cleans it up);
-/// otherwise `fetch_image` fetches the image, uploads an RGBA32F GL texture
-/// and creates a CPU texture; if the GL upload fails the texture index is
-/// 0.
+/// Input clips negotiated as Float prefer the zero-copy path on
+/// Linux/Windows: the render driver has already imported the same F32 GPU
+/// memory into GL, so the real name is returned directly and download/upload
+/// is skipped (that entry does not delete the GL texture on release; the driver
+/// cleans it up); otherwise `fetch_image` fetches the image, uploads an RGBA32F
+/// GL texture and creates a CPU texture; if the GL upload fails the texture
+/// index is 0.
 ///
 /// # Errors
 ///
@@ -396,6 +395,10 @@ unsafe extern "C" fn clip_load_texture(
 		// "OpenGL Current Context" rule in ofxGPURender.h).
 		let gl = crate::suites::gl_ctx().ok_or(status::ERR_MISSING_HOST_FEATURE)?;
 
+		let depth = crate::image::BitDepth::from_ofx(gl.gl_pixel_depth)
+			.ok_or(status::ERR_UNSUPPORTED)?;
+		let row_bytes = |w: f64| (w as i32).checked_mul(4 * depth.bytes_per_component() as i32)
+			.ok_or(status::ERR_VALUE);
 		let scale = crate::suites::render_ctx()
 			.map(|ctx| ctx.scale)
 			.unwrap_or_else(crate::render_driver::graph_scale);
@@ -425,7 +428,7 @@ unsafe extern "C" fn clip_load_texture(
 				),
 				clip_par(c),
 				scale,
-				(w as i32) * 4 * 4,
+				row_bytes(w)?,
 				index,
 			);
 			let addr = register(Box::new(props), tex, true, None);
@@ -442,15 +445,16 @@ unsafe extern "C" fn clip_load_texture(
 					.map_err(|_| status::ERR_VALUE)?,
 			)
 		};
-		validate_format(format)?;
+		validate_format(format, gl.gl_pixel_depth)?;
 
 		// Linux GPU zero-copy: the render driver has already imported this
-		// clip's input from the same Vulkan GPU memory as a GL texture; return
-		// the real name directly, skipping the fetch_image download and the
-		// create_input_texture upload.
+		// clip's F32 input from the same Vulkan GPU memory as a GL texture; return
+		// the real name directly for Float negotiation, skipping the fetch_image
+		// download and the create_input_texture upload.
 		#[cfg(any(target_os = "linux", target_os = "windows"))]
 		if let Some((gl_name, gl_w, gl_h)) = c
 			.input_gl_texture_info()
+			.filter(|_| gl.gl_pixel_depth == "OfxBitDepthFloat")
 			.filter(|_| c.is_current_sample(crate::suites::seconds(time)))
 		{
 			let tex = c
@@ -485,7 +489,7 @@ unsafe extern "C" fn clip_load_texture(
 		let request =
 			(!region.is_null()).then(|| unsafe { *region.cast::<crate::instance::OfxRectD>() });
 		let image = c
-			.fetch_image(crate::suites::seconds(time), scale, request)
+			.fetch_with_depth(crate::suites::seconds(time), scale, request, false)
 			.map_err(|_| status::FAILED)?;
 		let components = image.components();
 		let premult = clip_string(
@@ -498,14 +502,8 @@ unsafe extern "C" fn clip_load_texture(
 		if w <= 0.0 || h <= 0.0 {
 			return Err(status::FAILED);
 		}
-		// GL mode: upload the input image as a real GL texture (RGBA32F; the
-		// context is current — the render driver already acquired it) and report
-		// the real name via OpenGLTextureIndex; a GL upload failure → explicit
-		// Failed (the plugin continues per the spec). Without a GL context (this
-		// function is only reachable during GL rendering; this branch is the CPU
-		// texture fallback): still create a CPU texture, index 0.
-		let gl_tex =
-			crate::gl_bridge::create_input_texture(w as i32, h as i32, image.data.as_slice()).ok();
+		// Fetch unquantized F32 once. GL converts it directly into
+		// the negotiated texture format without a second depth conversion.
 		let params = crate::render::VideoParams {
 			width: w as i32,
 			height: h as i32,
@@ -515,6 +513,16 @@ unsafe extern "C" fn clip_load_texture(
 		let tex =
 			crate::render::texture_create(&params, image.data.as_slice(), image.row_bytes() as i32)
 				.map_err(|_| status::ERR_MEMORY)?;
+		let stride = row_bytes(w)?;
+		// A real render must fail rather than expose GL name zero. The
+		// context-free suite harness keeps its CPU-only handle.
+		let gl_tex = if gl.output_gl_texture.is_some() {
+			let name = crate::gl_bridge::upload_input_texture_depth(
+				w as i32, h as i32, image.data.as_slice(), depth,
+			).map_err(|_| status::FAILED)?;
+			if name <= 0 { return Err(status::FAILED); }
+			Some(name)
+		} else { None };
 		let props = make_texture_props(
 			w,
 			h,
@@ -523,7 +531,7 @@ unsafe extern "C" fn clip_load_texture(
 			&premult,
 			clip_par(c),
 			scale,
-			image.row_bytes() as i32,
+			stride,
 			gl_tex.unwrap_or(0),
 		);
 		rect_props(&props, crate::image::K_IMAGE_PROP_BOUNDS, image.bounds());

@@ -33,6 +33,7 @@
 //! platform rows) and has to be repeated on a VAAPI/D3D11VA/VideoToolbox
 //! machine.
 
+use quercus_codec::ffmpeg;
 use quercus_codec::gpuinterop;
 use quercus_codec::hwdecode;
 use quercus_codec::testmedia;
@@ -135,6 +136,8 @@ fn hardware_import_is_zero_copy_and_matches_staging() {
 	let transfers_before = hwdecode::HW_TRANSFERS.load(std::sync::atomic::Ordering::Relaxed);
 
 	let path = write_clip("zero");
+	let decode_swscale_before =
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 	let imported = eval::render_footage_frame(
 		&path.to_string_lossy(),
 		0,
@@ -172,6 +175,11 @@ fn hardware_import_is_zero_copy_and_matches_staging() {
 		transfers_before,
 		"the zero-copy path must not call av_hwframe_transfer_data"
 	);
+	assert_eq!(
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+		decode_swscale_before,
+		"the zero-copy path must not run decode-side swscale"
+	);
 	let imported_frame = imported.to_frame().expect("download resolved frame");
 	assert_eq!((imported_frame.width, imported_frame.height), (64, 64));
 
@@ -179,6 +187,8 @@ fn hardware_import_is_zero_copy_and_matches_staging() {
 	// distinct eval cache key) decoded with the import switch off.
 	let staging_path = clip_path("staging");
 	fs::copy(&path, &staging_path).expect("copy clip");
+	let staging_swscale_before =
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 	let staging_guard = StagingDecodeGuard::set();
 	let staging = eval::render_footage_frame(
 		&staging_path.to_string_lossy(),
@@ -189,6 +199,11 @@ fn hardware_import_is_zero_copy_and_matches_staging() {
 	)
 	.expect("staging decode");
 	drop(staging_guard);
+	assert!(
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+			> staging_swscale_before,
+		"forced CPU staging must run decode-side swscale"
+	);
 	let Texture::Cpu(staging_frame) = &staging else {
 		panic!("staging decode must stay on the CPU: {staging:?}");
 	};
@@ -247,6 +262,8 @@ fn hardware_import_scales_on_gpu_for_a_different_target_size() {
 	gpuinterop::reset_import_counters();
 	let transfers_before = hwdecode::HW_TRANSFERS.load(std::sync::atomic::Ordering::Relaxed);
 	let path = write_clip("scaled");
+	let decode_swscale_before =
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 	let texture = eval::render_footage_frame(
 		&path.to_string_lossy(),
 		0,
@@ -267,6 +284,11 @@ fn hardware_import_scales_on_gpu_for_a_different_target_size() {
 		hwdecode::HW_TRANSFERS.load(std::sync::atomic::Ordering::Relaxed),
 		transfers_before,
 		"GPU target scaling must not download the native frame"
+	);
+	assert_eq!(
+		ffmpeg::DECODE_SWSCALE_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+		decode_swscale_before,
+		"GPU target scaling must not run decode-side swscale"
 	);
 	let _ = fs::remove_file(&path);
 }
@@ -407,8 +429,11 @@ fn montage_native_size_with_host_gpu_composites_the_clip() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),
@@ -491,8 +516,11 @@ fn c0024_4k_10bit_422_gpu_montage_benchmark() {
 			pan: 0.0,
 			fade_in: Rational::new(0, 1),
 			fade_out: Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		adjustments: Vec::new(),

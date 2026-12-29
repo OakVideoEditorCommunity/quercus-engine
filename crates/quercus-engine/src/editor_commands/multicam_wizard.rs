@@ -2,16 +2,21 @@
 
 use super::prelude::*;
 use super::{
+	media::{connect_command, push_command},
 	moving::set_clips_linked,
-	project::{lock, sequence_behavior, track_behavior, track_list_behavior},
+	project::{lock, sequence_behavior, track_behavior},
 	sequence::{
 		clip_range, footage_duration_seconds, rational_to_ts, sequence_playhead,
-		sequence_time_base, track_ids, track_list_of,
+		sequence_time_base, track_ids,
 	},
 	tracks::{add_track, place_footage_clip},
 };
 use quercus_node::block::clip_input;
 use quercus_node::nodes::multicamnode::{SEQUENCE_INPUT, SOURCES_INPUT};
+use quercus_undo::{
+	global,
+	undocommand::{Command, UndoCommand},
+};
 
 /// IDs produced by wizard construction. The host remains on its original
 /// sequence; only its texture source changes to the new multicam node.
@@ -63,6 +68,7 @@ fn range_for_seconds(offset: f64, duration: f64, time_base: (i64, i64)) -> TimeR
 /// # Arguments
 ///
 /// * `project` - Project whose graph is edited (locked for the edit).
+/// * `host` - Sequence providing the source format.
 /// * `angles` - Footage node ids in angle order; must not be empty.
 /// * `offsets` - Per-angle start offsets in seconds; same length as `angles`.
 /// * `name` - Label for the new sequence.
@@ -80,6 +86,7 @@ fn range_for_seconds(offset: f64, duration: f64, time_base: (i64, i64)) -> TimeR
 /// connection or source-input insertion.
 fn build_multicam_sequence(
 	project: &ProjectRef,
+	host: NodeId,
 	angles: &[NodeId],
 	offsets: &[f64],
 	name: &str,
@@ -88,93 +95,120 @@ fn build_multicam_sequence(
 	if angles.is_empty() {
 		return Err("no angles selected".into());
 	}
+	if offsets
+		.iter()
+		.any(|v| !v.is_finite() || *v < 0.0 || *v > 86400.0 * 365.0)
+	{
+		return Err("invalid multicam start offset".into());
+	}
 	if angles.len() != offsets.len() {
 		return Err("angle/offset count mismatch".into());
 	}
+	// Diff under the same project lock as construction so a concurrent import
+	// cannot accidentally become part of this command.
 	let mut guard = lock(project);
 	let graph = &mut guard.graph;
-	let (_core, behavior) = SequenceBehavior::create();
-	let mut core = quercus_node::node::NodeCore::new();
-	core.label = name.to_string();
-	let sequence = graph.add_node(core, behavior);
+	let before: std::collections::HashSet<_> = graph.node_ids().into_iter().collect();
+	let built = build_source_graph(graph, host, angles, offsets, name, time_base);
+	let mut remove = UndoCommand::multi();
+	for id in graph
+		.node_ids()
+		.into_iter()
+		.filter(|id| !before.contains(id))
+	{
+		remove.multi_add_child(quercus_task::nodeops::remove_node_command(
+			project.clone(),
+			id,
+		));
+	}
+	drop(guard);
+	if built.is_err() {
+		remove.redo_now();
+		return built;
+	}
+	push_command(UndoCommand::new(SourceGraph(remove)), "Add Camera Sources")?;
+	built
+}
 
-	let make_list = |graph: &mut Graph, kind: TrackType| {
-		let list = if let Some(list) = track_list_of(graph, sequence, kind) {
-			list
-		} else {
-			let (core, mut behavior) = TrackListBehavior::create();
-			if let Some(list) = behavior
-				.as_any_mut()
-				.and_then(|behavior| behavior.downcast_mut::<TrackListBehavior>())
-			{
-				list.kind = kind;
-				list.array_base = sequence_behavior(graph, sequence)
-					.map(|sequence| sequence.track_lists.len())
-					.unwrap_or(0) as i32;
-			}
-			let list = graph.add_node(core, behavior);
-			if let Some(sequence_behavior) = graph
-				.get_mut(sequence)
-				.and_then(|entry| entry.behavior.as_any_mut())
-				.and_then(|behavior| behavior.downcast_mut::<SequenceBehavior>())
-			{
-				sequence_behavior.track_lists.push(list);
-			}
-			list
-		};
-		let tracks = track_list_behavior(graph, list)
-			.map(|list| list.tracks.clone())
-			.unwrap_or_default();
-		(list, tracks)
-	};
-	let (video_list, _) = make_list(graph, TrackType::Video);
-	let mut video_tracks = Vec::new();
-	for index in 0..angles.len() {
-		let (core, behavior) = TrackBehavior::create();
-		let track = graph.add_node(core, behavior);
-		if let Some(track_behavior) = graph
-			.get_mut(track)
-			.and_then(|entry| entry.behavior.as_any_mut())
-			.and_then(|behavior| behavior.downcast_mut::<TrackBehavior>())
-		{
-			track_behavior.index = index as i32;
-		}
-		if let Some(list) = graph
-			.get_mut(video_list)
-			.and_then(|entry| entry.behavior.as_any_mut())
-			.and_then(|behavior| behavior.downcast_mut::<TrackListBehavior>())
-		{
-			list.tracks.push(track);
-		}
-		video_tracks.push(track);
+// The wizard eagerly built the source nodes. Reverse a batch of removals
+// to reserve their identities and restore the edges and links on redo.
+struct SourceGraph(UndoCommand);
+
+impl Command for SourceGraph {
+	fn redo(&mut self) {
+		self.0.undo_now();
 	}
 
-	let has_audio = angles
-		.iter()
-		.any(|&footage| project_footage_has_audio(graph, footage));
-	let audio_tracks = if has_audio {
-		let (audio_list, _) = make_list(graph, TrackType::Audio);
-		let mut tracks = Vec::new();
+	fn undo(&mut self) {
+		self.0.redo_now();
+	}
+}
+
+fn build_source_graph(
+	graph: &mut Graph,
+	host: NodeId,
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+	time_base: (i64, i64),
+) -> Result<(NodeId, NodeId), String> {
+	let (mut core, mut behavior) = SequenceBehavior::create();
+	core.label = name.to_string();
+	let source = behavior
+		.as_any_mut()
+		.and_then(|b| b.downcast_mut::<SequenceBehavior>())
+		.ok_or("invalid source sequence")?;
+	let format = sequence_behavior(graph, host).ok_or("missing host sequence")?;
+	if !format.video_params.is_empty() {
+		source.video_params.clone_from(&format.video_params);
+	}
+	source
+		.video_params
+		.first_mut()
+		.ok_or("missing video format")?
+		.frame_rate = Rational::new(time_base.1, time_base.0);
+	source.audio_params.clone_from(&format.audio_params);
+	let sequence = graph.add_node(core, behavior);
+
+	// Editing walks the reverse path from a block to its sequence timebase.
+	// Maintain it alongside the ordered child lists used for playback.
+	let make_tracks = |graph: &mut Graph, kind: TrackType| -> Result<Vec<NodeId>, String> {
+		let mut list = TrackListBehavior::new(kind);
+		list.sequence = Some(sequence);
+		list.array_base = sequence_behavior(graph, sequence)
+			.ok_or("missing source")?
+			.track_lists
+			.len() as i32;
+		let id = graph.add_node(quercus_node::node::NodeCore::new(), Box::new(list));
+		graph
+			.get_mut(sequence)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<SequenceBehavior>())
+			.ok_or("missing source")?
+			.track_lists
+			.push(id);
+		let mut tracks = Vec::with_capacity(angles.len());
 		for index in 0..angles.len() {
-			let (core, behavior) = TrackBehavior::create();
-			let track = graph.add_node(core, behavior);
-			if let Some(track_behavior) = graph
-				.get_mut(track)
-				.and_then(|entry| entry.behavior.as_any_mut())
-				.and_then(|behavior| behavior.downcast_mut::<TrackBehavior>())
-			{
-				track_behavior.index = index as i32;
-			}
-			if let Some(list) = graph
-				.get_mut(audio_list)
-				.and_then(|entry| entry.behavior.as_any_mut())
-				.and_then(|behavior| behavior.downcast_mut::<TrackListBehavior>())
-			{
-				list.tracks.push(track);
-			}
-			tracks.push(track);
+			let mut track = TrackBehavior::new(kind);
+			track.track_list = Some(id);
+			track.index = index as i32;
+			tracks.push(graph.add_node(quercus_node::node::NodeCore::new(), Box::new(track)));
 		}
-		tracks
+		graph
+			.get_mut(id)
+			.and_then(|e| e.behavior.as_any_mut())
+			.and_then(|b| b.downcast_mut::<TrackListBehavior>())
+			.ok_or("missing track list")?
+			.tracks
+			.clone_from(&tracks);
+		Ok(tracks)
+	};
+	let video_tracks = make_tracks(graph, TrackType::Video)?;
+	let audio_tracks = if angles
+		.iter()
+		.any(|&footage| project_footage_has_audio(graph, footage))
+	{
+		make_tracks(graph, TrackType::Audio)?
 	} else {
 		Vec::new()
 	};
@@ -204,6 +238,7 @@ fn build_multicam_sequence(
 			.and_then(|behavior| behavior.downcast_mut::<ClipBlockBehavior>())
 		{
 			clip_behavior.core.range = range;
+			clip_behavior.core.track = Some(video_tracks[index]);
 		}
 		if let Some(track) = graph
 			.get_mut(video_tracks[index])
@@ -225,6 +260,7 @@ fn build_multicam_sequence(
 				.and_then(|behavior| behavior.downcast_mut::<ClipBlockBehavior>())
 			{
 				clip_behavior.core.range = range;
+				clip_behavior.core.track = Some(audio_tracks[index]);
 			}
 			if let Some(track) = graph
 				.get_mut(audio_tracks[index])
@@ -351,6 +387,67 @@ pub fn create_multicam_sequence(
 	if sequence_behavior(&lock(project).graph, host_sequence).is_none() {
 		return Err("host sequence is not in the project".into());
 	}
+	global::group_begin("Create Multicam Sequence").map_err(|e| e.to_string())?;
+	match install_multicam(project, host_sequence, angles, offsets, name) {
+		Ok(result) => {
+			global::group_end().map_err(|e| e.to_string())?;
+			Ok(result)
+		}
+		Err(error) => {
+			global::group_abort().map_err(|e| e.to_string())?;
+			Err(error)
+		}
+	}
+}
+
+/// The host and its default tracks are normally created outside history.
+/// Capture those nodes before installing angles so a single abort/undo
+/// also removes the destination, without altering the previous timeline.
+pub fn create_multicam_with_host(
+	project: &ProjectRef,
+	format: (i32, i32, Rational, bool),
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+) -> Result<NodeId, String> {
+	global::group_begin("New multicam sequence").map_err(|e| e.to_string())?;
+	let before: std::collections::HashSet<_> = lock(project).graph.node_ids().into_iter().collect();
+	let host = super::project::create_sequence_with_params(project, name, Some(format));
+	let mut remove = UndoCommand::multi();
+	for node in lock(project)
+		.graph
+		.node_ids()
+		.into_iter()
+		.filter(|n| !before.contains(n))
+	{
+		remove.multi_add_child(quercus_task::nodeops::remove_node_command(
+			project.clone(),
+			node,
+		));
+	}
+	let capture = UndoCommand::new(SourceGraph(remove));
+	let result = push_command(capture, "New multicam host").and_then(|_| {
+		install_multicam(project, host, angles, offsets, &format!("{name} · Source"))
+	});
+	match result {
+		Ok(_) => {
+			global::group_end().map_err(|e| e.to_string())?;
+			Ok(host)
+		}
+		Err(e) => {
+			global::group_abort().map_err(|e| e.to_string())?;
+			Err(e)
+		}
+	}
+}
+
+fn install_multicam(
+	project: &ProjectRef,
+	host_sequence: NodeId,
+	angles: &[NodeId],
+	offsets: &[f64],
+	name: &str,
+) -> Result<MulticamCreateResult, String> {
 	let name = if name.trim().is_empty() {
 		"Multi-Cam"
 	} else {
@@ -358,13 +455,15 @@ pub fn create_multicam_sequence(
 	};
 	let time_base = sequence_time_base(&lock(project).graph, host_sequence).unwrap_or((1, 25));
 	let (source_sequence, multicam) =
-		build_multicam_sequence(project, angles, offsets, name, time_base)?;
+		build_multicam_sequence(project, host_sequence, angles, offsets, name, time_base)?;
 	let root = lock(project).root;
-	quercus_task::nodeops::folder_add_child_command(
-		(project.clone(), root),
-		(project.clone(), source_sequence),
-	)
-	.redo_now();
+	push_command(
+		quercus_task::nodeops::folder_add_child_command(
+			(project.clone(), root),
+			(project.clone(), source_sequence),
+		),
+		"Mount Camera Sequence",
+	)?;
 
 	let playhead = sequence_playhead(&lock(project).graph, host_sequence);
 	let existing_host = {
@@ -375,12 +474,26 @@ pub fn create_multicam_sequence(
 		Some(clip) => clip,
 		None => {
 			let footage = angles[0];
-			let duration = footage_duration_seconds(&lock(project).graph, footage).unwrap_or(10.0);
+			// A late or longer angle must still be reachable after angle one ends.
+			let length = {
+				let guard = lock(project);
+				angles
+					.iter()
+					.zip(offsets)
+					.map(|(&angle, &delay)| {
+						let duration =
+							footage_duration_seconds(&guard.graph, angle).unwrap_or(10.0);
+						ts_for_seconds(delay, time_base)
+							.saturating_add(ts_for_seconds(duration, time_base).max(1))
+					})
+					.max()
+					.unwrap_or(1)
+			};
 			if track_ids(&lock(project).graph, host_sequence, TrackType::Video).is_empty() {
 				add_track(project, host_sequence, TrackType::Video)?;
 			}
 			let in_ts = rational_to_ts(playhead, time_base).max(0);
-			let length = ts_for_seconds(duration, time_base).max(1);
+
 			place_footage_clip(
 				project,
 				host_sequence,
@@ -393,18 +506,10 @@ pub fn create_multicam_sequence(
 			)?
 		}
 	};
-	{
-		let mut guard = lock(project);
-		for (from, input, element) in guard.graph.input_connections(host_clip) {
-			if input == clip_input::TEXTURE_INPUT {
-				guard.graph.disconnect(from, host_clip, &input, element);
-			}
-		}
-		guard
-			.graph
-			.connect(multicam, host_clip, clip_input::TEXTURE_INPUT, -1)
-			.map_err(|e| format!("connect multicam to host clip: {e:?}"))?;
-	}
+	push_command(
+		connect_command(project, multicam, host_clip, clip_input::TEXTURE_INPUT)?,
+		"Connect Camera Sources",
+	)?;
 
 	if project_footage_has_audio(&lock(project).graph, angles[0]) {
 		if track_ids(&lock(project).graph, host_sequence, TrackType::Audio).is_empty() {
@@ -419,6 +524,9 @@ pub fn create_multicam_sequence(
 				rational_to_ts(range.1, time_base),
 			)
 		};
+		// Keep both host blocks coextensive so every cut has a linked audio
+		// half, even when camera one starts late or ends before other angles.
+		// AFV maps leading silence to negative media time, not a track gap.
 		let audio_clip = place_footage_clip(
 			project,
 			host_sequence,
@@ -430,6 +538,9 @@ pub fn create_multicam_sequence(
 			0,
 		)?;
 		set_clips_linked(project, &[host_clip, audio_clip], true)?;
+		if let Some(command) = super::multicam::afv_audio_switch(project, host_clip, 0) {
+			push_command(command, "Align Camera Audio")?;
+		}
 	}
 	Ok(MulticamCreateResult {
 		source_sequence,

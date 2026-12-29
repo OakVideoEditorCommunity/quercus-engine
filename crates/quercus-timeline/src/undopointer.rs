@@ -22,25 +22,55 @@
 //! quercusnode C ABI was deleted in the single-lib unification); command
 //! wrapping through `quercus_undo::undocommand::UndoCommand` values.
 
+use crate::util::ParkedEntry;
 use quercus_core::{Rational, TimeRange};
-use quercus_node::graph::NodeEntry;
 use quercus_undo::undocommand::UndoCommand;
 
 use crate::common::MovementMode;
 use crate::undocommon::{
-	block_can_be_removed, box_command, create_and_run_block_remove_command,
-	create_block_remove_command, Command, MultiUndoCommand,
+	Command, MultiUndoCommand, block_can_be_removed, box_command,
+	create_and_run_block_remove_command, create_block_remove_command,
 };
 use crate::util::{
-	block_add_to_graph, block_gap_create, block_in, block_kind, block_length, block_next,
-	block_out, block_previous, block_remove_from_graph, block_set_in,
-	block_set_length_and_media_out, block_set_length_keeping_out, block_track, track_append_block,
-	track_insert_block_after, track_insert_block_before, track_length, track_ripple_remove_block,
-	tracklist_track_at, tracklist_track_count, BlockKind, NodeRef,
+	block_gap_create, block_in, block_kind, block_length, block_next, block_out, block_previous,
+	block_range, block_set_in, block_set_length_and_media_out, block_set_range, block_track,
+	clip_media_in, clip_set_media_in, media_in_for_range, park_block, restore_block,
+	track_append_block, track_insert_block_after, track_insert_block_before, track_length,
+	track_ripple_remove_block, tracklist_track_at, tracklist_track_count, BlockKind, NodeRef,
 };
 
 use super::undogeneral::{TimelineAddTrackCommand, TrackReplaceBlockWithGapCommand};
 use super::undoripple::TrackRippleRemoveAreaCommand;
+
+/// Restore the exact original offset instead of applying an inverse speed.
+#[derive(Default)]
+struct TrimSnapshot {
+	range: TimeRange,
+	media_in: Rational,
+}
+
+impl TrimSnapshot {
+	fn trim(&mut self, block: &NodeRef, edge: MovementMode, delta: Rational) {
+		let Some(range) = block_range(block) else {
+			return;
+		};
+		self.range = range;
+		self.media_in = clip_media_in(block);
+		let (start, end) = if edge == MovementMode::TrimIn {
+			(range.in_() + delta, range.out())
+		} else {
+			(range.in_(), range.out() + delta)
+		};
+		let media = media_in_for_range(block, start, end);
+		block_set_range(block, TimeRange::new(start, end));
+		clip_set_media_in(block, media);
+	}
+
+	fn restore(&self, block: &NodeRef) {
+		block_set_range(block, self.range);
+		clip_set_media_in(block, self.media_in);
+	}
+}
 
 /// `BlockTrimCommand` — trim one block, compensating the block directly
 /// adjacent so the rest of the track is unaffected (timelineundopointer.h).
@@ -57,14 +87,15 @@ pub struct BlockTrimCommand {
 	new_length: Rational,
 	/// Trim direction (`mode_`).
 	mode: MovementMode,
+	prepared_: bool,
 	/// Whether `prepare` found the length unchanged, so `redo`/`undo` no-op
 	/// (`doing_nothing_`).
 	doing_nothing_: bool,
 	/// Signed difference `old_length - new_length`; positive when trimming
 	/// shorter (`trim_diff_`).
 	trim_diff_: Rational,
-	/// Block length before the trim (`old_length_`).
-	old_length_: Rational,
+	original: TrimSnapshot,
+	original_adjacent: TrimSnapshot,
 	/// The block to compensate (`adjacent_`).
 	adjacent_: Option<NodeRef>,
 	/// Whether the adjacent block is required for this trim (`needs_adjacent_`).
@@ -83,7 +114,7 @@ pub struct BlockTrimCommand {
 	remove_block_from_graph_: bool,
 	/// Arena entry of a created adjacent gap while it is detached from the
 	/// graph (between `undo` and the next `redo`).
-	adjacent_entry_: Option<NodeEntry>,
+	adjacent_entry_: Option<ParkedEntry>,
 }
 
 impl BlockTrimCommand {
@@ -96,9 +127,11 @@ impl BlockTrimCommand {
 			block,
 			new_length,
 			mode,
+			prepared_: false,
 			doing_nothing_: false,
 			trim_diff_: Rational::new(0, 1),
-			old_length_: Rational::new(0, 1),
+			original: TrimSnapshot::default(),
+			original_adjacent: TrimSnapshot::default(),
 			adjacent_: None,
 			needs_adjacent_: false,
 			we_created_adjacent_: false,
@@ -125,18 +158,21 @@ impl BlockTrimCommand {
 
 	/// `prepare`: compute the trim delta and whether an adjacent block is needed.
 	pub fn prepare(&mut self) {
-		// Store old length
-		self.old_length_ = block_length(&self.block);
+		if self.prepared_ {
+			return;
+		}
+		self.prepared_ = true;
+		let old_length = block_length(&self.block);
 
 		// If the length isn't changing, set a flag to do nothing
-		if self.old_length_ == self.new_length {
+		if old_length == self.new_length {
 			self.doing_nothing_ = true;
 			return;
 		}
 		self.doing_nothing_ = false;
 
 		// Positive when trimming shorter, negative when trimming longer
-		self.trim_diff_ = self.old_length_ - self.new_length;
+		self.trim_diff_ = old_length - self.new_length;
 
 		// Retrieve our adjacent block (or None if there is none)
 		self.adjacent_ = if self.mode == MovementMode::TrimIn {
@@ -187,23 +223,23 @@ impl BlockTrimCommand {
 
 	/// `redo`: apply the trim, creating/removing the adjacent block as needed.
 	pub fn redo(&mut self) {
+		self.prepare();
 		if self.doing_nothing_ {
 			return;
 		}
 
-		if self.mode == MovementMode::TrimIn {
-			// Trim-in keeps the out fixed and moves the in (media follows).
-			block_set_length_keeping_out(&self.block, self.new_length);
+		let (adjacent_edge, delta) = if self.mode == MovementMode::TrimIn {
+			(MovementMode::TrimOut, self.trim_diff_)
 		} else {
-			// Trim-out keeps the in fixed and moves the out (media untouched).
-			block_set_length_and_media_out(&self.block, self.new_length);
-		}
+			(MovementMode::TrimIn, Rational::new(0, 1) - self.trim_diff_)
+		};
+		self.original.trim(&self.block, self.mode, delta);
 
 		if self.needs_adjacent_ {
 			if self.we_created_adjacent_ {
 				// Add the adjacent and insert it
 				if let Some(gap) = &self.adjacent_ {
-					block_add_to_graph(gap, self.adjacent_entry_.take());
+					restore_block(gap, self.adjacent_entry_.take());
 					if self.mode == MovementMode::TrimIn {
 						track_insert_block_before(&self.track, gap, &self.block);
 					} else {
@@ -225,17 +261,7 @@ impl BlockTrimCommand {
 					}
 				}
 			} else if let Some(adjacent) = &self.adjacent_ {
-				let adjacent_length = block_length(adjacent) + self.trim_diff_;
-
-				if self.mode == MovementMode::TrimIn {
-					// The previous neighbour grows/shrinks at its out edge
-					// to meet the trimmed in point.
-					block_set_length_and_media_out(adjacent, adjacent_length);
-				} else {
-					// The next neighbour grows/shrinks at its in edge to
-					// meet the trimmed out point (its content end anchored).
-					block_set_length_keeping_out(adjacent, adjacent_length);
-				}
+				self.original_adjacent.trim(adjacent, adjacent_edge, delta);
 			}
 		}
 	}
@@ -254,7 +280,7 @@ impl BlockTrimCommand {
 				if let Some(gap) = &self.adjacent_ {
 					track_ripple_remove_block(&self.track, gap);
 					if self.adjacent_entry_.is_none() {
-						self.adjacent_entry_ = block_remove_from_graph(gap);
+						self.adjacent_entry_ = park_block(gap);
 					}
 				}
 			} else if let Some(adjacent) = &self.adjacent_ {
@@ -270,22 +296,11 @@ impl BlockTrimCommand {
 						track_insert_block_after(&self.track, adjacent, Some(&self.block));
 					}
 				} else {
-					let adjacent_length = block_length(adjacent) - self.trim_diff_;
-
-					if self.mode == MovementMode::TrimIn {
-						block_set_length_and_media_out(adjacent, adjacent_length);
-					} else {
-						block_set_length_keeping_out(adjacent, adjacent_length);
-					}
+					self.original_adjacent.restore(adjacent);
 				}
 			}
 		}
-
-		if self.mode == MovementMode::TrimIn {
-			block_set_length_keeping_out(&self.block, self.old_length_);
-		} else {
-			block_set_length_and_media_out(&self.block, self.old_length_);
-		}
+		self.original.restore(&self.block);
 	}
 
 	/// Wrap as an quercusundo command value.
@@ -316,6 +331,8 @@ pub struct TrackSlideCommand {
 	blocks: Vec<NodeRef>,
 	/// Signed movement (`movement_`).
 	movement: Rational,
+	original_in: TrimSnapshot,
+	original_out: TrimSnapshot,
 	/// Whether `prepare` created the in adjacent (`we_created_in_adjacent_`).
 	we_created_in_adjacent_: bool,
 	/// Whether the slide removes the in adjacent (`we_removed_in_adjacent_`).
@@ -325,7 +342,7 @@ pub struct TrackSlideCommand {
 	/// Graph-removal command for a removed in adjacent.
 	in_adjacent_remove_command_: Option<UndoCommand>,
 	/// Arena entry of a created in adjacent gap while detached from the graph.
-	in_adjacent_entry_: Option<NodeEntry>,
+	in_adjacent_entry_: Option<ParkedEntry>,
 	/// Whether `prepare` created the out adjacent (`we_created_out_adjacent_`).
 	we_created_out_adjacent_: bool,
 	/// Whether the slide removes the out adjacent (`we_removed_out_adjacent_`).
@@ -335,7 +352,7 @@ pub struct TrackSlideCommand {
 	/// Graph-removal command for a removed out adjacent.
 	out_adjacent_remove_command_: Option<UndoCommand>,
 	/// Arena entry of a created out adjacent gap while detached from the graph.
-	out_adjacent_entry_: Option<NodeEntry>,
+	out_adjacent_entry_: Option<ParkedEntry>,
 }
 
 impl TrackSlideCommand {
@@ -353,6 +370,8 @@ impl TrackSlideCommand {
 			track,
 			blocks,
 			movement,
+			original_in: TrimSnapshot::default(),
+			original_out: TrimSnapshot::default(),
 			we_created_in_adjacent_: false,
 			we_removed_in_adjacent_: false,
 			in_adjacent,
@@ -415,7 +434,7 @@ impl TrackSlideCommand {
 		if self.we_created_in_adjacent_ {
 			// We created the in adjacent, so all we have to do is insert it
 			if let Some(gap) = &self.in_adjacent {
-				block_add_to_graph(gap, self.in_adjacent_entry_.take());
+				restore_block(gap, self.in_adjacent_entry_.take());
 				// `blocks` is non-empty when the command was constructed validly
 				track_insert_block_before(&self.track, gap, &self.blocks[0]);
 			}
@@ -438,7 +457,8 @@ impl TrackSlideCommand {
 				self.we_removed_in_adjacent_ = true;
 			} else {
 				// Simply resize the adjacent
-				block_set_length_and_media_out(adjacent, block_length(adjacent) + self.movement);
+				self.original_in
+					.trim(adjacent, MovementMode::TrimOut, self.movement);
 			}
 		}
 
@@ -446,7 +466,7 @@ impl TrackSlideCommand {
 		if let Some(adjacent) = &self.out_adjacent {
 			if self.we_created_out_adjacent_ {
 				// We created the out adjacent, so we just have to insert it
-				block_add_to_graph(adjacent, self.out_adjacent_entry_.take());
+				restore_block(adjacent, self.out_adjacent_entry_.take());
 				track_insert_block_after(
 					&self.track,
 					adjacent,
@@ -471,7 +491,8 @@ impl TrackSlideCommand {
 			} else {
 				// Simply resize the adjacent: its in edge follows the last
 				// sliding block's out, so the content end stays anchored.
-				block_set_length_keeping_out(adjacent, block_length(adjacent) - self.movement);
+				self.original_out
+					.trim(adjacent, MovementMode::TrimIn, self.movement);
 			}
 		}
 	}
@@ -484,7 +505,7 @@ impl TrackSlideCommand {
 			if let Some(gap) = &self.in_adjacent {
 				track_ripple_remove_block(&self.track, gap);
 				if self.in_adjacent_entry_.is_none() {
-					self.in_adjacent_entry_ = block_remove_from_graph(gap);
+					self.in_adjacent_entry_ = park_block(gap);
 				}
 			}
 		} else if let Some(adjacent) = &self.in_adjacent {
@@ -497,8 +518,7 @@ impl TrackSlideCommand {
 				// `blocks` is non-empty when the command was constructed validly
 				track_insert_block_before(&self.track, adjacent, &self.blocks[0]);
 			} else {
-				// Simply resize the adjacent
-				block_set_length_and_media_out(adjacent, block_length(adjacent) - self.movement);
+				self.original_in.restore(adjacent);
 			}
 		}
 
@@ -507,7 +527,7 @@ impl TrackSlideCommand {
 				// We created this, so we can remove it now
 				track_ripple_remove_block(&self.track, adjacent);
 				if self.out_adjacent_entry_.is_none() {
-					self.out_adjacent_entry_ = block_remove_from_graph(adjacent);
+					self.out_adjacent_entry_ = park_block(adjacent);
 				}
 			} else if self.we_removed_out_adjacent_ {
 				if let Some(c) = self.out_adjacent_remove_command_.as_mut() {
@@ -521,8 +541,7 @@ impl TrackSlideCommand {
 					Some(self.blocks.last().expect("non-empty blocks")),
 				);
 			} else {
-				// Simply resize the adjacent (mirror of the redo).
-				block_set_length_keeping_out(adjacent, block_length(adjacent) + self.movement);
+				self.original_out.restore(adjacent);
 			}
 		}
 	}
@@ -558,7 +577,7 @@ pub struct TrackPlaceBlockCommand {
 	/// Gap inserted when the block extends past the end of the sequence (`gap_`).
 	gap_: Option<NodeRef>,
 	/// Arena entry of `gap_` while detached from the graph.
-	gap_entry_: Option<NodeEntry>,
+	gap_entry_: Option<ParkedEntry>,
 	/// Block to place (C++ `insert_`).
 	block: NodeRef,
 	/// Track-add commands created when the track index is out of range
@@ -639,7 +658,7 @@ impl TrackPlaceBlockCommand {
 					}
 				}
 				if let Some(gap) = &self.gap_ {
-					block_add_to_graph(gap, self.gap_entry_.take());
+					restore_block(gap, self.gap_entry_.take());
 					track_append_block(&track, gap);
 				}
 			}
@@ -690,7 +709,7 @@ impl TrackPlaceBlockCommand {
 		} else if let Some(gap) = &self.gap_ {
 			track_ripple_remove_block(&t, gap);
 			if self.gap_entry_.is_none() {
-				self.gap_entry_ = block_remove_from_graph(gap);
+				self.gap_entry_ = park_block(gap);
 			}
 		}
 

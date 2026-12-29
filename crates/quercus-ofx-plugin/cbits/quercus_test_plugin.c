@@ -307,6 +307,7 @@ static OfxStatus describeFilter(const void *handle, int is_gl, int temporal)
     const char *comps[] = { kOfxImageComponentRGBA, kOfxImageComponentRGB, kOfxImageComponentAlpha };
 
     propSetString(handle, kOfxPropLabel, 0, "Quercus Test Plugin");
+    propSetString(handle, kOfxImageEffectPluginPropGrouping, 0, "Quercus/测试");
     propSetStringN(handle, kOfxImageEffectPropSupportedContexts, 1,
                    &(const char *){ kOfxImageEffectContextFilter });
 
@@ -981,16 +982,33 @@ static OfxStatus actionRenderGL(OfxImageEffectHandle inst, OfxPropertySetHandle 
     double time = 0.0;
     propGetDouble(inArgs, kOfxPropTime, 0, &time);
 
-    /* Input clip: clipLoadTexture (request Float). */
+    /* Request the negotiated storage and verify the returned handle. */
     OfxImageClipHandle clip = NULL;
     OfxPropertySetHandle clipProps = NULL;
     OfxStatus st = g_imageEffectSuite->clipGetHandle(inst, "Source", &clip, &clipProps);
     if (st != kOfxStatOK)
         return st;
     OfxPropertySetHandle tex = NULL;
-    st = g_glSuite->clipLoadTexture(clip, time, kOfxBitDepthFloat, NULL, &tex);
+    char *depth = NULL;
+    if (g_propSuite->propGetString(clipProps, kOfxImageEffectPropPixelDepth, 0, &depth) || !depth)
+        return kOfxStatFailed;
+    /* Plugin pixel-store state must neither offset uploads nor leak into readback. */
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    st = g_glSuite->clipLoadTexture(clip, time, depth, NULL, &tex);
+    GLint skip = 0;
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    if (skip != 1)
+        return kOfxStatFailed;
     if (st != kOfxStatOK)
         return st;
+    char *actual = NULL;
+    if (g_propSuite->propGetString(tex, kOfxImageEffectPropPixelDepth, 0, &actual)
+            || !actual || strcmp(actual, depth)) {
+        g_glSuite->clipFreeTexture(tex);
+        return kOfxStatFailed;
+    }
     int src_index = 0;
     g_propSuite->propGetInt(tex, kOfxImageEffectPropOpenGLTextureIndex, 0, &src_index);
     if (g_messageSuite) {
@@ -1452,7 +1470,7 @@ static void record_key(const char *action, OfxPropertySetHandle inArgs)
 /* kOfxInteractActionDraw: read inArgs (viewport/pixelScale/time/
  * backgroundImage/drawContext), setColour via the Draw suite + draw a known
  * colour swatch with native GL (rectangle 10..30 canonical). Real drawing on
- * macOS; non-macOS skips GL. Returns OK. */
+ * macOS and Linux. Returns OK. */
 static OfxStatus actionInteractDraw(OfxPropertySetHandle inArgs)
 {
     double vp[2] = { 0.0, 0.0 };
@@ -1487,7 +1505,7 @@ static OfxStatus actionInteractDraw(OfxPropertySetHandle inArgs)
     }
 
     int draw_st = kOfxStatFailed;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     /* Clear to a dark background + Draw suite draws a filled rectangle
      * (canonical coordinates; the host maps them to the viewport via an
      * orthographic projection). */
@@ -1551,6 +1569,15 @@ static OfxStatus mainEntryInteract(const char *action, const void *handle,
     }
     if (strcmp(action, kOfxInteractActionPenUp) == 0) {
         record_pen("pen_up", inArgs);
+        /* Model an overlay that commits a pending edit only on release. */
+        if (marker_env("QUERCUS_TEST_PEN_COMMIT")) {
+            void *effect = NULL;
+            OfxParamHandle gain = NULL;
+            if (propGetPointer(inArgs, kOfxPropEffectInstance, 0, &effect) != kOfxStatOK ||
+                g_paramSuite->paramGetHandle((OfxParamSetHandle)effect, "gain", &gain, NULL) != kOfxStatOK)
+                return kOfxStatFailed;
+            return g_paramSuite->paramSetValue(gain, 0.375);
+        }
         return kOfxStatOK;
     }
     if (strcmp(action, kOfxInteractActionKeyDown) == 0) {
@@ -2299,7 +2326,7 @@ OfxExport int OfxGetNumberOfPlugins(void)
 {
     /* OFX 1.5 load-order check: enumeration is unavailable until the host
      * has called OfxSetHost on the binary. */
-    return g_binary_host_seen ? 19 : 0;
+    return g_binary_host_seen ? 20 : 0;
 }
 
 OfxExport OfxPlugin *OfxGetPlugin(int nth)
@@ -2335,5 +2362,6 @@ OfxExport OfxPlugin *OfxGetPlugin(int nth)
     if (nth == 16) return (OfxPlugin *)&shortfx;
     if (nth == 17) return (OfxPlugin *)&halffx;
     if (nth == 18) return (OfxPlugin *)&mixedfx;
+    if (nth == 19) return (OfxPlugin *)&reversefx;
     return NULL;
 }

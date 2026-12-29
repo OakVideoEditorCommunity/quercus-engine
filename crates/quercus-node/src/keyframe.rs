@@ -141,6 +141,14 @@ impl KeyframeTrack {
 		self.keys.is_empty()
 	}
 
+	/// Translate a sequence-local track into its parent clock. Bezier handles
+	/// are relative to their key, so only the absolute times move.
+	pub fn translate_time(&mut self, offset: Rational) {
+		for key in &mut self.keys {
+			key.time = key.time + offset;
+		}
+	}
+
 	/// Insert or replace the keyframe at `time` (keeps sort order).
 	pub fn set_key(&mut self, key: Keyframe) {
 		match self.keys.binary_search_by(|k| k.time.cmp(&key.time)) {

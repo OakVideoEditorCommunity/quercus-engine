@@ -266,6 +266,70 @@ pub trait StorageBackend: Send + Sync {
 		Err(crate::error::Error::Unsupported)
 	}
 
+	/// Delete only if the UUID and displayed name still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_delete_if_named(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Delete only if the UUID, displayed name and backed-up row revision still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_delete_at(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+		_revision: (i64, i64),
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Rename only if the UUID and displayed name still match atomically.
+	/// Backends without conditional writes must fail closed.
+	fn library_rename_if_named(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: &str,
+		_new_name: &str,
+	) -> crate::error::Result<()> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Return the row identity and nonnegative journal revision for optimistic concurrency.
+	fn library_revision(&self, _uri: &StorageUri, _uuid: &str) -> crate::error::Result<(i64, i64)> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Open a historical state only if the row identity and head revision still
+	/// match. The returned handle is owned and independent of the live row.
+	fn library_open_at(
+		&self,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: (i64, i64),
+		_seq: i64,
+	) -> crate::error::Result<crate::handle::CHandle> {
+		Err(crate::error::Error::Unsupported)
+	}
+
+	/// Save only the specified existing row at its expected revision. Never
+	/// degrade to an unconditional save for an unsupported backend.
+	fn library_save_at(
+		&self,
+		_project: &crate::nodeutil::ProjectArc,
+		_uri: &StorageUri,
+		_uuid: &str,
+		_expected: (i64, i64),
+	) -> crate::error::Result<i64> {
+		Err(crate::error::Error::Unsupported)
+	}
+
 	/// Derived statistics for the row `uuid` in the library at `uri`.
 	///
 	/// Backends that store the graph in a queryable form implement this; the

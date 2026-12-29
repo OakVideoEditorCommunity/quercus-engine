@@ -593,15 +593,15 @@ macro_rules! tf_lut {
 tf_lut!(SRGB_EOTF_LUT, srgb_eotf);
 tf_lut!(SRGB_OETF_LUT, srgb_oetf);
 tf_lut!(GAMMA22_EOTF_LUT, |v| gamma_eotf(v, 2.2));
-tf_lut!(GAMMA22_OETF_LUT, |v| gamma_oetf(v, 2.2));
+tf_lut!(GAMMA22_OETF_LUT, |v| gamma_oetf(v * v * v * v, 2.2));
 tf_lut!(GAMMA28_EOTF_LUT, |v| gamma_eotf(v, 2.8));
 tf_lut!(PQ_EOTF_LUT, pq_eotf);
-tf_lut!(PQ_OETF_LUT, pq_oetf);
+tf_lut!(PQ_OETF_LUT, |v| pq_oetf(v * v * v * v));
 tf_lut!(HLG_EOTF_LUT, hlg_eotf);
-tf_lut!(HLG_OETF_LUT, hlg_oetf);
+tf_lut!(HLG_OETF_LUT, |v| hlg_oetf(v * v * v * v));
 
 /// Evaluate a transfer function through its [0, 1] LUT (linear
-/// interpolation; max error ≈ 2e-5 — far below 10-bit quantization).
+/// interpolation). Steep output curves use a separate domain mapping.
 /// Negatives mirror like the exact functions; values above 1.0 fall back
 /// to the exact function (HDR super-whites are rare and already clamped
 /// by the output node).
@@ -617,6 +617,18 @@ fn lut_tf(lut: &[f32; LUT_N + 1], exact: fn(f32) -> f32, v: f32) -> f32 {
 		lut[i] + frac * (lut[i + 1] - lut[i])
 	};
 	sign * out
+}
+
+/// Uniform linear-light spacing collapses hundreds of dark PQ codes into
+/// the first interval. Sample the encoder at x^4 and look up the fourth
+/// root, keeping the same table size. Preserve exact out-of-range behavior.
+#[inline]
+fn shadow_lut(lut: &[f32; LUT_N + 1], exact: fn(f32) -> f32, v: f32) -> f32 {
+	if v.abs() >= 1.0 {
+		return exact(v);
+	}
+	let x = v.abs().sqrt().sqrt();
+	lut_tf(lut, exact, x).copysign(v)
 }
 
 /// Fast [`srgb_eotf`]: the linear toe is exact, the power part is LUT'd.
@@ -667,9 +679,9 @@ fn decode_transfer_fn(transfer: SourceTransfer) -> fn(f32) -> f32 {
 fn output_transfer_fn(transfer: OutputTransfer) -> fn(f32) -> f32 {
 	match transfer {
 		OutputTransfer::Srgb => srgb_oetf_fast,
-		OutputTransfer::Gamma22 => |v| lut_tf(&GAMMA22_OETF_LUT, |x| gamma_oetf(x, 2.2), v),
-		OutputTransfer::Pq => |v| lut_tf(&PQ_OETF_LUT, pq_oetf, v),
-		OutputTransfer::Hlg => |v| lut_tf(&HLG_OETF_LUT, hlg_oetf, v),
+		OutputTransfer::Gamma22 => |v| shadow_lut(&GAMMA22_OETF_LUT, |x| gamma_oetf(x, 2.2), v),
+		OutputTransfer::Pq => |v| shadow_lut(&PQ_OETF_LUT, pq_oetf, v),
+		OutputTransfer::Hlg => |v| shadow_lut(&HLG_OETF_LUT, hlg_oetf, v),
 	}
 }
 

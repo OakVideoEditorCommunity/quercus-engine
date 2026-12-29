@@ -162,3 +162,72 @@ fn timeline_text_clip_rasters_visible_glyph_pixels() {
 	let outside = ink_pixels(&render(&snapshot, snapshot_sequence, Rational::new(3, 2)));
 	assert_eq!(outside, 0, "the text clip must be absent outside its range");
 }
+
+#[test]
+fn title_motion_survives_project_reload_and_changes_rendered_pixels() {
+	if quercus_core::backend::shared_gpu_or_skip("title motion integration").is_none() {
+		return;
+	}
+	quercus_render::textengine::install();
+	let (project, sequence) = text_clip_project();
+	// Measure total red energy, its horizontal centroid and blue energy.
+	// Unlike an image hash these checks are independent of font fallback.
+	let stats = |image: Texture| {
+		let frame = image.to_frame().unwrap();
+		let mut red = 0.;
+		let mut weighted_x = 0.;
+		let mut blue = 0.;
+		for row in frame
+			.data
+			.chunks_exact(frame.linesize_bytes())
+			.take(frame.height as usize)
+		{
+			for (x, pixel) in row.chunks_exact(16).take(frame.width as usize).enumerate() {
+				let r = f32::from_le_bytes(pixel[0..4].try_into().unwrap()) as f64;
+				red += r;
+				weighted_x += x as f64 * r;
+				blue += f32::from_le_bytes(pixel[8..12].try_into().unwrap()) as f64;
+			}
+		}
+		(red, weighted_x / red.max(1.), blue)
+	};
+	let full = stats(render(&project, sequence, Rational::new(1, 4)));
+	assert!(full.0 > 20.);
+	for mode in 1..=4 {
+		let xml = {
+			let mut p = project.lock().unwrap();
+			let node = p
+				.graph
+				.node_ids()
+				.into_iter()
+				.find(|id| {
+					p.graph.get(*id).unwrap().behavior.type_id()
+						== "org.olivevideoeditor.Olive.text3"
+				})
+				.unwrap();
+			let core = &mut p.graph.get_mut(node).unwrap().core;
+			core.set_standard_value("caption_motion_in", -1, NodeValue::Combo(mode));
+			core.set_standard_value("caption_duration_in", -1, NodeValue::Float(0.75));
+			quercus_node::serializer::save(&p).unwrap()
+		};
+		let (snapshot, ids) = quercus_node::serializer::load_with_id_map(&xml).unwrap();
+		let id = ids[&sequence.identity()];
+		let partial = stats(render(&snapshot, id, Rational::new(1, 4)));
+		match mode {
+			1 => assert!(
+				(partial.0 / full.0 - 1. / 3.).abs() < 0.02,
+				"fade {partial:?}"
+			),
+			2 => assert!(partial.1 > full.1 + 10., "slide {partial:?}"),
+			3 => assert!(partial.0 > 0. && partial.0 < full.0, "reveal {partial:?}"),
+			_ => assert!(partial.2 < full.2, "highlight {partial:?}"),
+		}
+		let held = stats(render(&snapshot, id, Rational::new(7, 8)));
+		assert!(
+			(held.0 - full.0).abs() < 0.01
+				&& (held.1 - full.1).abs() < 0.01
+				&& (held.2 - full.2).abs() < 0.01,
+			"held mode {mode}: held={held:?}, full={full:?}, partial={partial:?}"
+		);
+	}
+}

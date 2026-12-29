@@ -476,9 +476,9 @@ fn all_semantic_operations_use_native_abi() {
 		},
 	);
 	ok(
-		&f.session,
+		&roll_fixture.session,
 		EditCommand::RollClipEdgeTo {
-			clip: f.first,
+			clip: roll_fixture.first,
 			at_in: false,
 			frame_ts: 12,
 		},

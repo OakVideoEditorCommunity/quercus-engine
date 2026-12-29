@@ -43,7 +43,7 @@
 //! shader plus VAO/VBO for real rendering: an orthographic projection maps
 //! canonical coordinates to NDC (canonical width = viewport / pixelScale),
 //! and non-opaque colours are composited "over" (as the ofxDrawSuite.h
-//! setColour docs require). Non-macOS has no GL bridge -> kOfxStatFailed.
+//! setColour docs require). Linux uses the same shaders through the EGL bridge.
 //!
 //! ## drawText
 //!
@@ -424,8 +424,7 @@ unsafe extern "C" fn set_line_stipple(ctx: *mut c_void, pattern: c_int) -> c_int
 /// primitive as ofxDrawSuite.h specifies: LINES must be even and >= 2,
 /// LINE_STRIP/LINE_LOOP >= 2, RECTANGLE/ELLIPSE exactly 2, POLYGON >= 3.
 /// After validation the points are copied out (so no pointer into the
-/// plugin's buffer is held) and handed to [`gl_imp::render`] to draw; on
-/// non-macOS that path always fails.
+/// plugin's buffer is held) and handed to [`gl_imp::render`] to draw.
 ///
 /// Return codes: success -> [`status::OK`]; primitive out of range,
 /// `count < 0`, `count > 0` with a null `points`, or an invalid point count ->
@@ -467,7 +466,7 @@ unsafe extern "C" fn draw(
 		let pts: Vec<OfxPointD> = (0..count as usize)
 			.map(|i| unsafe { *points.add(i) })
 			.collect();
-		// Real GL rendering (macOS 3.2 core; non-macOS stub → Failed).
+		// The context is held for the complete draw action.
 		gl_imp::render(c, prim, &pts)
 	})
 }
@@ -536,7 +535,7 @@ mod tests;
 
 // ---- GL drawing implementation (platform dispatch) ----------------------
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod gl_imp {
 	use super::primitive;
 	use super::{DrawContext, OfxPointD};
@@ -565,11 +564,41 @@ mod gl_imp {
 	const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 	const GL_NO_ERROR: u32 = 0;
 
-	// # Safety: all are OpenGL.framework exported functions; for parameter
-	// semantics see each function's comment. Precondition: GL context current
-	// (the host draw action has acquired it).
-	#[link(name = "OpenGL", kind = "framework")]
-	unsafe extern "C" {
+	// Load only when the plugin actually draws. Headless consumers must not
+	// acquire a link-time dependency on libGL.
+	macro_rules! gl_api {
+		($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $result:ty)?;)+) => {
+			#[allow(non_snake_case)]
+			struct Gl {
+				_library: libloading::Library,
+				$($name: unsafe extern "C" fn($($ty),*) $(-> $result)?,)+
+			}
+
+			fn api() -> Result<&'static Gl, i32> {
+				static GL: sync::OnceLock<Option<Gl>> = sync::OnceLock::new();
+				GL.get_or_init(|| {
+					#[cfg(target_os = "macos")]
+					let name = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
+					#[cfg(target_os = "linux")]
+					let name = "libGL.so.1";
+					// SAFETY: the declarations below follow desktop GL 3.2.
+					// The library remains live alongside the resolved entry points.
+					unsafe {
+						let lib = libloading::Library::new(name);
+						#[cfg(target_os = "linux")]
+						let lib = lib.or_else(|_| libloading::Library::new("libGL.so"));
+						let lib = lib.ok()?;
+						Some(Gl {
+							$($name: *lib.get(concat!(stringify!($name), "\0").as_bytes()).ok()?,)+
+							_library: lib,
+						})
+					}
+				}).as_ref().ok_or(status::FAILED)
+			}
+		}
+	}
+
+	gl_api! {
 		fn glGenVertexArrays(n: i32, arrays: *mut u32);
 		fn glBindVertexArray(array: u32);
 		fn glGenBuffers(n: i32, buffers: *mut u32);
@@ -601,8 +630,73 @@ mod gl_imp {
 		fn glDrawArrays(mode: u32, first: i32, count: i32);
 		fn glLineWidth(width: f32);
 		fn glEnable(cap: u32);
-		fn glBlendFunc(sfactor: u32, dfactor: u32);
+		fn glDisable(cap: u32);
+		fn glBlendFuncSeparate(src: u32, dst: u32, src_alpha: u32, dst_alpha: u32);
+		fn glBlendEquationSeparate(rgb: u32, alpha: u32);
+		fn glGetIntegerv(key: u32, out: *mut i32);
+		fn glGetFloatv(key: u32, out: *mut f32);
+		fn glIsEnabled(key: u32) -> u8;
 		fn glGetError() -> u32;
+	}
+
+	// Plugins may interleave native GL with DrawSuite calls. Preserve the
+	// caller's state even on first-use resource creation and early errors.
+	struct State {
+		gl: &'static Gl,
+		program: u32,
+		vao: u32,
+		buffer: u32,
+		blend: bool,
+		factors: [u32; 4],
+		equations: [u32; 2],
+		width: f32,
+	}
+
+	impl State {
+		fn capture(gl: &'static Gl) -> Self {
+			// SAFETY: all queried enums return one scalar in the current context.
+			unsafe {
+				let get = |key| {
+					let mut v = 0;
+					(gl.glGetIntegerv)(key, &mut v);
+					v as u32
+				};
+				let mut width = 0.;
+				(gl.glGetFloatv)(0x0B21, &mut width); // GL_LINE_WIDTH
+				Self {
+					gl,
+					width,
+					program: get(0x8B8D), // GL_CURRENT_PROGRAM
+					vao: get(0x85B5),     // GL_VERTEX_ARRAY_BINDING
+					buffer: get(0x8894),  // GL_ARRAY_BUFFER_BINDING
+					blend: (gl.glIsEnabled)(GL_BLEND) != 0,
+					// Source/destination factors for RGB, then alpha.
+					factors: [get(0x80C9), get(0x80C8), get(0x80CB), get(0x80CA)],
+					equations: [get(0x8009), get(0x883D)],
+				}
+			}
+		}
+	}
+
+	impl Drop for State {
+		fn drop(&mut self) {
+			let gl = self.gl;
+			let [src, dst, sa, da] = self.factors;
+			// SAFETY: the same context stays current throughout render.
+			unsafe {
+				(gl.glBindVertexArray)(self.vao);
+				(gl.glBindBuffer)(GL_ARRAY_BUFFER, self.buffer);
+				(gl.glUseProgram)(self.program);
+				(gl.glLineWidth)(self.width);
+				(gl.glBlendEquationSeparate)(self.equations[0], self.equations[1]);
+				(gl.glBlendFuncSeparate)(src, dst, sa, da);
+				if self.blend {
+					(gl.glEnable)(GL_BLEND);
+				} else {
+					(gl.glDisable)(GL_BLEND);
+				}
+			}
+		}
 	}
 
 	/// Vertex shader (canonical coordinates + colour uniform; projection maps
@@ -638,21 +732,22 @@ mod gl_imp {
 	fn compile_shader(kind: u32, src: &[u8]) -> Result<u32, i32> {
 		// SAFETY: glCreateShader/glShaderSource/glCompileShader are all valid
 		// calls on the current context; src is a NUL-terminated string (b"...\0").
-		let sh = unsafe { glCreateShader(kind) };
+		let gl = api()?;
+		let sh = unsafe { (gl.glCreateShader)(kind) };
 		if sh == 0 {
 			return Err(status::FAILED);
 		}
 		unsafe {
 			let ptr = src.as_ptr() as *const i8;
-			glShaderSource(sh, 1, &ptr, ptr::null());
-			glCompileShader(sh);
+			(gl.glShaderSource)(sh, 1, &ptr, ptr::null());
+			(gl.glCompileShader)(sh);
 		}
 		let mut ok: i32 = 0;
 		// SAFETY: glGetShaderiv writes ok.
-		unsafe { glGetShaderiv(sh, GL_COMPILE_STATUS, &mut ok) };
+		unsafe { (gl.glGetShaderiv)(sh, GL_COMPILE_STATUS, &mut ok) };
 		if ok == GL_FALSE {
 			// SAFETY: sh is the product of this function's glCreateShader.
-			unsafe { glDeleteShader(sh) };
+			unsafe { (gl.glDeleteShader)(sh) };
 			return Err(status::FAILED);
 		}
 		Ok(sh)
@@ -675,6 +770,7 @@ mod gl_imp {
 	/// current, and this is the only place in the process that uses these GL
 	/// objects.
 	fn resources() -> Result<(u32, u32, u32), i32> {
+		let gl = api()?;
 		static RES: sync::OnceLock<Result<(u32, u32, u32), i32>> = sync::OnceLock::new();
 		*RES.get_or_init(|| {
 			let vs = match compile_shader(GL_VERTEX_SHADER, VERT_SRC) {
@@ -685,31 +781,31 @@ mod gl_imp {
 				Ok(s) => s,
 				Err(e) => {
 					// SAFETY: vs is a shader this closure compiled successfully.
-					unsafe { glDeleteShader(vs) };
+					unsafe { (gl.glDeleteShader)(vs) };
 					return Err(e);
 				}
 			};
-			let prog = unsafe { glCreateProgram() };
+			let prog = unsafe { (gl.glCreateProgram)() };
 			if prog == 0 {
 				// SAFETY: vs/fs are both valid.
 				unsafe {
-					glDeleteShader(vs);
-					glDeleteShader(fs);
+					(gl.glDeleteShader)(vs);
+					(gl.glDeleteShader)(fs);
 				}
 				return Err(status::FAILED);
 			}
 			unsafe {
-				glAttachShader(prog, vs);
-				glAttachShader(prog, fs);
-				glLinkProgram(prog);
+				(gl.glAttachShader)(prog, vs);
+				(gl.glAttachShader)(prog, fs);
+				(gl.glLinkProgram)(prog);
 			}
 			let mut ok: i32 = 0;
 			// SAFETY: glGetProgramiv writes ok.
-			unsafe { glGetProgramiv(prog, GL_LINK_STATUS, &mut ok) };
+			unsafe { (gl.glGetProgramiv)(prog, GL_LINK_STATUS, &mut ok) };
 			// Shader objects can be deleted after linking (the program keeps the executable).
 			unsafe {
-				glDeleteShader(vs);
-				glDeleteShader(fs);
+				(gl.glDeleteShader)(vs);
+				(gl.glDeleteShader)(fs);
 			}
 			if ok == GL_FALSE {
 				return Err(status::FAILED);
@@ -718,10 +814,10 @@ mod gl_imp {
 			let mut vao: u32 = 0;
 			let mut vbo: u32 = 0;
 			unsafe {
-				glGenVertexArrays(1, &mut vao);
-				glBindVertexArray(vao);
-				glGenBuffers(1, &mut vbo);
-				glBindBuffer(GL_ARRAY_BUFFER, vbo);
+				(gl.glGenVertexArrays)(1, &mut vao);
+				(gl.glBindVertexArray)(vao);
+				(gl.glGenBuffers)(1, &mut vbo);
+				(gl.glBindBuffer)(GL_ARRAY_BUFFER, vbo);
 			}
 			Ok((prog, vao, vbo))
 		})
@@ -867,49 +963,53 @@ mod gl_imp {
 		if !gl_bridge::is_current() {
 			return Err(status::FAILED);
 		}
+		let gl = api()?;
+		let state = State::capture(gl);
 		let (prog, vao, vbo) = resources().map_err(|_| status::FAILED)?;
 		let (mode, verts) = vertices(prim, pts);
 		if verts.is_empty() {
 			return Err(status::ERR_VALUE);
 		}
-		// Compositing: non-opaque colours use "over" (ofxDrawSuite.h setColour docs).
-		if ctx.colour[3] < 1.0 {
-			// SAFETY: enables blending and sets the factors (context current).
-			unsafe {
-				glEnable(GL_BLEND);
-				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-			}
-		}
-		// SAFETY: every GL call below requires the context current (the host
-		// guarantees it); object names come from resources() (this process is the
-		// only GL user).
+		// SAFETY: the context is current, and the GL objects belong to it.
 		unsafe {
-			glUseProgram(prog);
-			glBindVertexArray(vao);
-			glBindBuffer(GL_ARRAY_BUFFER, vbo);
-			glBufferData(
+			if ctx.colour[3] < 1.0 {
+				(gl.glEnable)(GL_BLEND);
+				(gl.glBlendEquationSeparate)(0x8006, 0x8006); // GL_FUNC_ADD
+				(gl.glBlendFuncSeparate)(
+					GL_SRC_ALPHA,
+					GL_ONE_MINUS_SRC_ALPHA,
+					1,
+					GL_ONE_MINUS_SRC_ALPHA,
+				);
+			} else {
+				(gl.glDisable)(GL_BLEND);
+			}
+			(gl.glUseProgram)(prog);
+			(gl.glBindVertexArray)(vao);
+			(gl.glBindBuffer)(GL_ARRAY_BUFFER, vbo);
+			(gl.glBufferData)(
 				GL_ARRAY_BUFFER,
 				(verts.len() * 4) as isize,
 				verts.as_ptr() as *const c_void,
 				GL_STATIC_DRAW,
 			);
 
-			let a_pos = glGetAttribLocation(prog, b"a_pos\0".as_ptr() as *const i8);
+			let a_pos = (gl.glGetAttribLocation)(prog, b"a_pos\0".as_ptr() as *const i8);
 			if a_pos < 0 {
 				return Err(status::FAILED);
 			}
-			glVertexAttribPointer(a_pos as u32, 2, GL_FLOAT, 0, 0, ptr::null());
-			glEnableVertexAttribArray(a_pos as u32);
+			(gl.glVertexAttribPointer)(a_pos as u32, 2, GL_FLOAT, 0, 0, ptr::null());
+			(gl.glEnableVertexAttribArray)(a_pos as u32);
 
-			let u_proj = glGetUniformLocation(prog, b"u_proj\0".as_ptr() as *const i8);
-			let u_col = glGetUniformLocation(prog, b"u_col\0".as_ptr() as *const i8);
+			let u_proj = (gl.glGetUniformLocation)(prog, b"u_proj\0".as_ptr() as *const i8);
+			let u_col = (gl.glGetUniformLocation)(prog, b"u_col\0".as_ptr() as *const i8);
 			let cw = ctx.viewport.0 / ctx.pixel_scale.0.max(1e-6);
 			let ch = ctx.viewport.1 / ctx.pixel_scale.1.max(1e-6);
 			let mut m = ortho(cw, ch);
 			m[12] -= ctx.origin.0 as f32 * m[0];
 			m[13] -= ctx.origin.1 as f32 * m[5];
-			glUniformMatrix4fv(u_proj, 1, 0, m.as_ptr());
-			glUniform4f(
+			(gl.glUniformMatrix4fv)(u_proj, 1, 0, m.as_ptr());
+			(gl.glUniform4f)(
 				u_col,
 				ctx.colour[0],
 				ctx.colour[1],
@@ -918,16 +1018,12 @@ mod gl_imp {
 			);
 
 			if ctx.line_width > 0.0 {
-				glLineWidth(ctx.line_width);
+				(gl.glLineWidth)(ctx.line_width);
 			}
-			glDrawArrays(mode, 0, (verts.len() / 2) as i32);
-
-			// Unbind (objects are kept for reuse).
-			glBindVertexArray(0);
-			glBindBuffer(GL_ARRAY_BUFFER, 0);
-			glUseProgram(0);
+			(gl.glDrawArrays)(mode, 0, (verts.len() / 2) as i32);
 		}
-		let err = unsafe { glGetError() };
+		drop(state);
+		let err = unsafe { (gl.glGetError)() };
 		if err != GL_NO_ERROR {
 			return Err(status::FAILED);
 		}
@@ -935,22 +1031,12 @@ mod gl_imp {
 	}
 }
 
-/// Non-macOS: the Draw suite's GL drawing stub (no GL bridge -> Failed).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod gl_imp {
 	use super::{DrawContext, OfxPointD};
 	use crate::suites::status;
 
-	/// GL drawing stub for non-macOS platforms: always [`status::FAILED`],
-	/// producing no drawing at all.
-	///
-	/// This host only has the macOS CGL 3.2 core context bridge
-	/// ([`crate::gl_bridge`]); other platforms have no usable GL context, so
-	/// here it faithfully returns a generic failure per OFX semantics (the
-	/// "failure" returns in the ofxDrawSuite.h functions) instead of
-	/// pretending to draw anything. All arguments are ignored - `_pts` is not
-	/// validated because the caller (`draw`) already checked primitive/point
-	/// validity before entering.
+	/// Primitive rendering requires a supported desktop GL dispatch table.
 	pub fn render(_ctx: &DrawContext, _prim: i32, _pts: &[OfxPointD]) -> Result<(), i32> {
 		Err(status::FAILED)
 	}

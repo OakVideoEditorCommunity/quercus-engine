@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::id::NodeId;
 use crate::node::{NodeBehavior, NodeCore};
-use crate::nodes::plugin::PluginInstanceHandle;
+use crate::nodes::plugin::{PluginInstanceHandle, PluginNode};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// One arena slot.
@@ -63,6 +63,9 @@ pub struct Edge {
 
 /// The node graph. Nodes are owned here, exclusively.
 pub struct Graph {
+	// Shared by frozen render snapshots, never read through the live project lock.
+	compositions: Option<std::sync::Arc<str>>,
+	render_epoch: OnceLock<u64>,
 	entries: Vec<NodeEntry>,
 	free_list: Vec<u32>,
 	// Undoable removals need the original identity until their commands expire.
@@ -108,9 +111,31 @@ pub fn register_node_lifecycle(callback: Arc<LifecycleCallback>) {
 }
 
 impl Graph {
+	/// The host composition document associated with this exact graph revision.
+	pub fn compositions(&self) -> Option<&str> {
+		self.compositions.as_deref()
+	}
+
+	/// Refresh derived render state after load, edit, undo or redo.
+	pub fn set_compositions(&mut self, data: Option<&str>) {
+		self.compositions = data.map(Into::into);
+		self.render_epoch.take();
+	}
+
+
+	/// Identity of this immutable graph state. A project can be reopened at the
+	/// same address with identical node IDs. Never use either as a cache key alone.
+	pub fn render_epoch(&self) -> u64 {
+		use std::sync::atomic::{AtomicU64, Ordering};
+		static NEXT: AtomicU64 = AtomicU64::new(1);
+		*self.render_epoch.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+
 	/// Empty graph.
 	pub fn new() -> Self {
 		Graph {
+			render_epoch: OnceLock::new(),
+			compositions: None,
 			entries: Vec::new(),
 			free_list: Vec::new(),
 			reserved: Vec::new(),
@@ -124,7 +149,68 @@ impl Graph {
 		self.owner = Some(owner);
 	}
 
+	/// Populate a fresh render graph without compacting the source arena.
+	/// Undo reservations belong to the original editor only.
+	pub(crate) fn snapshot_from(&mut self, source: &Self) -> crate::error::Result<()> {
+		debug_assert!(self.entries.is_empty());
+		self.entries.reserve(source.entries.len());
+		for (index, entry) in source.entries.iter().enumerate() {
+			let (core, behavior) = if entry.vacant {
+				self.free_list.push(index as u32);
+				(
+					NodeCore::empty(),
+					Box::new(crate::nodes::EmptyBehavior) as Box<dyn NodeBehavior>,
+				)
+			} else {
+				let core = entry.core.clone();
+				let behavior = entry
+					.behavior
+					.duplicate(&core)
+					.or_else(|| {
+						// Non-duplicable endpoints can be reconstructed. Never substitute
+						// a fresh instance for a plugin with private state.
+						if entry
+							.behavior
+							.as_any()
+							.is_some_and(|b| b.is::<PluginNode>())
+						{
+							return None;
+						}
+						crate::factory::Factory::global()
+							.create_any(entry.behavior.type_id())
+							.map(|(_, behavior)| behavior)
+					})
+					.ok_or_else(|| {
+						crate::error::Error::Failed(format!(
+							"cannot snapshot {}",
+							entry.behavior.type_id()
+						))
+					})?;
+				(core, behavior)
+			};
+			self.entries.push(NodeEntry {
+				core,
+				behavior,
+				generation: entry.generation,
+				vacant: entry.vacant,
+			});
+		}
+		self.compositions.clone_from(&source.compositions);
+		self.render_epoch = OnceLock::from(source.render_epoch());
+		self.edges.clone_from(&source.edges);
+		self.input_names.clone_from(&source.input_names);
+		for id in self.node_ids() {
+			self.notify_lifecycle(
+				NodeLifecycleKind::Added,
+				id,
+				self.get(id).and_then(plugin_instance),
+			);
+		}
+		Ok(())
+	}
+
 	pub(crate) fn reset(&mut self) -> Vec<NodeEntry> {
+		self.render_epoch.take();
 		let mut removed = Vec::new();
 		for id in self.node_ids() {
 			if let Some(entry) = self.take_node(id) {
@@ -175,6 +261,7 @@ impl Graph {
 	/// ways in: [`Graph::add_entry`] (identity-preserving re-insertion after
 	/// [`Graph::take_node`]) and [`Graph::ensure_endpoints`].
 	pub fn add_node(&mut self, core: NodeCore, behavior: Box<dyn NodeBehavior>) -> NodeId {
+		self.render_epoch.take();
 		let (index, generation) = match self.next_vacancy() {
 			Some(i) => {
 				// Reuse the slot with a fresh generation (the slot's
@@ -214,6 +301,7 @@ impl Graph {
 	/// the project node-transfer paths so a node's stable identity
 	/// survives a move.
 	pub fn add_entry(&mut self, entry: NodeEntry, id: NodeId) -> NodeId {
+		self.render_epoch.take();
 		let index = id.index();
 		if (index as usize) < self.entries.len() && self.entries[index as usize].vacant {
 			// Original slot free: reuse (index, generation) unchanged. The
@@ -266,6 +354,7 @@ impl Graph {
 	/// stale id. Unlike [`Graph::remove_node`] the entry is preserved for
 	/// re-insertion elsewhere (project detach/attach moves).
 	pub fn take_node(&mut self, id: NodeId) -> Option<NodeEntry> {
+		self.render_epoch.take();
 		if !self.is_valid(id) {
 			return None;
 		}
@@ -331,6 +420,7 @@ impl Graph {
 	/// or removing nodes/edges) need the whole `&mut Graph` and cannot run
 	/// while the returned borrow is alive.
 	pub fn get_mut(&mut self, id: NodeId) -> Option<&mut NodeEntry> {
+		self.render_epoch.take();
 		if !self.is_valid(id) {
 			return None;
 		}
@@ -479,6 +569,7 @@ impl Graph {
 	/// reject at connect time.
 	#[cfg(test)]
 	pub(crate) fn force_connect(&mut self, from: NodeId, to: NodeId, input: &str, element: i32) {
+		self.render_epoch.take();
 		let key = self.intern_input(input);
 		self.edges.insert(Edge {
 			from,
@@ -503,6 +594,7 @@ impl Graph {
 		input: &str,
 		element: i32,
 	) -> crate::error::Result<()> {
+		self.render_epoch.take();
 		use crate::error::Error;
 		if !self.is_valid(from) || !self.is_valid(to) {
 			return Err(Error::NotFound);
@@ -560,6 +652,7 @@ impl Graph {
 	/// input and learn the source, or [`Graph::connected_output`] to query
 	/// first.
 	pub fn disconnect(&mut self, from: NodeId, to: NodeId, input: &str, element: i32) {
+		self.render_epoch.take();
 		let key = self.input_key(input);
 		let edge = Edge {
 			from,
@@ -780,6 +873,7 @@ impl Graph {
 	/// behind by a delete-then-undo) is repaired: only the missing
 	/// direction is added.
 	pub fn link(&mut self, a: NodeId, b: NodeId) -> bool {
+		self.render_epoch.take();
 		if a == b || !self.is_valid(a) || !self.is_valid(b) {
 			return false;
 		}
@@ -817,6 +911,7 @@ impl Graph {
 	/// both sides. A one-way link left by a delete-then-undo is cleared on the
 	/// side that has it. Counterpart of [`Graph::link`].
 	pub fn unlink(&mut self, a: NodeId, b: NodeId) -> bool {
+		self.render_epoch.take();
 		if !self.are_linked(a, b) {
 			return false;
 		}

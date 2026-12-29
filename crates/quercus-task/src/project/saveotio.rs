@@ -74,7 +74,10 @@ impl SaveOTIOTask {
 		// Direct video-params value type (single-lib unification); absent
 		// params leave rate at 0.0 → the documented `None` path.
 		let (num, den) = nodeops::sequence_video_params(project, sequence, 0)
-			.map(|vp| vp.frame_rate)
+			.map(|vp| {
+				otio_timeline.set_canvas(vp.width, vp.height);
+				vp.frame_rate
+			})
 			.unwrap_or((0, 1));
 		let mut rate = 0.0f64;
 		if den != 0 {
@@ -84,6 +87,7 @@ impl SaveOTIOTask {
 			return None;
 		}
 
+		otio_timeline.global_start_time = Some(RationalTime::new(0.0, rate));
 		let video_list = nodeops::sequence_track_list(project, sequence, TrackType::Video);
 		let audio_list = nodeops::sequence_track_list(project, sequence, TrackType::Audio);
 
@@ -173,6 +177,7 @@ impl SaveOTIOTask {
 
 		let block_count = nodeops::track_block_count(project, track);
 
+		let mut cursor = Rational::new(0, 1);
 		for i in 0..block_count {
 			let Some(block) = nodeops::track_block_at(project, track, i) else {
 				continue;
@@ -180,12 +185,29 @@ impl SaveOTIOTask {
 
 			let kind = nodeops::block_kind(project, block);
 
+			if !matches!(kind, nodeops::BlockKind::Transition) {
+				let start = block_in_of(project, block);
+				if start > cursor {
+					otio_track.append_child(Composable::Gap(Gap::new(
+						TimeRange::new(
+							RationalTime::new(0.0, sequence_rate),
+							RationalTime::from_rational(start - cursor, sequence_rate),
+						),
+						"",
+					)));
+				}
+				cursor = start.max(cursor) + block_length_of(project, block);
+			}
+
 			let otio_block: Option<Composable> = match kind {
 				nodeops::BlockKind::Clip => {
 					let mut otio_clip = Clip::new(nodeops::node_label(project, block));
 
 					otio_clip.source_range = Some(TimeRange::new(
-						RationalTime::from_rational(block_in_of(project, block), sequence_rate),
+						RationalTime::from_rational(
+							nodeops::block_media_in(project, block),
+							sequence_rate,
+						),
 						RationalTime::from_rational(block_length_of(project, block), sequence_rate),
 					));
 

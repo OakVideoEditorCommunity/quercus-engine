@@ -30,9 +30,9 @@
 //! noted at each site.
 
 use crate::undocommon;
+use crate::util::ParkedEntry;
 use quercus_core::Rational;
 use quercus_core::TimeRange;
-use quercus_node::graph::NodeEntry;
 use quercus_node::id::NodeId;
 use quercus_node::track;
 use quercus_undo::undocommand::UndoCommand;
@@ -76,9 +76,10 @@ pub struct BlockSplitCommand {
 	copied_edges: Vec<(NodeId, NodeId, String, i32)>,
 	/// Detached arena entries for [`Self::copied`] (index-parallel), owned
 	/// by this command between `undo` and the next `redo`.
-	detached: Vec<Option<NodeEntry>>,
+	detached: Vec<Option<ParkedEntry>>,
 	/// Length of `block` before the split, restored on `undo`.
 	old_length: Rational,
+	old_media: Rational,
 }
 
 impl BlockSplitCommand {
@@ -94,6 +95,7 @@ impl BlockSplitCommand {
 			copied_edges: Vec::new(),
 			detached: Vec::new(),
 			old_length: Rational::new(0, 1),
+			old_media: Rational::new(0, 1),
 		}
 	}
 
@@ -160,7 +162,7 @@ impl BlockSplitCommand {
 			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		for (i, id) in self.copied.iter().enumerate() {
 			if let Some(entry) = self.detached[i].take() {
-				p.graph.add_entry(entry, *id);
+				entry.restore(&mut p.graph, *id);
 			}
 		}
 		for (from, to, input, element) in &self.copied_edges {
@@ -178,7 +180,7 @@ impl BlockSplitCommand {
 			.unwrap_or_else(|poisoned| poisoned.into_inner());
 		for (i, id) in self.copied.iter().enumerate() {
 			if self.detached[i].is_none() {
-				self.detached[i] = p.graph.take_node(*id);
+				self.detached[i] = ParkedEntry::take(&mut p.graph, *id);
 			}
 		}
 	}
@@ -212,7 +214,9 @@ impl BlockSplitCommand {
 		let second_half_length = block_out - self.point;
 		// The second half continues the media exactly where the first half
 		// stops (C++ `ClipBlock::set_length_and_media_in` on the copy).
-		let media_in = clip_media_in(&self.block);
+		self.old_media = clip_media_in(&self.block);
+		let left = crate::util::media_in_for_range(&self.block, block_in, self.point);
+		let right = crate::util::media_in_for_range(&self.block, self.point, block_out);
 
 		if let Some(new_block) = &self.new_block {
 			// First half: the original's in point stays and its out lands on
@@ -225,7 +229,8 @@ impl BlockSplitCommand {
 				new_block,
 				TimeRange::new(self.point, self.point + second_half_length),
 			);
-			clip_set_media_in(new_block, media_in + first_half_length);
+			clip_set_media_in(&self.block, left);
+			clip_set_media_in(new_block, right);
 
 			if let Some(track) = block_track(&self.block) {
 				track_insert_block_after(&track, new_block, Some(&self.block));
@@ -244,8 +249,9 @@ impl BlockSplitCommand {
 		if let Some(track) = block_track(&self.block) {
 			// The redo shrank the original from its out point (it became the
 			// first half, in-anchored), so the restore grows it at the out
-			// again; the media window was never touched.
+			// again and restores the original reverse playback anchor.
 			block_set_length_and_media_out(&self.block, self.old_length);
+			clip_set_media_in(&self.block, self.old_media);
 			if let Some(new_block) = &self.new_block {
 				track_ripple_remove_block(&track, new_block);
 			}
@@ -304,7 +310,7 @@ pub struct BlockSplitPreservingLinksCommand {
 }
 
 impl BlockSplitPreservingLinksCommand {
-	/// Construct from blocks + times (one per block).
+	/// Construct from blocks and the timeline times at which to split them.
 	///
 	/// New signature (single-lib): `pub fn new(blocks: Vec<NodeRef>, times: Vec<Rational>) -> BlockSplitPreservingLinksCommand`
 	pub fn new(blocks: Vec<NodeRef>, times: Vec<Rational>) -> Self {
@@ -329,11 +335,22 @@ impl BlockSplitPreservingLinksCommand {
 			// panic across the FFI boundary, so it is not replicated.
 
 			for j in 0..n_blocks {
-				let b_in = block_in(&self.blocks[j]);
-				let b_out = block_out(&self.blocks[j]);
+				let mut target = None;
+				let original = &self.blocks[j];
+				if block_in(original) < time && block_out(original) > time {
+					target = Some(original.clone());
+				}
+				for row in self.splits.iter().take(i) {
+					if let Some(candidate) = &row[j] {
+						if block_in(candidate) < time && block_out(candidate) > time {
+							target = Some(candidate.clone());
+							break;
+						}
+					}
+				}
 
-				if b_in < time && b_out > time {
-					let mut split = BlockSplitCommand::new(self.blocks[j].clone(), time);
+				if let Some(target) = target {
+					let mut split = BlockSplitCommand::new(target, time);
 					split.prepare();
 					split.redo();
 					self.splits[i][j] = split.new_block();
@@ -342,6 +359,14 @@ impl BlockSplitPreservingLinksCommand {
 			}
 		}
 
+		self.link_halves();
+	}
+
+	// Graph detachment clears reciprocal links. Restore them only after
+	// every split has reattached both sides of each linked pair.
+	fn link_halves(&self) {
+		let n_blocks = self.blocks.len();
+		let n_times = self.times.len();
 		// Link preservation (C++ `quercusnode_block_are_linked` +
 		// link commands between the halves): every pair of originally
 		// linked blocks that was split at the same time has its new
@@ -381,6 +406,7 @@ impl BlockSplitPreservingLinksCommand {
 		for c in self.commands.iter_mut() {
 			c.redo();
 		}
+		self.link_halves();
 	}
 
 	/// `undo`: undo every child command in reverse.

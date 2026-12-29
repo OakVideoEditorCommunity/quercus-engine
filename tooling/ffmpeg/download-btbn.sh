@@ -3,8 +3,8 @@ set -euo pipefail
 
 target="${1:-linux64}"
 prefix="${2:-$PWD/.cache/ffmpeg}"
-asset="ffmpeg-n8.1-latest-${target}-gpl-shared-8.1.tar.xz"
-base="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+asset="ffmpeg-n8.1.4-45-gf8dfad3613-${target}-gpl-shared-8.1.tar.xz"
+base="https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

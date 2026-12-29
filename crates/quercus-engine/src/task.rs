@@ -220,6 +220,7 @@ fn spawn_task(
 		// also lets the preview window withdraw frames before the pool
 		// reaches them.
 		if worker_entry.cancel.is_cancelled() {
+			drop(task);
 			let _done = worker_entry
 				.done_mutex
 				.lock()
@@ -231,6 +232,7 @@ fn spawn_task(
 			return;
 		}
 		let result = task.start();
+		drop(task);
 		let state = match &result {
 			Ok(()) => QUERCUS_TASK_SUCCEEDED,
 			Err(error::Error::Cancelled) => QUERCUS_TASK_CANCELLED,
@@ -524,6 +526,7 @@ impl TaskBehavior for ThumbnailRenderBehavior {
 }
 
 struct WaveformExtractBehavior {
+	max_seconds: Option<u32>,
 	filename: String,
 	stream_index: i32,
 	samples_per_point: i32,
@@ -535,15 +538,17 @@ impl TaskBehavior for WaveformExtractBehavior {
 		if task.is_cancelled() {
 			return Err(error::Error::Cancelled);
 		}
-		let waveform = audio_analysis::extract_waveform(
+		let waveform = audio_analysis::extract_prefix(
 			&self.filename,
 			self.stream_index,
 			self.samples_per_point,
-		)
-		.map_err(error::Error::Failed)?;
+			self.max_seconds,
+			|| task.is_cancelled(),
+		);
 		if task.is_cancelled() {
 			return Err(error::Error::Cancelled);
 		}
+		let waveform = waveform.map_err(error::Error::Failed)?;
 		*self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(waveform);
 		Ok(())
 	}
@@ -552,6 +557,7 @@ impl TaskBehavior for WaveformExtractBehavior {
 /// Starts full audio-stream peak extraction on an engine worker.
 /// Returns 0 for arguments that are known to be invalid before submission.
 pub(crate) fn spawn_waveform_extract(
+	max_seconds: Option<u32>,
 	filename: &str,
 	stream_index: i32,
 	samples_per_point: i32,
@@ -561,6 +567,7 @@ pub(crate) fn spawn_waveform_extract(
 	}
 	let slot = Arc::new(Mutex::new(None));
 	let behavior = WaveformExtractBehavior {
+		max_seconds,
 		filename: filename.to_string(),
 		stream_index,
 		samples_per_point,
@@ -928,7 +935,34 @@ pub unsafe extern "C" fn quercus_task_waveform_extract(
 	let Some(filename) = (unsafe { str_arg(filename, filename_len) }) else {
 		return 0;
 	};
-	spawn_waveform_extract(filename, stream_index, samples_per_point)
+	spawn_waveform_extract(None, filename, stream_index, samples_per_point)
+}
+
+/// Like quercus_task_waveform_extract, limited to the first max_seconds seconds.
+/// Returns zero for a nonpositive duration.
+///
+/// # Safety
+/// filename must point to filename_len readable UTF-8 bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_task_waveform_prefix(
+	filename: *const u8,
+	filename_len: usize,
+	stream_index: i32,
+	samples_per_point: i32,
+	max_seconds: i32,
+) -> u64 {
+	let Some(filename) = (unsafe { str_arg(filename, filename_len) }) else {
+		return 0;
+	};
+	if max_seconds <= 0 {
+		return 0;
+	}
+	spawn_waveform_extract(
+		Some(max_seconds as u32),
+		filename,
+		stream_index,
+		samples_per_point,
+	)
 }
 
 /// Starts an asynchronous thumbnail render. The task owns a strong reference
@@ -1345,6 +1379,82 @@ pub extern "C" fn quercus_task_take_video(id: u64) -> *const preview_video::Vide
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn wait_releases_task_behavior_before_completion() {
+		struct Gated {
+			gate: std::sync::mpsc::Receiver<()>,
+			_held: Arc<()>,
+		}
+		impl TaskBehavior for Gated {
+			fn run(&mut self, _task: &mut Task) -> error::Result<()> {
+				self.gate.recv().unwrap();
+				Ok(())
+			}
+		}
+
+		let (start, gate) = std::sync::mpsc::channel();
+		let held = Arc::new(());
+		let id = spawn_task(
+			"Release completed behavior".into(),
+			Box::new(Gated {
+				gate,
+				_held: held.clone(),
+			}),
+			None,
+			None,
+			None,
+			None,
+			None,
+		);
+		let entry = task(id).unwrap();
+		let completion = entry.done_mutex.lock().unwrap_or_else(|e| e.into_inner());
+		start.send(()).unwrap();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+		while Arc::strong_count(&held) != 1 && std::time::Instant::now() < deadline {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		assert_eq!(Arc::strong_count(&held), 1);
+		drop(completion);
+		assert!(quercus_task_wait(id));
+		quercus_task_release(id);
+	}
+
+	#[test]
+	fn cancelled_waveform_never_transfers_a_result() {
+		// Gate entry so even a fast worker cannot finish before cancellation.
+		struct Gated(std::sync::mpsc::Receiver<()>, WaveformExtractBehavior);
+		impl TaskBehavior for Gated {
+			fn run(&mut self, task: &mut Task) -> error::Result<()> {
+				self.0.recv().unwrap();
+				self.1.run(task)
+			}
+		}
+		let (start, gate) = std::sync::mpsc::channel();
+		let slot = Arc::new(Mutex::new(None));
+		let worker = WaveformExtractBehavior {
+			max_seconds: None,
+			filename: "unused.wav".into(),
+			stream_index: 0,
+			samples_per_point: 256,
+			slot: slot.clone(),
+		};
+		let id = spawn_task(
+			"Cancel waveform".into(),
+			Box::new(Gated(gate, worker)),
+			None,
+			Some(slot),
+			None,
+			None,
+			None,
+		);
+		quercus_task_cancel(id);
+		let _ = start.send(());
+		assert!(!quercus_task_wait(id));
+		assert_eq!(quercus_task_state(id), QUERCUS_TASK_CANCELLED);
+		assert!(quercus_task_take_waveform(id).is_null());
+		quercus_task_release(id);
+	}
 
 	/// Save → load round-trip through the OTIO task path: the produced
 	/// project comes back as an engine handle.

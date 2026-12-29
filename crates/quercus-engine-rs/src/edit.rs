@@ -610,6 +610,25 @@ pub enum EditCommand {
 		/// The `node` field.
 		node: NodeId,
 	},
+	/// Align linked audio without changing the active angle.
+	AlignMulticamAudio {
+		/// Host video clip.
+		clip: NodeId,
+	},
+	/// Per-footage input routing before clip gain, pan and effects.
+	SetAudioRouting {
+		/// Source.
+		node: NodeId,
+		/// Output rows by input channels. Empty resets automatic conversion.
+		gains: Vec<f64>,
+	},
+	/// Move a bin item without changing its media path or graph connections.
+	MoveEntry {
+		/// Mounted footage, sequence or folder.
+		node: NodeId,
+		/// Destination folder, including the project root.
+		folder: NodeId,
+	},
 	/// Replaces a footage node's custom proxy generation parameters.
 	SetFootageProxyParams {
 		/// The `footage` field.

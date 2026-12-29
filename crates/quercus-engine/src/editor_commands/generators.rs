@@ -100,6 +100,31 @@ pub fn place_nested_sequence_clip(
 	}
 	let (tb, list, source_behavior) = {
 		let g = lock(p);
+		// Sequence membership is stored on tracks, not represented by ordinary edges.
+		// Walk both membership and effect inputs to prevent recursive rendering.
+		let mut pending = vec![source_seq];
+		let mut seen = std::collections::HashSet::new();
+		while let Some(node) = pending.pop() {
+			if node == host_seq {
+				return Err("Circular sequence reference".into());
+			}
+			if !seen.insert(node) {
+				continue;
+			}
+			if sequence_behavior(&g.graph, node).is_some() {
+				for kind in [TrackType::Video, TrackType::Audio] {
+					for track in track_ids(&g.graph, node, kind) {
+						pending.extend(clip_ids(&g.graph, track));
+					}
+				}
+			}
+			pending.extend(
+				g.graph
+					.input_connections(node)
+					.into_iter()
+					.map(|(from, _, _)| from),
+			);
+		}
 		sequence_behavior(&g.graph, source_seq)
 			.ok_or_else(|| "the source sequence is not in the project".to_string())?;
 		let tb = sequence_time_base(&g.graph, host_seq)
@@ -123,7 +148,6 @@ pub fn place_nested_sequence_clip(
 
 	let in_r = ts_to_rational(in_ts, tb);
 	let out_r = ts_to_rational(out_ts, tb);
-	let length = out_r - in_r;
 
 	let clip = {
 		let mut g = lock(p);
@@ -142,7 +166,7 @@ pub fn place_nested_sequence_clip(
 		else {
 			return Err("clip node is not a clip".to_string());
 		};
-		clip_behavior.core.range = quercus_core::TimeRange::new(in_r, length);
+		clip_behavior.core.range = quercus_core::TimeRange::new(in_r, out_r);
 	}
 
 	let place = quercus_timeline::undopointer::TrackPlaceBlockCommand::new(
@@ -158,7 +182,27 @@ pub fn place_nested_sequence_clip(
 		clip,
 		quercus_node::block::clip_input::TEXTURE_INPUT,
 	)?;
-	push_multi(vec![place, edge], "Add Clip")?;
+	let camera = {
+		let guard = lock(p);
+		guard
+			.graph
+			.output_connections(source_seq)
+			.iter()
+			.any(|(to, _, _)| {
+				guard
+					.graph
+					.get(*to)
+					.is_some_and(|e| e.behavior.type_id() == "org.olivevideoeditor.Olive.multicam")
+			})
+	};
+	let mut commands = vec![place, edge];
+	if camera {
+		commands.push(quercus_timeline::multicam::multicam_enable(
+			vec![node_ref(p, clip)],
+			node_ref(p, source_seq),
+		));
+	}
+	push_multi(commands, "Add Clip")?;
 	Ok(clip)
 }
 
@@ -433,7 +477,8 @@ pub fn split_clips_preserving_links(
 	let mut refs = Vec::with_capacity(blocks.len());
 	refs.push(node_ref(p, first));
 	refs.extend(rest.iter().map(|&b| node_ref(p, b)));
-	let times = vec![point; refs.len()];
+	// The command applies each cut time to every block.
+	let times = vec![point];
 	push(
 		quercus_timeline::undosplit::BlockSplitPreservingLinksCommand::new(refs, times)
 			.to_command(),
@@ -441,38 +486,31 @@ pub fn split_clips_preserving_links(
 	)
 }
 
-/// An undoable length change for `clip` (trim semantics: `out_anchored`
-/// keeps the out point — trim-in — and shifts the in; otherwise the in
-/// stays — trim-out). Shared by [`trim_clip`] and [`ripple_trim_clip`];
-/// the closure applies the new length on redo and restores `old` on undo.
+/// Preserve the source clock on either edge, including reversed clips.
+/// Restore the saved values instead of inverting a floating-point speed.
 pub(crate) fn trim_command(
 	p: &ProjectRef,
+	graph: &Graph,
 	clip: NodeId,
-	out_anchored: bool,
-	old: Rational,
-	new: Rational,
-) -> quercus_undo::undocommand::UndoCommand {
-	let (p1, p2) = (p.clone(), p.clone());
-	quercus_undo::undocommand::UndoCommand::from_closures(
+	start: Rational,
+	end: Rational,
+) -> Result<quercus_undo::undocommand::UndoCommand, String> {
+	let core = block_core_of(graph, clip).ok_or("missing block")?;
+	let change = |range, media| {
+		let project = p.clone();
 		move || {
-			let mut guard = lock(&p1);
-			with_block_core_mut(&mut guard.graph, clip, |core| {
-				if out_anchored {
-					core.set_length_keeping_out(new);
-				} else {
-					core.set_length_and_media_out(new);
-				}
+			let mut g = lock(&project);
+			with_block_core_mut(&mut g.graph, clip, |core| {
+				core.range = range;
+				core.media_in = media;
 			});
-		},
-		move || {
-			let mut guard = lock(&p2);
-			with_block_core_mut(&mut guard.graph, clip, |core| {
-				if out_anchored {
-					core.set_length_keeping_out(old);
-				} else {
-					core.set_length_and_media_out(old);
-				}
-			});
-		},
-	)
+		}
+	};
+	Ok(quercus_undo::undocommand::UndoCommand::from_closures(
+		change(
+			TimeRange::new(start, end),
+			core.media_in_for_range(start, end),
+		),
+		change(core.range, core.media_in),
+	))
 }

@@ -1842,8 +1842,11 @@ fn build_audio_ticket_spec_carries_montage() {
 			pan: 0.0,
 			fade_in: quercus_core::Rational::new(0, 1),
 			fade_out: quercus_core::Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		bus_effects: vec![crate::ticket::MontageAudioEffect {
@@ -1996,6 +1999,8 @@ fn post_refuses_track_audio_effects_when_worker_lacks_cap() {
 			sample_rate: 48_000,
 			channel_layout: 0x3,
 			montage: vec![crate::ticket::MontageClip {
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: Default::default(),
 				filename: "clip.wav".into(),
 				stream_index: 0,
@@ -2007,6 +2012,7 @@ fn post_refuses_track_audio_effects_when_worker_lacks_cap() {
 				fade_in: quercus_core::Rational::new(0, 1),
 				fade_out: quercus_core::Rational::new(0, 1),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: Vec::new(),
 			}],
 			track_buses: vec![crate::ticket::AudioTrackBus {
@@ -2074,6 +2080,8 @@ fn pump_fails_enqueued_track_audio_effect_ticket_when_worker_cap_downgrades() {
 		sample_rate: 48_000,
 		channel_layout: 0x3,
 		montage: vec![crate::ticket::MontageClip {
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: Default::default(),
 			filename: "clip.wav".into(),
 			stream_index: 0,
@@ -2085,6 +2093,7 @@ fn pump_fails_enqueued_track_audio_effect_ticket_when_worker_cap_downgrades() {
 			fade_in: quercus_core::Rational::new(0, 1),
 			fade_out: quercus_core::Rational::new(0, 1),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: Vec::new(),
 		}],
 		track_buses: vec![crate::ticket::AudioTrackBus {
@@ -2207,8 +2216,11 @@ fn post_refuses_clip_audio_keyframes_when_worker_lacks_cap_and_falls_back_inline
 		pan: 0.0,
 		fade_in: Rational::new(0, 1),
 		fade_out: Rational::new(0, 1),
+		nested_clock: None,
+		fade_span: None,
 		gain_keyframes: KeyframeTrack::new(),
 		effects: Vec::new(),
+		routing: None,
 		audio_effects: Vec::new(),
 	};
 	let make_audio = |clip: crate::ticket::MontageClip| {
@@ -2395,8 +2407,11 @@ fn post_refuses_explicit_sidechain_when_worker_lacks_cap() {
 				pan: 0.0,
 				fade_in: quercus_core::Rational::new(0, 1),
 				fade_out: quercus_core::Rational::new(0, 1),
+				nested_clock: None,
+				fade_span: None,
 				gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 				effects: Vec::new(),
+				routing: None,
 				audio_effects: vec![crate::ticket::MontageAudioEffect {
 					type_id: quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID.into(),
 					enabled: true,
@@ -2481,8 +2496,11 @@ fn pump_fails_enqueued_explicit_sidechain_ticket_when_worker_cap_downgrades() {
 			pan: 0.0,
 			fade_in: quercus_core::Rational::new(0, 1),
 			fade_out: quercus_core::Rational::new(0, 1),
+			nested_clock: None,
+			fade_span: None,
 			gain_keyframes: quercus_node::keyframe::KeyframeTrack::new(),
 			effects: Vec::new(),
+			routing: None,
 			audio_effects: vec![crate::ticket::MontageAudioEffect {
 				type_id: quercus_node::block::AUDIO_EFFECT_DUCKING_TYPE_ID.into(),
 				enabled: true,

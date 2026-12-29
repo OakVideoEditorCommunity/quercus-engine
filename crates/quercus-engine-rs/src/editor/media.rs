@@ -177,6 +177,18 @@ mod tests {
 		assert_eq!((created.width, created.height), (64, 64));
 		assert_eq!(created.frame_rate, types::Rational::new(10, 1));
 		assert!(session.set_current_sequence(sequence));
+		assert!(
+			session
+				.execute(EditCommand::PlaceNestedSequenceClip {
+					source: sequence,
+					track_index: 0,
+					in_ts: 0,
+					out_ts: 5
+				})
+				.is_err()
+		);
+		let host = session.create_sequence("Destination").unwrap();
+		assert!(session.set_current_sequence(host));
 		let nested = session
 			.execute(EditCommand::PlaceNestedSequenceClip {
 				source: sequence,

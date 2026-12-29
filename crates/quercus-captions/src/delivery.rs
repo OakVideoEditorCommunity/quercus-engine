@@ -341,6 +341,18 @@ impl Drop for Matroska {
 		}
 	}
 }
+fn ffmpeg_command() -> std::process::Command {
+	#[allow(unused_mut)]
+	let mut command = std::process::Command::new("ffmpeg");
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+		command.creation_flags(CREATE_NO_WINDOW);
+	}
+	command
+}
+
 impl Matroska {
 	pub fn prepare(
 		doc: &Captions,
@@ -365,7 +377,7 @@ impl Matroska {
 		if subtitles.len() != d.streams.len() {
 			return Err("Duplicate subtitle stream".into());
 		}
-		let output = std::process::Command::new("ffmpeg")
+		let output = ffmpeg_command()
 			.args(["-hide_banner", "-demuxers"])
 			.output()
 			.map_err(|e| format!("Install FFmpeg with SubRip support ({e})"))?;
@@ -408,12 +420,12 @@ impl Matroska {
 		&self.video
 	}
 	pub fn finish(mut self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
-		use std::process::{Command, Stdio};
+		use std::process::Stdio;
 		let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
 		if cancelled() {
 			return Err("Cancelled".into());
 		}
-		let mut cmd = Command::new("ffmpeg");
+		let mut cmd = ffmpeg_command();
 		cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
 			.arg(&self.video);
 		for (p, ..) in &self.inputs {
