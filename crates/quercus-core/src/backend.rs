@@ -3507,6 +3507,25 @@ fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 		slot.ctx.is_some()
 	}
 
+	/// Describe the selected device without waiting for GPU initialization or
+	/// triggering adapter selection on the UI thread.
+	pub fn playback_device() -> Option<String> {
+		let slot = shared_slot().try_lock().ok()?;
+		if !slot.decided {
+			return None;
+		}
+		let ctx = slot.ctx.clone();
+		drop(slot);
+		Some(match ctx {
+			Some(ctx) => format!(
+				"{:?} {}",
+				ctx.kind(),
+				ctx.adapter_name().unwrap_or_default()
+			),
+			None => "CPU".into(),
+		})
+	}
+
 	/// True when the app installed the shared context (as opposed to the
 	/// engine lazily creating one from user config). Tests/UI use this to
 	/// tell "the presenter's device" from "a private device".

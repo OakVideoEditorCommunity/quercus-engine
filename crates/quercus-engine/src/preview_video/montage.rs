@@ -191,65 +191,72 @@ pub(crate) fn video_montage_with_adjustments(
 				adjustments.push(span);
 				continue;
 			}
-			for block_id in &track.blocks {
-				let Some(clip) = project
-					.graph
-					.get(*block_id)
-					.and_then(|entry| entry.behavior.as_any())
-					.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
-				else {
-					continue;
-				};
-				let in_time = clip.core.in_();
-				let out_time = clip.core.out();
-				if !clip.core.enabled || time < in_time || time >= out_time {
-					continue;
-				}
-				let (filename, stream_index, media_in) =
-					match multicam_source(&project.graph, *block_id) {
-						Some(multicam) => {
-							let Some(media) = multicam_media(project, multicam, &clip.core, time)
-							else {
-								continue;
-							};
-							media
-						}
-						None => {
-							let Some(footage_id) =
-								ops::find_input_footage(&project.graph, *block_id)
-							else {
-								continue;
-							};
-							let Some(footage) = ops::footage_behavior(&project.graph, footage_id)
-							else {
-								continue;
-							};
-							let Some((filename, stream_index)) = preview_media(footage) else {
-								continue;
-							};
-							(filename, stream_index, clip.core.media_in)
-						}
-					};
-				let audio = MontageAudio::from_block_core(&clip.core);
-				clips.push(MontageClip {
-					filename,
-					stream_index,
-					in_time,
-					out_time,
-					media_in,
-					gain: audio.gain,
-					pan: audio.pan,
-					fade_in: audio.fade_in,
-					fade_out: audio.fade_out,
-					gain_keyframes: audio.gain_keyframes,
-					effects: clip_effects(project, sequence, *block_id, time),
-					routing: None,
-					audio_effects: audio.effects,
-				});
-			}
+			append_track_clips(project, sequence, track, time, &mut clips);
 		}
 	}
 	(clips, adjustments)
+}
+
+/// Both program and isolated track previews must resolve the active camera at
+/// the host clip's media time, including trims and the angle's sync offset.
+fn append_track_clips(
+	project: &Project,
+	sequence: &SequenceBehavior,
+	track: &TrackBehavior,
+	time: Rational,
+	clips: &mut Vec<MontageClip>,
+) {
+	for block_id in &track.blocks {
+		let Some(clip) = project
+			.graph
+			.get(*block_id)
+			.and_then(|entry| entry.behavior.as_any())
+			.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
+		else {
+			continue;
+		};
+		let in_time = clip.core.in_();
+		let out_time = clip.core.out();
+		if !clip.core.enabled || time < in_time || time >= out_time {
+			continue;
+		}
+		let (filename, stream_index, media_in) = match multicam_source(&project.graph, *block_id) {
+			Some(multicam) => {
+				let Some(media) = multicam_media(project, multicam, &clip.core, time) else {
+					continue;
+				};
+				media
+			}
+			None => {
+				let Some(footage_id) = ops::find_input_footage(&project.graph, *block_id) else {
+					continue;
+				};
+				let Some(footage) = ops::footage_behavior(&project.graph, footage_id) else {
+					continue;
+				};
+				let Some((filename, stream_index)) = preview_media(footage) else {
+					continue;
+				};
+				(filename, stream_index, clip.core.media_in)
+			}
+		};
+		let audio = MontageAudio::from_block_core(&clip.core);
+		clips.push(MontageClip {
+			filename,
+			stream_index,
+			in_time,
+			out_time,
+			media_in,
+			gain: audio.gain,
+			pan: audio.pan,
+			fade_in: audio.fade_in,
+			fade_out: audio.fade_out,
+			gain_keyframes: audio.gain_keyframes,
+			effects: clip_effects(project, sequence, *block_id, time),
+			routing: None,
+			audio_effects: audio.effects,
+		});
+	}
 }
 
 fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
@@ -313,8 +320,26 @@ fn needs_effect_graph(project: &Project, block: NodeId) -> bool {
 		})
 }
 
-/// A montage snapshots effect parameters only at the requested time.
-pub(super) fn temporal_angle(project: &Project, track: NodeId, time: Rational) -> bool {
+/// Flattening the host retains its effects but discards the angle's own stack.
+fn clip_needs_graph(
+	project: &Project,
+	block: NodeId,
+	clip: &ClipBlockBehavior,
+	time: Rational,
+) -> bool {
+	needs_effect_graph(project, block)
+		|| multicam_source(&project.graph, block)
+			.and_then(|camera| {
+				active_sequence_clip(&project.graph, camera, clip.core.media_time(time))
+			})
+			.is_some_and(|angle| {
+				!effect::chain(&project.graph, angle).is_empty()
+					|| needs_effect_graph(project, angle)
+			})
+}
+
+/// An isolated track needs the graph for temporal effects and graded camera sources.
+pub(crate) fn track_requires_graph(project: &Project, track: NodeId, time: Rational) -> bool {
 	let Some(t) = project
 		.graph
 		.get(track)
@@ -334,7 +359,7 @@ pub(super) fn temporal_angle(project: &Project, track: NodeId, time: Rational) -
 					clip.core.enabled
 						&& time >= clip.core.in_()
 						&& time < clip.core.out()
-						&& needs_effect_graph(project, *block)
+						&& clip_needs_graph(project, *block, clip, time)
 				})
 		})
 }
@@ -419,18 +444,7 @@ pub(crate) fn requires_graph_mode(project: &Project, sequence: NodeId, time: Rat
 				if !clip.core.enabled || time < clip.core.in_() || time >= clip.core.out() {
 					continue;
 				}
-				if needs_effect_graph(project, *block_id) {
-					return true;
-				}
-				// A montage flattens a camera to its footage path and carries
-				// only the host effects. Preserve the active angle's own stack
-				// (including opacity) by evaluating the graph in source time.
-				if let Some(camera) = multicam_source(&project.graph, *block_id)
-					&& let Some(angle) =
-						active_sequence_clip(&project.graph, camera, clip.core.media_time(time))
-					&& (!effect::chain(&project.graph, angle).is_empty()
-						|| needs_effect_graph(project, angle))
-				{
+				if clip_needs_graph(project, *block_id, clip, time) {
 					return true;
 				}
 				let has_texture_source = project
@@ -492,46 +506,7 @@ pub(crate) fn single_track_video_montage(
 	if track.muted {
 		return clips;
 	}
-	for block_id in &track.blocks {
-		let Some(clip) = project
-			.graph
-			.get(*block_id)
-			.and_then(|entry| entry.behavior.as_any())
-			.and_then(|behavior| behavior.downcast_ref::<ClipBlockBehavior>())
-		else {
-			continue;
-		};
-		let in_time = clip.core.in_();
-		let out_time = clip.core.out();
-		if time < in_time || time >= out_time {
-			continue;
-		}
-		let Some(footage_id) = ops::find_input_footage(&project.graph, *block_id) else {
-			continue;
-		};
-		let Some(footage) = ops::footage_behavior(&project.graph, footage_id) else {
-			continue;
-		};
-		let Some((filename, stream_index)) = preview_media(footage) else {
-			continue;
-		};
-		let audio = MontageAudio::from_block_core(&clip.core);
-		clips.push(MontageClip {
-			filename,
-			stream_index,
-			in_time,
-			out_time,
-			media_in: clip.core.media_in,
-			gain: audio.gain,
-			pan: audio.pan,
-			fade_in: audio.fade_in,
-			fade_out: audio.fade_out,
-			gain_keyframes: audio.gain_keyframes,
-			effects: clip_effects(project, sequence, *block_id, time),
-			routing: None,
-			audio_effects: audio.effects,
-		});
-	}
+	append_track_clips(project, sequence, track, time, &mut clips);
 	clips
 }
 

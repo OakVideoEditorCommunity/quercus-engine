@@ -411,6 +411,19 @@ impl Decoder for FFmpegDecoder {
 			.unwrap_or_else(CodecStream::new)
 	}
 
+	fn playback_name(&self) -> Option<String> {
+		let guard = self.state.try_lock().ok()?;
+		let state = guard.as_ref()?;
+		let DecoderInner::Video(video) = &state.inner else {
+			return None;
+		};
+		let device = state
+			.hw_device
+			.map(crate::hwdecode::device_type_name)
+			.unwrap_or("CPU");
+		Some(format!("FFmpeg {} ({device})", video.codec()?.name()))
+	}
+
 	fn hardware_decoding(&self) -> bool {
 		let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 		state.as_ref().is_some_and(|s| s.hw_device.is_some())

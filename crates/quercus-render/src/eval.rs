@@ -1469,6 +1469,7 @@ pub(crate) fn render_footage_frame_inner_opts(
 	// Past the frame cache: this call really goes to the codec (the
 	// decode-service tests read this counter to prove it).
 	DECODE_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	let started = std::time::Instant::now();
 	let decoder = open_decoder(filename, stream_index)?;
 	let params = RetrieveVideoParams {
 		stream: CodecStream::with_block(filename.to_string(), stream_index, None),
@@ -1499,6 +1500,7 @@ pub(crate) fn render_footage_frame_inner_opts(
 			// them immediately and returns the GPU result. Do not cache the
 			// planar texture here — its VMM slot must be released (after the
 			// GPU pass completes) so the slot can be reused next frame.
+			record_decode(started, decoder.as_ref());
 			return Ok(imported);
 		}
 	}
@@ -1510,6 +1512,7 @@ pub(crate) fn render_footage_frame_inner_opts(
 		Error::Failed(format!("footage decode at {time:?}: {e:?}"))
 	})?;
 
+	record_decode(started, decoder.as_ref());
 	let src_w = decoded.width();
 	let src_h = decoded.height();
 	let src_linesize = decoded.linesize_bytes();
@@ -4420,3 +4423,41 @@ mod tests;
 
 mod captions;
 pub use captions::{caption_bounds, caption_metrics};
+
+/// Process-wide video retrieval work since the previous sample. Cache hits
+/// and downstream compositing do not contribute to the decode time.
+#[derive(Default)]
+pub struct DecodeSample {
+	pub count: u64,
+	pub micros: u64,
+	pub names: Vec<String>,
+}
+
+static SAMPLE: std::sync::Mutex<DecodeSample> = std::sync::Mutex::new(DecodeSample {
+	count: 0,
+	micros: 0,
+	names: Vec::new(),
+});
+
+fn record_decode(started: std::time::Instant, decoder: &dyn quercus_codec::decoder::Decoder) {
+	// Only count viewer requests. Concurrent offline exports also use this cache.
+	if PREVIEW_HDR.get().is_none() {
+		return;
+	}
+	let elapsed = started.elapsed().as_micros() as u64;
+	let name = decoder.playback_name();
+	if let Ok(mut sample) = SAMPLE.try_lock() {
+		sample.count += 1;
+		sample.micros += elapsed;
+		if let Some(name) = name {
+			if !sample.names.contains(&name) {
+				sample.names.push(name);
+			}
+		}
+	}
+}
+
+/// Drain once per interval from the host's shared transport.
+pub fn take_decode_sample() -> DecodeSample {
+	std::mem::take(&mut *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()))
+}

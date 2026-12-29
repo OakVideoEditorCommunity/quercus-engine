@@ -163,7 +163,9 @@ pub(crate) fn montage_resolves_the_angle_at_the_requested_time() {
 	let _g = test_lock();
 	quercus_undo::global::clear().unwrap();
 	let project = create_project();
-	let host = create_sequence(&project, "Multicam Playback");
+	let rate = Rational::new(30000, 1001);
+	let host =
+		create_sequence_with_params(&project, "Multicam Playback", Some((640, 360, rate, false)));
 	let angle_a = footage_with_duration_named(&project, Rational::new(1, 1), "angle_a.mp4");
 	let angle_b = footage_with_duration_named(&project, Rational::new(1, 1), "angle_b.mp4");
 	let built = create_multicam_sequence(
@@ -186,6 +188,18 @@ pub(crate) fn montage_resolves_the_angle_at_the_requested_time() {
 	assert!(adjustments.is_empty());
 	assert_eq!(clips.len(), 1, "the switched angle should render at 0.75 s");
 	assert_eq!(clips[0].filename, "angle_b.mp4");
+
+	// The selected tile renders the isolated host track in timeline time.
+	let track = clip_track(&guard.graph, built.host_clip).unwrap();
+	let tile =
+		|time| crate::preview_video::montage::single_track_video_montage(&guard, host, track, time);
+	let preview = tile(Rational::new(3, 4));
+	assert_eq!(preview.len(), 1);
+	assert_eq!(preview[0].filename, clips[0].filename);
+	// The half-second sync offset rounds to 15 frames at 30000/1001 fps.
+	assert_eq!(preview[0].media_in, Rational::new(-15 * 1001, 30000));
+	assert_eq!(preview[0].media_in, clips[0].media_in);
+	assert!(tile(Rational::new(1, 4)).is_empty());
 
 	// Before angle B's offset the montage has no angle to read.
 	let (before, _) = crate::preview_video::montage::video_montage_with_adjustments(
@@ -227,10 +241,20 @@ fn text_preview_preserves_nested_multicam_and_respects_track_mute() {
 		needs_graph(),
 		"must not flatten a graded angle to raw footage"
 	);
+	let track = clip_track(&lock(&project).graph, built.host_clip).unwrap();
+	assert!(crate::preview_video::montage::track_requires_graph(
+		&lock(&project),
+		track,
+		time
+	));
 	quercus_undo::global::undo().unwrap();
 	assert!(!needs_graph());
+	assert!(!crate::preview_video::montage::track_requires_graph(
+		&lock(&project),
+		track,
+		time
+	));
 
-	let track = clip_track(&lock(&project).graph, built.host_clip).unwrap();
 	let index = add_track(&project, host, TrackType::Video).unwrap();
 	let text = create_text_footage_node(&project).unwrap();
 	let title = place_text_clip(&project, host, text, index, 0, 60).unwrap();

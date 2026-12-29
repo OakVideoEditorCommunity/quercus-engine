@@ -25,6 +25,14 @@ use crate::input::Input;
 use crate::node::{Category, NodeBehavior, NodeCore};
 use crate::value::{AudioParams, NodeValue, NodeValueRow, NodeValueTable, ValueType, VideoParams};
 
+// Bits describe media selected by preview traversals, including mixed stacks.
+static MEDIA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Take the preview media choices since the last playback sample.
+pub fn take_preview_media() -> u8 {
+	MEDIA.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
 	static PREVIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -112,6 +120,12 @@ impl FootageBehavior {
 				1,
 			) != 0
 			&& std::path::Path::new(&self.proxy).is_file();
+		if preview {
+			MEDIA.fetch_or(
+				if proxy { 2 } else { 1 },
+				std::sync::atomic::Ordering::Relaxed,
+			);
+		}
 		Some(if proxy {
 			(self.proxy.clone(), 0)
 		} else {

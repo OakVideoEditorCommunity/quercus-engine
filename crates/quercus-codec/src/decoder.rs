@@ -279,6 +279,11 @@ pub trait Decoder: Send + Sync {
 	/// Unique decoder id ("ffmpeg"/"oiio").
 	fn id(&self) -> String;
 
+	/// Active codec and acceleration after fallback. Never wait for another decode.
+	fn playback_name(&self) -> Option<String> {
+		Some(self.id())
+	}
+
 	/// Whether this decoder supports video streams.
 	fn supports_video(&self) -> bool {
 		false
