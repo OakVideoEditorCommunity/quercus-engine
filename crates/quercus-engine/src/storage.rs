@@ -17,6 +17,9 @@
 //! a database blob column): the engine keeps owning serialization and
 //! schema, the transport only stores the opaque project bytes.
 
+mod backup;
+pub use backup::quercus_storage_library_backup;
+
 use quercus_storage::writethrough;
 use std::ffi::c_void;
 use std::ptr;

@@ -48,6 +48,7 @@ native = [
   "dep:quercus-otio",
   "dep:quercus-render",
   "dep:quercus-storage",
+  "dep:libsqlite3-sys",
   "dep:quercus-task",
   "dep:quercus-timeline",
   "dep:quercus-undo",
@@ -58,6 +59,7 @@ ffmpeg-static = ["quercus-codec/ffmpeg-static"]
 docs-only = []
 
 [dependencies]
+libsqlite3-sys = { version = "0.37", features = ["bundled"], optional = true }
 quercus-captions = { version = "=0.8.0-beta-rc1", path = "../quercus-captions" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `b2ba275d65a5f13e6f48b9044a723562d11c2149fe11d9823a4f9a677fdbcc29` |
-| Header lines | 1710 |
-| Functions | 829 |
+| Header SHA-256 | `af4c9b8763c290634cbd38268711595e69009ced3ccbb7ee7d8ee06953411254` |
+| Header lines | 1712 |
+| Functions | 831 |
 | Modules | 27 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -56,8 +56,8 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`otio`](#module-otio) | 56 |
 | [`ofx`](#module-ofx) | 107 |
 | [`plugin`](#module-plugin) | 10 |
-| [`render`](#module-render) | 38 |
-| [`storage`](#module-storage) | 40 |
+| [`render`](#module-render) | 39 |
+| [`storage`](#module-storage) | 41 |
 | [`task`](#module-task) | 24 |
 | [`thumbnail`](#module-thumbnail) | 4 |
 | [`waveform`](#module-waveform) | 4 |
@@ -66,7 +66,7 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`capture`](#module-capture) | 4 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 8 |
-| **Total** | **829** |
+| **Total** | **831** |
 
 ## Enums (16)
 
@@ -4414,7 +4414,7 @@ int32_t quercus_plugin_register(const QuercusPluginDescriptor* descriptor, Comma
 bool quercus_plugin_unregister(int32_t index);
 ```
 <a id="module-render"></a>
-## Module: `render` (38 functions)
+## Module: `render` (39 functions)
 
 ### `quercus_render_disk_cache_clear` — Clears the disk cache, deleting every cached file rather than only entries over the configured budget.
 ```c
@@ -4536,6 +4536,10 @@ void quercus_render_release_cached_decoders(void);
 ```c
 bool quercus_render_swizzle_bgra8_to_rgba8(const uint8_t* src, uint8_t* dst, size_t pixel_count);
 ```
+### `quercus_render_take_playback_sample` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+int32_t quercus_render_take_playback_sample(uint8_t* buf, size_t len);
+```
 ### `quercus_render_textengine_add_font_data` — Adds a font file's bytes to the shared text backend; the next `font_families` call includes its families. Empty data is rejected.
 ```c
 bool quercus_render_textengine_add_font_data(const uint8_t* bytes, size_t len);
@@ -4569,7 +4573,7 @@ int32_t quercus_render_textengine_font_option_family_at(int32_t index, uint8_t* 
 void quercus_render_textengine_install(void);
 ```
 <a id="module-storage"></a>
-## Module: `storage` (40 functions)
+## Module: `storage` (41 functions)
 
 ### `quercus_storage_backend_count` — The registered backends, in registration order (the arbitration order within a scheme).
 ```c
@@ -4602,6 +4606,10 @@ void quercus_storage_flush(void);
 ### `quercus_storage_is_sqlite_library` — Validates an existing SQLite library read-only before constructing its client. Rejects files with unrelated schemas and ambiguous paths.
 ```c
 bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
+```
+### `quercus_storage_library_backup` — Copy a local SQLite library with its committed WAL pages to a new or empty private file.
+```c
+int32_t quercus_storage_library_backup(const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len, uint8_t (* progress)(void*, int32_t), void* user_data);
 ```
 ### `quercus_storage_library_clip_count` — Lists the project rows of the library at `uri`.
 ```c
@@ -4961,6 +4969,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 751 | 829 |
-| Functions (neutral fallback) | 78 | 829 |
+| Functions (Rust SDK summary) | 752 | 831 |
+| Functions (neutral fallback) | 79 | 831 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

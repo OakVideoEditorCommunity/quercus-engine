@@ -113,6 +113,14 @@ unsafe extern "C" {
 		buf: *mut u8,
 		buf_len: usize,
 	) -> i32;
+	fn quercus_storage_library_backup(
+		source: *const u8,
+		source_len: usize,
+		target: *const u8,
+		target_len: usize,
+		progress: Option<unsafe extern "C" fn(*mut c_void, i32) -> u8>,
+		user_data: *mut c_void,
+	) -> i32;
 	fn quercus_storage_library_count(uri: *const u8, uri_len: usize) -> i32;
 	fn quercus_storage_library_uuid_at(
 		uri: *const u8,
@@ -1843,3 +1851,24 @@ impl ProjectLibrary {
 
 #[cfg(test)]
 mod tests;
+
+/// Copy a local SQLite library with its committed WAL pages to a new or empty private file.
+/// The caller must own the destination exclusively and discard it on failure.
+///
+/// # Errors
+///
+/// SQLite codes are negative for source failures and positive for destination failures.
+pub fn library_backup(source: &str, target: &str) -> Result<(), i32> {
+	// Both strings live for the call and this synchronous variant has no observer.
+	let code = unsafe {
+		quercus_storage_library_backup(
+			source.as_ptr(),
+			source.len(),
+			target.as_ptr(),
+			target.len(),
+			None,
+			std::ptr::null_mut(),
+		)
+	};
+	if code == 0 { Ok(()) } else { Err(code) }
+}

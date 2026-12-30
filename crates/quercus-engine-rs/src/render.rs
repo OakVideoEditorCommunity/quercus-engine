@@ -60,6 +60,8 @@ unsafe extern "C" {
 	fn quercus_render_manager_init(backend: i32) -> bool;
 	fn quercus_render_manager_is_initialized() -> bool;
 	fn quercus_render_manager_shutdown();
+	#[allow(dead_code)]
+	fn quercus_render_take_playback_sample(buf: *mut u8, len: usize) -> i32;
 	fn quercus_render_manager_poll();
 	fn quercus_render_manager_set_workspace_size(width: i32, height: i32, fps: u32);
 	fn quercus_render_manager_set_inline_project(project: *const c_void) -> bool;

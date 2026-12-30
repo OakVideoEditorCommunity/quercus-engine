@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 829 functions. */
+/* 63 POD structs, 16 enums, 831 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1548,13 +1548,9 @@ bool quercus_render_manager_set_graph_snapshot(const void* project, uint64_t rev
 bool quercus_render_manager_set_inline_project(const void* project);
 void quercus_render_manager_set_workspace_size(int32_t width, int32_t height, uint32_t fps);
 void quercus_render_manager_shutdown(void);
-/* Consume process-wide interval: UTF-8 lines for retrieval count, total
- * microseconds, preview media bits (original 1, proxy 2), decoders, device.
- * Returns length excluding NUL. Use a 4096-byte buffer. */
-int32_t quercus_render_take_playback_sample(uint8_t *buf, size_t len);
-
 void quercus_render_release_cached_decoders(void);
 bool quercus_render_swizzle_bgra8_to_rgba8(const uint8_t* src, uint8_t* dst, size_t pixel_count);
+int32_t quercus_render_take_playback_sample(uint8_t* buf, size_t len);
 bool quercus_render_textengine_add_font_data(const uint8_t* bytes, size_t len);
 bool quercus_render_textengine_add_font_dir(const uint8_t* path, size_t path_len);
 int32_t quercus_render_textengine_font_family_at(int32_t index, uint8_t* buf, size_t buf_len);
@@ -1582,6 +1578,7 @@ int32_t quercus_storage_close_sqlite_copy(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_default_library_uri(uint8_t* buf, size_t buf_len);
 void quercus_storage_flush(void);
 bool quercus_storage_is_sqlite_library(const uint8_t* path, size_t path_len);
+int32_t quercus_storage_library_backup(const uint8_t* source, size_t source_len, const uint8_t* target, size_t target_len, uint8_t (* progress)(void*, int32_t), void* user_data);
 int32_t quercus_storage_library_clip_count(const uint8_t* uri, size_t uri_len, int32_t index);
 int32_t quercus_storage_library_count(const uint8_t* uri, size_t uri_len);
 int32_t quercus_storage_library_create(const uint8_t* uri, size_t uri_len, const uint8_t* name, size_t name_len, uint8_t* uuid_buf, size_t uuid_buf_len);

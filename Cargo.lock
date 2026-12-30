@@ -2953,6 +2953,7 @@ name = "quercus-engine"
 version = "0.8.0-beta-rc1"
 dependencies = [
  "libc",
+ "libsqlite3-sys",
  "quercus-audio",
  "quercus-captions",
  "quercus-codec",
