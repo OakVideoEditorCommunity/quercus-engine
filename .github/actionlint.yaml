@@ -1,0 +1,6 @@
+# actionlint configuration (dev tooling; not used by GitHub Actions).
+#
+# Additional labels for actionlint versions predating the VS 2026 image.
+self-hosted-runner:
+  labels:
+    - windows-2025-vs2026
