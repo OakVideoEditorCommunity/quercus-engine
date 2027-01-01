@@ -122,7 +122,14 @@ fn compile(body: &str) -> Option<Code> {
 		let lib = LLVM
 			.get_or_init(|| {
 				#[cfg(target_os = "linux")]
-				let l = Library::new("/usr/lib/libLLVM-23.so").ok()?;
+				let l = {
+					let bundled = std::env::current_exe().ok()?.parent()?.join("libLLVM-23.so");
+					if bundled.is_file() {
+						Library::new(bundled).ok()?
+					} else {
+						Library::new("/usr/lib/libLLVM-23.so").ok()?
+					}
+				};
 				#[cfg(target_os = "macos")]
 				let l = Library::new(
 					std::env::current_exe()
