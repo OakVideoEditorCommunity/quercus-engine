@@ -218,6 +218,9 @@ impl Native {
 	}
 }
 impl Accelerator for Arc<Native> {
+	fn api(&self) -> &'static str {
+		"Vulkan"
+	}
 	fn storage(&self, queue: &wgpu::Queue, size: u64, data: Option<&[u8]>) -> Option<Buffer> {
 		self.buffer(queue, size, data, false)
 	}

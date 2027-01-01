@@ -127,6 +127,9 @@ impl Kernel {
 	}
 }
 impl Accelerator for Kernel {
+	fn api(&self) -> &'static str {
+		"D3D12"
+	}
 	fn storage(&self, queue: &wgpu::Queue, size: u64, data: Option<&[u8]>) -> Option<Buffer> {
 		if size == 0 || size % 4 != 0 || data.is_some_and(|v| v.len() as u64 != size) {
 			return None;

@@ -35,6 +35,7 @@ use wgpu::{util::DeviceExt, BufferUsages as Usage};
 /// metadata to shared buffers. Decline before submission to use the portable
 /// kernel. Ownership and texture exchange always stay on the same device.
 trait Accelerator: Send + Sync {
+	fn api(&self) -> &'static str;
 	fn storage(&self, queue: &wgpu::Queue, size: u64, data: Option<&[u8]>) -> Option<Buffer>;
 	fn dispatch(
 		&self,
@@ -126,6 +127,8 @@ pub fn shared() -> Option<Box<dyn CompositionDevice>> {
 }
 
 struct Compute {
+	// Track successful layer submissions for this player, excluding texture bridges.
+	paths: std::sync::atomic::AtomicU8,
 	ctx: Arc<GpuContext>,
 	device: Arc<wgpu::Device>,
 	queue: Arc<wgpu::Queue>,
@@ -241,6 +244,7 @@ impl Compute {
 			.and_then(|n| n.storage(&queue, 16, Some(&[0; 16])))
 			.unwrap_or(dummy);
 		Some(Self {
+			paths: Default::default(),
 			native: kernels.native,
 			sizes_binding: kernels.sizes_binding,
 			pack: kernels.pack,
@@ -286,7 +290,14 @@ impl Compute {
 }
 impl CompositionDevice for Compute {
 	fn name(&self) -> String {
-		self.ctx.adapter_name().unwrap_or_else(|| "host GPU".into())
+		let adapter = self.ctx.adapter_name().unwrap_or_else(|| "host GPU".into());
+		let native = self.native.as_ref().map(|n| n.api()).unwrap_or("GPU");
+		match self.paths.load(std::sync::atomic::Ordering::Relaxed) {
+			1 => format!("{native} · {adapter}"),
+			2 => format!("wgpu · {adapter}"),
+			3 => format!("{native} + wgpu · {adapter}"),
+			_ => adapter,
+		}
 	}
 	fn pack(&self, buf: &Buffer, token: u64) -> Result<(), &'static str> {
 		self.convert(buf, token, true)
@@ -376,6 +387,7 @@ impl CompositionDevice for Compute {
 			)
 			.is_some()
 			{
+				self.paths.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
 				super::backend_diagnostic(format_args!("native composition dispatch"));
 				return Ok(());
 			}
@@ -422,6 +434,7 @@ impl CompositionDevice for Compute {
 			pass.dispatch_workgroups(canvas[0].div_ceil(8), canvas[1].div_ceil(8), 1);
 		}
 		self.queue.submit([encoder.finish()]);
+		self.paths.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
 		Ok(())
 	}
 	fn unpack(&self, buf: &Buffer, [w, h]: [u32; 2]) -> Result<Texture, &'static str> {

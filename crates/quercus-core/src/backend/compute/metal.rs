@@ -37,6 +37,9 @@ impl Kernel {
 	}
 }
 impl Accelerator for Kernel {
+	fn api(&self) -> &'static str {
+		"Metal"
+	}
 	fn storage(&self, _: &wgpu::Queue, size: u64, bytes: Option<&[u8]>) -> Option<Buffer> {
 		if size == 0 || size > u32::MAX as u64 {
 			return None;
