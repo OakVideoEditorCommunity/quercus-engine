@@ -1,0 +1,27 @@
+# 04 · Audio ranges, proxy selection and delivery
+
+[中文](../zh/internals/04-audio-export.md) · [Contents](README.md) · [quercus-engine 2e629cdcd](https://github.com/OakVideoEditorCommunity/quercus-engine/tree/2e629cdcd3362f3fa02de41c21241c439ba7e6b8)
+
+## From timeline seconds to interleaved samples
+
+[`quercus_task_audio_render`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/task.rs#L985) submits a range. At [`audio_montage`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L245) follow the selected sequence to audible tracks and their history requirement. The decode start moves back by that history so an effect can receive prior samples. A block ending exactly at decode start or starting exactly at range end is excluded. Keep the decode window separate from the requested output window.
+
+For each eligible clip inspect stream selection, timeline in/out, media in, gain, pan, fades, effects and sidechain references. The montage also tracks bus membership. Solo and mute belong in the track decision. Read [`audio_montage_respects_solo_and_mute_precedence`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L713) before changing this rule. A direct footage preview bypasses sequence routing.
+
+[`execute_audio_ticket`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L405) accepts a local sample payload or converts a shared-memory payload before releasing that shared frame. Without a manager it evaluates inline. Inspect [`buffer_info`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L137) before [`copy_samples`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L163). The capacity unit is float elements. At 48 kHz, 100 ms of stereo contains 4800 sample frames, 9600 elements and 38400 bytes. Capacity 4800 returns zero. Passing 38400 as capacity for a smaller allocation breaks the caller’s safety contract.
+
+## Proxy diagnosis
+
+Follow [`spawn_proxy`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/task.rs#L378) into [`build_arguments`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-task/src/proxy.rs#L139). Hardware probing, concurrency limits and progress parsing all live in proxy.rs. A finished transcode and use of its output are separate observations. Inspect [`preview_media`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_video/montage.rs#L22) and [`audio source selection`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/preview_audio.rs#L191) for the actual stream. Test with a proxy enabled, disabled and missing. Keep viewer dimensions constant so scaling does not confound the comparison.
+
+## Where export diverges from playback
+
+[`quercus_task_export`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-engine/src/task.rs#L714) converts filename and parameters to owned values and clones a project reference. This clone shares a project. Hosts requiring an immutable job must supply an appropriate snapshot. Compare the caption variant immediately below it. A zero task ID here indicates submission failure, before any progress callback.
+
+1. [`ExportTask::run`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-task/src/export.rs#L454) shares cancellation with the inner render, builds codec parameters, derives field order for enabled video and opens the encoder. Differentiate creation failure from open failure.
+2. [`build_output_pack`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-task/src/export.rs#L315) decides the delivery conversion. [`frame_downloaded`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-task/src/export.rs#L548) can apply the output transform and pack GPU data before readback. Four 8-bit components occupy one quarter of RGBA32F. Inspect actual format and fallback before estimating savings. A second display transform here would change the output.
+3. Trace [`audio_downloaded`](https://github.com/OakVideoEditorCommunity/quercus-engine/blob/2e629cdcd3362f3fa02de41c21241c439ba7e6b8/crates/quercus-task/src/export.rs#L644) separately. Compare a short export with audio only, video only, then both. Use an impulse and a visible cut at a known rational time. Measure the first offset and the offset near the end. A constant delay and a growing drift suggest different causes.
+
+---
+
+[← 03 · Video tasks, scheduling and OFX](03-render.md) · [05 · Storage, binding and deferred writes →](05-storage.md)
