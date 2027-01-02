@@ -114,6 +114,16 @@ impl Drop for Code {
 		}
 	}
 }
+// The process may exit with compilation still in flight after the last player
+// was dropped. Drain the active job (including an unpublished Code's Drop)
+// before LLVM's global destructors run. Never wait under the Windows loader lock.
+#[cfg(unix)]
+static STOPPED: Mutex<bool> = Mutex::new(false);
+#[cfg(unix)]
+extern "C" fn stop_compilation() {
+	*STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = true;
+}
+
 fn compile(body: &str) -> Option<Code> {
 	static LLVM: OnceLock<Option<Library>> = OnceLock::new();
 	// SAFETY: fixed system library paths, LLVM 23 C signatures. Resolve every
@@ -158,6 +168,11 @@ fn compile(body: &str) -> Option<Code> {
 						}
 					);
 					(l.get::<unsafe extern "C" fn()>(name.as_bytes()).ok()?)();
+				}
+				// Register after dlopen so this handler runs first (LIFO).
+				#[cfg(unix)]
+				if libc::atexit(stop_compilation) != 0 {
+					return None;
 				}
 				Some(l)
 			})
@@ -285,6 +300,12 @@ impl Prepared {
 					.name("quercus-orc".into())
 					.spawn(move || {
 						for (key, slot) in rx {
+							#[cfg(unix)]
+							let running = STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+							#[cfg(unix)]
+							if *running {
+								break;
+							}
 							if let Some(slot) = slot.upgrade() {
 								let _ = slot.set(compile(&key));
 							}
