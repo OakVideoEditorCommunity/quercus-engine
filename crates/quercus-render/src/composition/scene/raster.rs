@@ -367,9 +367,12 @@ impl Pass<'_> {
 				}
 				Kind::Solid(size, c) => (*size, Image::Solid(*c)),
 				Kind::Media(size, name) => {
-					let count = bytes(*size)?;
+					let count = super::media_bytes(*size)?;
 					if let Some(media) = self.media.as_mut() {
-						let scaled = size.map(|v| v.div_ceil(self.divider));
+						let mut scaled = size.map(|v| v.div_ceil(self.divider));
+						if let Some(gpu) = self.gpu {
+							scaled = gpu.media_extent(scaled)?;
+						}
 						let data =
 							media
 								.fetch(name, scaled, t, self.gpu.is_some())
@@ -493,7 +496,7 @@ impl Pass<'_> {
 				};
 				routed.insert(*id, tex);
 			}
-			let cost = bytes(size)? * 4;
+			let cost = super::media_bytes(size)? * 4;
 			let cache = self
 				.gpu
 				.filter(|g| !content.effects.is_empty() && g.fits(cost))
@@ -541,7 +544,7 @@ impl Pass<'_> {
 			// Keep parent coordinates in full-resolution scene space. Only
 			// map into preview space at the point of rasterization.
 			let scaled = |mut matrix: Matrix| {
-				if self.divider != 1 {
+				if self.divider != 1 || native != size {
 					for (i, row) in matrix.iter_mut().enumerate() {
 						let scale = canvas_size[i] as f64 / scene.size[i] as f64;
 						for j in 0..2 {
@@ -876,7 +879,7 @@ impl Project {
 			media: Some(media),
 			error: None,
 			requests: vec![],
-			remaining: 384 * 1024 * 1024,
+			remaining: 768 * 1024 * 1024,
 		};
 		pass.paint(&self.root, time)
 			.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))
@@ -898,7 +901,7 @@ impl Project {
 			media: None,
 			error: None,
 			requests: vec![],
-			remaining: 384 * 1024 * 1024,
+			remaining: 768 * 1024 * 1024,
 		};
 		let output = pass.paint(&self.root, t)?;
 		match pass.input {
@@ -936,7 +939,7 @@ impl Project {
 			media: Some(media),
 			error: None,
 			requests: vec![],
-			remaining: 384 * 1024 * 1024,
+			remaining: 768 * 1024 * 1024,
 		};
 		let buffer = if time.numerator() < 0 || time >= self.root.duration {
 			gpu.canvas(bytes(size)?)?

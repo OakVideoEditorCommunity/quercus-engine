@@ -1277,7 +1277,16 @@ fn open_decoder(
 	// the victim is dropped here, but an in-flight render holds its own
 	// Arc — the FFmpeg context (and its GPU surface pool) dies with the
 	// last reference.
-	while cache.len() >= MAX_CACHED_DECODERS {
+	// Reserve room for companion audio streams without raising the GPU surface budget.
+	while cache.len() >= 2 * MAX_CACHED_DECODERS
+		|| (cache.len() >= MAX_CACHED_DECODERS
+			&& decoder.hardware_decoding()
+			&& cache
+				.values()
+				.filter(|(d, _)| d.hardware_decoding())
+				.count()
+				>= MAX_CACHED_DECODERS)
+	{
 		let Some(victim) = eviction_victim(&cache) else {
 			break;
 		};

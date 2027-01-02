@@ -148,6 +148,28 @@ impl Gpu {
 		Ok(dst)
 	}
 	// The public RGBA8 byte count is also the number of float channels.
+	// Fit a decoded source to one RGBAF32 binding. Keep the original
+	// layer geometry for anchors, masks and transforms.
+	pub(super) fn media_extent(&self, size: [u32; 2]) -> Result<[u32; 2], &'static str> {
+		let fits = |s: [u32; 2]| self.compute.check_size(super::media_bytes(s)?);
+		if fits(size).is_ok() {
+			return Ok(size);
+		}
+		let longest = size[0].max(size[1]);
+		let scaled = |n: u32| size.map(|v| ((v as u64 * n as u64) / longest as u64).max(1) as u32);
+		let (mut lo, mut hi) = (1, longest);
+		while hi - lo > 1 {
+			let mid = lo + (hi - lo) / 2;
+			if fits(scaled(mid)).is_ok() {
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+		fits(scaled(lo))?;
+		Ok(scaled(lo))
+	}
+
 	pub(super) fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
 		self.compute.canvas(channels)
 	}
@@ -291,7 +313,7 @@ impl Gpu {
 	// Media and node outputs already carry scene-linear working values.
 	pub(super) fn pack(&self, tex: &Texture) -> Result<Buffer, &'static str> {
 		let (w, h) = tex.size();
-		let channels = super::bytes([w as u32, h as u32])?;
+		let channels = super::media_bytes([w as u32, h as u32])?;
 		if tex.format() != PixelFormat::F32 {
 			return Err("expected working F32 texture");
 		}

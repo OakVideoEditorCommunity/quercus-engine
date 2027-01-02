@@ -787,13 +787,19 @@ pub fn import_aep(data: &[u8]) -> Option<Vec<u8>> {
 			let doc = import
 				.scene(id, &mut vec![])
 				.map(|root| json!({"version":1,"root":root}));
-			if let Some(document) = doc.filter(|v| Project::load(v.to_string().as_bytes()).is_ok())
-			{
+			let mut reason = "unsupported layout or import limit";
+			if let Some(document) = doc.filter(|v| match Project::load(v.to_string().as_bytes()) {
+				Ok(_) => true,
+				Err(e) => {
+					reason = e;
+					false
+				}
+			}) {
 				compositions.push(json!({"id":id,"name":name,"fps":fps,"referenced":referenced.contains(&id),"document":document}));
 			} else {
-				import.warnings.push(format!(
-					"{id}: scene rejected (unsupported layout, limits or invalid values)"
-				))
+				import
+					.warnings
+					.push(format!("{id} {name}: scene rejected ({reason})"))
 			}
 		} else if let Some(pin) = item.child(b"Pin ") {
 			if pin.get(b"opti").is_some_and(|o| o.starts_with(b"Soli")) {

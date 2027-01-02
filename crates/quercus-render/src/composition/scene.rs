@@ -219,6 +219,14 @@ pub(super) fn bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
 	Ok(pixels as usize * 4)
 }
 
+// Collected stills can exceed the composition raster limit. Keep artwork and output budgets unchanged.
+fn media_bytes([w, h]: [u32; 2]) -> Result<usize, &'static str> {
+	if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 8192 * 4320 {
+		return Err("invalid media size");
+	}
+	Ok(w as usize * h as usize * 4)
+}
+
 fn compile_keys(track: &mut KeyframeTrack, keys: Vec<Point>) -> Result<(), &'static str> {
 	for k in keys {
 		let time = seconds(k.time)?;
@@ -378,7 +386,7 @@ impl Scene {
 					Kind::Solid(size, rgba)
 				}
 				Source::Media { size, name } => {
-					bytes(size)?;
+					media_bytes(size)?;
 					Kind::Media(size, name)
 				}
 			};
@@ -452,4 +460,13 @@ impl Project {
 	pub fn save(&self) -> &[u8] {
 		&self.json
 	}
+}
+
+#[test]
+fn large_collected_stills_do_not_expand_the_output_limit() {
+	assert!(bytes([6720, 4480]).is_err());
+	assert!(media_bytes([6720, 4480]).is_ok());
+	assert!(media_bytes([10573, 1500]).is_ok());
+	assert!(media_bytes([0, 1]).is_err());
+	assert!(media_bytes([u32::MAX, u32::MAX]).is_err());
 }
