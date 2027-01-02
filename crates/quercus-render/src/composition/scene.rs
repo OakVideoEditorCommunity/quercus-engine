@@ -87,6 +87,8 @@ struct Item {
 	effects: Vec<stack::Effect>,
 	#[serde(default)]
 	curves: BTreeMap<String, Vec<Point>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	base_values: BTreeMap<String, f64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -308,6 +310,17 @@ impl Scene {
 				}
 			}
 			t.expressions = item.expressions.into_iter().map(|(name,expr)|(name,expression::Program::prepare(expr))).collect();
+			// Static values use the same sampler without exposing synthetic keys in the document.
+			for (name, value) in item.base_values {
+				let (track, _) = t.property(&name).ok_or("unknown property")?;
+				if item.curves.get(&name).is_some_and(|keys| !keys.is_empty()) {
+					continue;
+				}
+				compile_keys(track, vec![Point {
+					time: zero(), value, mode: Mode::Hold,
+					incoming: (0., 0.), outgoing: (0., 0.),
+				}])?;
+			}
 			for (name, keys) in item.curves {
 				let (track, _) = t.property(&name).ok_or("unknown property")?;
 				compile_keys(track, keys)?;
