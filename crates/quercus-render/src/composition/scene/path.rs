@@ -39,6 +39,27 @@ impl Mask {
 		native: [u32; 2],
 		time: Rational,
 	) -> Result<raster::Image<'a>, &'static str> {
+		let key = if let Some(g) = gpu.filter(|_| self.keys.len() == 1) {
+			use sha2::{Digest, Sha256};
+			let mut hash = Sha256::new();
+			hash.update(b"coverage-v1");
+			for n in size.into_iter().chain(native) {
+				hash.update(n.to_le_bytes());
+			}
+			hash.update(serde_json::to_vec(self).map_err(|_| "invalid mask")?);
+			let key = hash.finalize().into();
+			if let Some(buf) = g.lookup(key) {
+				return Ok(raster::Image::Device(g.layer(
+					&image,
+					size,
+					[1.; 2],
+					Some((&buf, self.invert)),
+				)?));
+			}
+			Some(key)
+		} else {
+			None
+		};
 		let mut pb = PathBuilder::new();
 		append(&mut pb, &self.keys, self.closed, time);
 		let [w, h] = size;
@@ -72,7 +93,7 @@ impl Mask {
 				&image,
 				size,
 				[1.; 2],
-				Some((&mask, self.invert)),
+				Some((&g.coverage(&mask, key), self.invert)),
 			)?));
 		}
 		for (j, d) in mask.chunks_exact_mut(4).enumerate() {

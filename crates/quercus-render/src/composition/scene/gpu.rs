@@ -8,7 +8,7 @@ use std::sync::Mutex;
 struct Nodes {
 	limit: usize,
 	used: usize,
-	entries: VecDeque<([u8; 32], usize, Buffer)>,
+	entries: VecDeque<([u8; 32], usize, Buffer, bool)>,
 }
 pub(in crate::composition) struct Gpu {
 	nodes: Mutex<Nodes>,
@@ -64,7 +64,7 @@ impl Gpu {
 				}
 				Ok(hash.finalize().into())
 			},
-			|| Ok(self.upload_encoded(&vector.draw(time, size)?, false)),
+			|| Ok(self.upload_encoded(&vector.draw(time, size)?)),
 		)
 	}
 	fn cached(
@@ -86,6 +86,15 @@ impl Gpu {
 		self.remember(key, cost, &out);
 		Ok(out)
 	}
+	pub(super) fn coverage(&self, mask: &[u8], key: Option<[u8; 32]>) -> Buffer {
+		let mut alpha: Vec<u8> = mask.chunks_exact(4).map(|p| p[3]).collect();
+		alpha.resize(alpha.len().next_multiple_of(16), 0);
+		let buffer = self.compute.upload(&alpha);
+		if let Some(key) = key {
+			self.store(key, alpha.len(), &buffer, true);
+		}
+		buffer
+	}
 	pub(super) fn fits(&self, cost: usize) -> bool {
 		cost <= self.nodes.lock().unwrap().limit
 	}
@@ -98,17 +107,28 @@ impl Gpu {
 		Some(hit)
 	}
 	pub(super) fn remember(&self, key: [u8; 32], cost: usize, out: &Buffer) {
+		self.store(key, cost, out, false)
+	}
+	fn store(&self, key: [u8; 32], cost: usize, out: &Buffer, coverage: bool) {
 		let mut cache = self.nodes.lock().unwrap();
 		if cost > cache.limit {
 			return;
 		}
 		while cache.used + cost > cache.limit || cache.entries.len() >= 128 {
-			let Some(old) = cache.entries.pop_back() else {
+			// Avoid evicting expensive feathered masks on every large artwork upload.
+			let victim = cache.entries.iter().rposition(|e| !e.3);
+			if !coverage && victim.is_none() {
+				return;
+			}
+			let Some(old) = victim
+				.and_then(|i| cache.entries.remove(i))
+				.or_else(|| cache.entries.pop_back())
+			else {
 				return;
 			};
 			cache.used -= old.1;
 		}
-		cache.entries.push_front((key, cost, out.clone()));
+		cache.entries.push_front((key, cost, out.clone(), coverage));
 		cache.used += cost;
 	}
 	pub(in crate::composition) fn name(&self) -> String {
@@ -121,14 +141,14 @@ impl Gpu {
 		image: &Image,
 		size: [u32; 2],
 		color: [f32; 2],
-		mask: Option<(&[u8], bool)>,
+		mask: Option<(&Buffer, bool)>,
 	) -> Result<Buffer, &'static str> {
 		let dst = self.canvas(super::bytes(size)?)?;
 		// Path rasterizers supply coverage, not encoded color.
-		let coverage = mask.map(|(pixels, _)| self.upload_encoded(pixels, true));
-		self.draw(
+		let coverage = mask.map(|(pixels, _)| pixels);
+		self.draw_impl(
 			&dst,
-			coverage.as_ref(),
+			coverage,
 			size,
 			size,
 			image,
@@ -144,6 +164,8 @@ impl Gpu {
 					Matte::Alpha
 				}
 			}),
+			[0.; 16],
+			mask.is_some(),
 		)?;
 		Ok(dst)
 	}
@@ -175,13 +197,13 @@ impl Gpu {
 	}
 	// Encoded host artwork enters the working space once, before sampling.
 	// Decode host inputs using the engine's existing color math.
-	fn upload_encoded(&self, pixels: &[u8], mask: bool) -> Buffer {
+	fn upload_encoded(&self, pixels: &[u8]) -> Buffer {
 		let mut dst = vec![0u8; pixels.len() * 4];
 		{
 			for (v, out) in pixels.iter().zip(dst.chunks_exact_mut(4)) {
 				out.copy_from_slice(&(*v as f32 / 255.).to_le_bytes());
 			}
-			if !mask {
+			{
 				use quercus_core::colormath::*;
 				decode_to_acescg_bytes(
 					&mut dst,
@@ -228,6 +250,27 @@ impl Gpu {
 		matte: Option<Matte>,
 		fx: [f32; 16],
 	) -> Result<(), &'static str> {
+		self.draw_impl(
+			dst, previous, canvas, size, image, matrix, opacity, color, blend, clock, matte, fx,
+			false,
+		)
+	}
+	fn draw_impl(
+		&self,
+		dst: &Buffer,
+		previous: Option<&Buffer>,
+		canvas: [u32; 2],
+		size: [u32; 2],
+		image: &Image<'_>,
+		matrix: Matrix,
+		opacity: f64,
+		color: [f32; 2],
+		blend: u32,
+		clock: f32,
+		matte: Option<Matte>,
+		fx: [f32; 16],
+		packed: bool,
+	) -> Result<(), &'static str> {
 		let [[a, b, c], [d, e, f]] = matrix;
 		let det = a * e - b * d;
 		if det == 0. {
@@ -253,6 +296,8 @@ impl Gpu {
 		}
 		let matte = match matte {
 			None => 0,
+			Some(Matte::Alpha) if packed => 5,
+			Some(Matte::InvertedAlpha) if packed => 6,
 			Some(Matte::Alpha) => 1,
 			Some(Matte::InvertedAlpha) => 2,
 			Some(Matte::Luma) => 3,
@@ -294,10 +339,10 @@ impl Gpu {
 							.finalize()
 							.into())
 					},
-					|| Ok(self.upload_encoded(pixels, false)),
+					|| Ok(self.upload_encoded(pixels)),
 				)?
 			} else {
-				self.upload_encoded(pixels, false)
+				self.upload_encoded(pixels)
 			};
 			&uploaded
 		};

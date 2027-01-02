@@ -127,6 +127,7 @@ pub fn shared() -> Option<Box<dyn CompositionDevice>> {
 }
 
 struct Compute {
+	allocated: std::sync::atomic::AtomicU64,
 	// Track successful layer submissions for this player, excluding texture bridges.
 	paths: std::sync::atomic::AtomicU8,
 	ctx: Arc<GpuContext>,
@@ -244,6 +245,7 @@ impl Compute {
 			.and_then(|n| n.storage(&queue, 16, Some(&[0; 16])))
 			.unwrap_or(dummy);
 		Some(Self {
+			allocated: Default::default(),
 			paths: Default::default(),
 			native: kernels.native,
 			sizes_binding: kernels.sizes_binding,
@@ -319,6 +321,15 @@ impl CompositionDevice for Compute {
 	// The public RGBA8 byte count is also the number of float channels.
 	fn canvas(&self, channels: usize) -> Result<Buffer, &'static str> {
 		let size = self.check_size(channels)?;
+		// Submitted dispatches retain their buffers until completion. Bound the
+		// allocation burst even when a deep scene never needs a CPU readback.
+		use std::sync::atomic::Ordering;
+		if self.allocated.fetch_add(size, Ordering::Relaxed) + size > 768 << 20 {
+			self.allocated.store(size, Ordering::Relaxed);
+			if !self.ctx.wait_idle_for(std::time::Duration::from_secs(5)) {
+				return Err("composition queue timeout");
+			}
+		}
 
 		if let Some(b) = self
 			.native
@@ -558,7 +569,11 @@ fn validate_dispatch(
 	} else {
 		pixels(word(2), word(3))
 	};
-	let matte = if word(14) == 0 { 1 } else { dst };
+	let matte = match word(14) {
+		0 => 1,
+		5 | 6 => dst.div_ceil(16),
+		_ => dst,
+	};
 	if [src, dst, matte]
 		.into_iter()
 		.zip(lengths)

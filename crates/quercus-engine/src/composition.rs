@@ -232,9 +232,11 @@ pub unsafe extern "C" fn quercus_composition_player_copy(
 			s.error = "Invalid denominator".into();
 			return 0;
 		}
-		match s
-			.player
-			.preview(quercus_core::Rational::new(num.into(), den.into()), divider)
+		match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			s.player
+				.preview(quercus_core::Rational::new(num.into(), den.into()), divider)
+		}))
+		.unwrap_or_else(|_| Err("GPU preview failed".into()))
 		{
 			Ok(frame) => {
 				owned = frame;

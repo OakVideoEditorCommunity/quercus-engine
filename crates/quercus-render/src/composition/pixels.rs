@@ -308,6 +308,28 @@ fn animated_mask() {
 	assert_eq!(p.render([1, 1], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 255]);
 }
 #[test]
+fn packed_mask_gpu() {
+	use super::{Rational, playback::Media, scene::gpu::Gpu};
+	let Some(gpu) = Gpu::new() else {
+		quercus_core::backend::skip_or_fail_gpu("packed coverage");
+		return;
+	};
+	gpu.reserve_nodes(1024 * 1024);
+	for invert in [false, true] {
+		let root = json!({"size":[19,3],"duration":[1,1],"layers":[{"id":1,"source":{"solid":{"size":[19,3],"rgba":[255,0,0,255]}},"masks":[{"invert":invert,"feather":2,"keys":[{"time":[0,1],"vertices":[[1,0,0,0,0,0],[16,0,0,0,0,0],[16,3,0,0,0,0],[1,3,0,0,0,0]]}]}]}]});
+		let p = Project::load(json!({"version":1,"root":root}).to_string().as_bytes()).unwrap();
+		let expected = p.render([0, 1], &[]).unwrap();
+		for n in 0..2 {
+			let actual = p
+				.render_media(Rational::new(n, 2), &mut Media::default(), Some(&gpu), 1)
+				.unwrap();
+			for (a, b) in actual.chunks_exact(4).zip(expected.chunks_exact(4)) {
+				assert!(a[3].abs_diff(b[3]) <= 1);
+			}
+		}
+	}
+}
+#[test]
 fn linked_and_looped() {
 	let p=project(json!([{"id":2,"source":"null","curves":{"x":[{"time":[0,1],"value":1}]}},{"id":1,"source":{"solid":{"size":[1,1],"rgba":[255,0,0,255]}},"curves":{"opacity":[{"time":[0,1],"value":0},{"time":[1,1],"value":1}]},"expressions":{"x":{"add":[{"property":[2,"x"]},{"sin":{"constant":0}}]},"opacity":{"loop":1}}}])).unwrap();
 	assert_eq!(p.render([3, 2], &[]).unwrap(), [0, 0, 0, 0, 255, 0, 0, 128]);

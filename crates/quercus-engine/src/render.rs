@@ -444,115 +444,121 @@ pub unsafe extern "C" fn quercus_render_preview_f32_or_fd(
 	if !info.is_null() {
 		unsafe { info.write_bytes(0, 7) };
 	}
-	use quercus_core::colormath::{OutputColorSpec, WorkingColorSpace, working_to_display_target};
-	use quercus_render::eval;
-	let (Some(handle), Some(viewer)) = (unsafe { project.as_ref() }, NodeId::from_identity(viewer))
-	else {
-		return -1;
-	};
-	if dst.is_null() || width <= 0 || height <= 0 || time.den <= 0 || time.num < 0 {
-		return -1;
-	}
-	let Some(count) = (width as usize)
-		.checked_mul(height as usize)
-		.and_then(|v| v.checked_mul(4))
-	else {
-		return -1;
-	};
-	if count > dst_capacity || count > (i32::MAX as usize) / 4 {
-		return -1;
-	}
-	let project = handle.project();
-	let time = time.to_native();
-	let working = quercus_core::color::pipeline_working_space();
-	let render = || {
-		if track == crate::node::quercus_node_id_invalid() {
-			render_viewer_texture(project, viewer, time, width, height)
-		} else {
-			let track = NodeId::from_identity(track).ok_or("invalid track")?;
-			eval::render_graph_track_frame(project, viewer, track, time, (width, height))
-				.map_err(|e| e.to_string())
-		}
-	};
-	let (texture, hdr) = eval::preview_light(render);
-	let Ok(texture) = texture else {
-		return -1;
-	};
-	let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
-	// The compatibility ABI needs one host copy even for a GPU viewer.
-	// Transform before that copy, retaining the source until readback succeeds.
-	if let Some(display) = preview_gpu::display_texture(&texture, working, pq)
-		&& let quercus_core::texture::Texture::Gpu { ctx, token, .. } = &display
-		&& let Some(gpu) = ctx
-			.as_any()
-			.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
-	{
-		#[cfg(target_os = "linux")]
-		if !info.is_null()
-			&& display.size() == (width, height)
-			&& gpu.export_gl_memory(*token).is_ok()
-		{
-			use std::os::fd::IntoRawFd;
-			// SAFETY: display is a fresh, unshared transform destination. It
-			// must never be used again after initiating ownership transfer.
-			if let Ok((fd, metadata)) = unsafe { gpu.release_display_fd(*token) } {
-				unsafe {
-					info.copy_from_nonoverlapping(metadata.as_ptr(), 6);
-					info.add(6).write(fd.into_raw_fd() as u64 + 1);
-				}
-				return i32::from(pq);
-			}
-			// A failed handoff may have released display. Convert the retained
-			// working texture instead, without re-running any plugin.
-		} else {
-			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
-			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
-				return i32::from(pq);
-			}
-		}
-		#[cfg(not(target_os = "linux"))]
-		{
-			let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
-			if gpu.read_display_f32(*token, (width, height), out).is_ok() {
-				return i32::from(pq);
-			}
-		}
-	}
-	// Consume the CPU texture instead of cloning a complete frame. The
-	// GPU path still needs one download. Neither buffer escapes this call.
-	let mut frame = match texture {
-		quercus_core::texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
-		other => match other.to_frame() {
-			Ok(frame) => frame,
-			Err(_) => return -1,
-		},
-	};
-	let mut scratch;
-	let pixels = if let Some(samples) = preview_samples(&mut frame, width, height) {
-		samples
-	} else {
-		let Ok(packed) = frame_to_f32_samples(&frame, width, height) else {
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		use quercus_core::colormath::{
+			OutputColorSpec, WorkingColorSpace, working_to_display_target,
+		};
+		use quercus_render::eval;
+		let (Some(handle), Some(viewer)) =
+			(unsafe { project.as_ref() }, NodeId::from_identity(viewer))
+		else {
 			return -1;
 		};
-		scratch = packed;
-		scratch.as_mut_slice()
-	};
-	let target = if pq {
-		for pixel in pixels.chunks_exact_mut(4) {
-			for c in &mut pixel[..3] {
-				*c *= eval::PREVIEW_WHITE;
+		if dst.is_null() || width <= 0 || height <= 0 || time.den <= 0 || time.num < 0 {
+			return -1;
+		}
+		let Some(count) = (width as usize)
+			.checked_mul(height as usize)
+			.and_then(|v| v.checked_mul(4))
+		else {
+			return -1;
+		};
+		if count > dst_capacity || count > (i32::MAX as usize) / 4 {
+			return -1;
+		}
+		let project = handle.project();
+		let time = time.to_native();
+		let working = quercus_core::color::pipeline_working_space();
+		let render = || {
+			if track == crate::node::quercus_node_id_invalid() {
+				render_viewer_texture(project, viewer, time, width, height)
+			} else {
+				let track = NodeId::from_identity(track).ok_or("invalid track")?;
+				eval::render_graph_track_frame(project, viewer, track, time, (width, height))
+					.map_err(|e| e.to_string())
+			}
+		};
+		let (texture, hdr) = eval::preview_light(render);
+		let Ok(texture) = texture else {
+			return -1;
+		};
+		let pq = working == WorkingColorSpace::AcesCg && (hdr || force_pq);
+		// The compatibility ABI needs one host copy even for a GPU viewer.
+		// Transform before that copy, retaining the source until readback succeeds.
+		if let Some(display) = preview_gpu::display_texture(&texture, working, pq)
+			&& let quercus_core::texture::Texture::Gpu { ctx, token, .. } = &display
+			&& let Some(gpu) = ctx
+				.as_any()
+				.and_then(|any| any.downcast_ref::<quercus_core::backend::GpuContext>())
+		{
+			#[cfg(target_os = "linux")]
+			if !info.is_null()
+				&& display.size() == (width, height)
+				&& gpu.export_gl_memory(*token).is_ok()
+			{
+				use std::os::fd::IntoRawFd;
+				// SAFETY: display is a fresh, unshared transform destination. It
+				// must never be used again after initiating ownership transfer.
+				if let Ok((fd, metadata)) = unsafe { gpu.release_display_fd(*token) } {
+					unsafe {
+						info.copy_from_nonoverlapping(metadata.as_ptr(), 6);
+						info.add(6).write(fd.into_raw_fd() as u64 + 1);
+					}
+					return i32::from(pq);
+				}
+				// A failed handoff may have released display. Convert the retained
+				// working texture instead, without re-running any plugin.
+			} else {
+				let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+				if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+					return i32::from(pq);
+				}
+			}
+			#[cfg(not(target_os = "linux"))]
+			{
+				let out = unsafe { std::slice::from_raw_parts_mut(dst.cast(), count) };
+				if gpu.read_display_f32(*token, (width, height), out).is_ok() {
+					return i32::from(pq);
+				}
 			}
 		}
-		OutputColorSpec::from_settings("bt2020", "pq")
-	} else {
-		OutputColorSpec::from_settings("srgb", "srgb")
-	};
-	working_to_display_target(pixels, working, target);
-	if pixels.len() != count {
-		return -1;
-	}
-	unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, count) };
-	i32::from(pq)
+		// Consume the CPU texture instead of cloning a complete frame. The
+		// GPU path still needs one download. Neither buffer escapes this call.
+		let mut frame = match texture {
+			quercus_core::texture::Texture::Cpu(frame) => std::sync::Arc::unwrap_or_clone(frame),
+			other => match other.to_frame() {
+				Ok(frame) => frame,
+				Err(_) => return -1,
+			},
+		};
+		let mut scratch;
+		let pixels = if let Some(samples) = preview_samples(&mut frame, width, height) {
+			samples
+		} else {
+			let Ok(packed) = frame_to_f32_samples(&frame, width, height) else {
+				return -1;
+			};
+			scratch = packed;
+			scratch.as_mut_slice()
+		};
+		let target = if pq {
+			for pixel in pixels.chunks_exact_mut(4) {
+				for c in &mut pixel[..3] {
+					*c *= eval::PREVIEW_WHITE;
+				}
+			}
+			OutputColorSpec::from_settings("bt2020", "pq")
+		} else {
+			OutputColorSpec::from_settings("srgb", "srgb")
+		};
+		working_to_display_target(pixels, working, target);
+		if pixels.len() != count {
+			return -1;
+		}
+		unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, count) };
+		i32::from(pq)
+	}))
+	.unwrap_or(-1)
 }
 
 /// Render a sequence or video-footage viewer to an F32 RGBA texture.

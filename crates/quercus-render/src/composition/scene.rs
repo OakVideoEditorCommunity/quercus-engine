@@ -188,6 +188,7 @@ struct Shutter {
 }
 
 pub(super) struct Content {
+	child_key: Option<std::sync::Arc<[u8; 32]>>,
 	graph_output: Option<u64>,
 	node_only: bool,
 	shutter: Option<Shutter>,
@@ -252,6 +253,7 @@ impl Scene {
 		self,
 		depth: u8,
 		art_left: &mut usize,
+		children: &mut BTreeMap<[u8; 32], std::sync::Arc<[u8; 32]>>,
 	) -> Result<Composition<Content>, &'static str> {
 		if depth > 12 || self.layers.len() > 4096 {
 			return Err("scene limit exceeded");
@@ -335,6 +337,7 @@ impl Scene {
 				let (track, _) = t.property(&name).ok_or("unknown property")?;
 				compile_keys(track, keys)?;
 			}
+			let mut child_key = None;
 			let kind = match item.source {
 				Source::Branch { layer } => Kind::Branch(layer),
 				Source::Vector(mut v) => {
@@ -380,7 +383,18 @@ impl Scene {
 					bytes(size)?;
 					Kind::Art(art::Artwork::new(size, rgba, None))
 				}
-				Source::Comp(s) => Kind::Comp(s.compile(depth + 1, art_left)?),
+				Source::Comp(s) => {
+					use sha2::{Digest, Sha256};
+					let key: [u8; 32] =
+						Sha256::digest(serde_json::to_vec(&s).map_err(|_| "invalid child")?).into();
+					child_key = Some(
+						children
+							.entry(key)
+							.or_insert_with(|| std::sync::Arc::new(key))
+							.clone(),
+					);
+					Kind::Comp(s.compile(depth + 1, art_left, children)?)
+				}
 				Source::Solid { size, rgba } => {
 					bytes(size)?;
 					Kind::Solid(size, rgba)
@@ -415,6 +429,7 @@ impl Scene {
 			layers.push(Layer {
 				id: item.id,
 				source: Content {
+					child_key,
 					graph_output: item.graph_output,
 					node_only: item.node_only,
 					shutter: item.shutter,
@@ -452,7 +467,9 @@ impl Project {
 		}
 		let json = serde_json::to_vec(&doc).map_err(|_| "serialization failed")?;
 		Ok(Self {
-			root: doc.root.compile(0, &mut (256 * 1024 * 1024))?,
+			root: doc
+				.root
+				.compile(0, &mut (256 * 1024 * 1024), &mut BTreeMap::new())?,
 			json,
 		})
 	}

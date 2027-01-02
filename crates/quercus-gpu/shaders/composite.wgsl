@@ -11,7 +11,7 @@ struct Params {
 }
 @group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> canvas: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> matte: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> matte: array<vec4<u32>>;
 @group(0) @binding(3) var<uniform> p: Params;
 
 fn adjust(c: vec4<f32>) -> vec4<f32> {
@@ -165,9 +165,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var coverage=p.x.w;
     if p.flags.z!=0u {
-        let m=matte[idx];
-        var factor=m.a;
-        if p.flags.z>=3u {factor*=dot(m.rgb,vec3<f32>(0.27222872,0.67408177,0.05368952));}
+        var factor=0.0;
+        if p.flags.z==5u || p.flags.z==6u {
+            let word=matte[idx/16u][(idx/4u)%4u];
+            factor=f32((word >> ((idx%4u)*8u)) & 255u)/255.0;
+        } else {
+            let m=bitcast<vec4<f32>>(matte[idx]);
+            factor=m.a;
+            if p.flags.z>=3u {factor*=dot(m.rgb,vec3<f32>(0.27222872,0.67408177,0.05368952));}
+        }
         factor=clamp(factor,0.0,1.0);
         if (p.flags.z&1u)==0u {factor=1.0-factor;}
         coverage*=factor;

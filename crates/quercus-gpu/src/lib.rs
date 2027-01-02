@@ -72,7 +72,15 @@ pub fn compile(source: &str, name: &str, target: Target) -> Result<Artifact, Str
 						size: naga::VectorSize::Quad,
 						scalar: naga::Scalar::F32
 					}
-				) =>
+				) || (b.binding == 2
+					&& access == S::LOAD
+					&& matches!(
+						module.types[*base].inner,
+						T::Vector {
+							size: naga::VectorSize::Quad,
+							scalar: naga::Scalar::U32
+						}
+					)) =>
 				{
 					if access.contains(S::STORE) {
 						Resource::ReadWrite

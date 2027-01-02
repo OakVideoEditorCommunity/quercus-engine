@@ -159,6 +159,9 @@ fn mask(m: Matte, p: &[u8]) -> f64 {
 	}
 }
 struct Pass<'a> {
+	// Local to one sample and device. Parent transforms and masks remain independent.
+	children: HashMap<([u8; 32], i64, i64), (usize, usize, quercus_core::backend::compute::Buffer)>,
+	child_bytes: usize,
 	gpu: Option<&'a gpu::Gpu>,
 	media: Option<&'a mut Media>,
 	error: Option<String>,
@@ -408,7 +411,38 @@ impl Pass<'_> {
 						.remaining
 						.checked_sub(cost)
 						.ok_or("nested frame budget exceeded")?;
-					let frame = self.paint(child, t)?;
+					let extent = child.size.map(|v| v.div_ceil(self.divider));
+					let size = bytes(extent)? * 4;
+					let key = content
+						.child_key
+						.as_ref()
+						.filter(|k| self.gpu.is_some() && Arc::strong_count(k) > 1)
+						.map(|k| (**k, t.numerator(), t.denominator()));
+					let frame = if let Some(hit) = key.and_then(|k| self.children.get(&k)) {
+						Image::Device(hit.2.clone())
+					} else {
+						let frame = self.paint(child, t)?;
+						if let (Some(key), Image::Device(b)) = (key, &frame) {
+							let uses = Arc::strong_count(content.child_key.as_ref().unwrap());
+							// Prefer widely reused branches over incidental duplicate leaves.
+							while self.child_bytes + size > 256 << 20 {
+								let Some((&victim, _)) = self
+									.children
+									.iter()
+									.filter(|(_, v)| v.0 < uses)
+									.min_by_key(|(_, v)| v.0)
+								else {
+									break;
+								};
+								self.child_bytes -= self.children.remove(&victim).unwrap().1;
+							}
+							if self.child_bytes + size <= 256 << 20 {
+								self.children.insert(key, (uses, size, b.clone()));
+								self.child_bytes += size;
+							}
+						}
+						frame
+					};
 					self.remaining += cost;
 					(child.size.map(|v| v.div_ceil(self.divider)), frame)
 				}
@@ -873,6 +907,8 @@ impl Project {
 		divider: u32,
 	) -> Result<Image<'a>, String> {
 		let mut pass = Pass {
+			children: HashMap::new(),
+			child_bytes: 0,
 			input: None,
 			gpu,
 			divider,
@@ -895,6 +931,8 @@ impl Project {
 			return Err("outside composition");
 		}
 		let mut pass = Pass {
+			children: HashMap::new(),
+			child_bytes: 0,
 			input: frames,
 			gpu: None,
 			divider: 1,
@@ -933,6 +971,8 @@ impl Project {
 	) -> Result<quercus_core::texture::Texture, String> {
 		let size = self.root.size;
 		let mut pass = Pass {
+			children: HashMap::new(),
+			child_bytes: 0,
 			input: None,
 			gpu: Some(gpu),
 			divider: 1,
