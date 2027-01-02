@@ -232,3 +232,9 @@ impl Vector {
 		Ok(data)
 	}
 }
+
+impl Vector {
+	pub(super) fn animated(&self) -> bool {
+		self.shapes.iter().any(|s| !s.operators.is_empty() || s.contours.iter().any(|c| c.keys.len() > 1))
+	}
+}

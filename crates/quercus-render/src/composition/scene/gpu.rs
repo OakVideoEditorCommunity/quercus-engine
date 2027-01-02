@@ -2,7 +2,16 @@
 use super::super::playback::Target;
 use super::{raster::Image, Blend, Matrix, Matte};
 use quercus_core::backend::compute::{self, Buffer, CompositionDevice};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+#[derive(Default)]
+struct Nodes {
+	limit: usize,
+	used: usize,
+	entries: VecDeque<([u8; 32], usize, Buffer)>,
+}
 pub(in crate::composition) struct Gpu {
+	nodes: Mutex<Nodes>,
 	compute: Box<dyn CompositionDevice>,
 	#[cfg(test)]
 	pub(in crate::composition) reads: std::sync::atomic::AtomicUsize,
@@ -11,9 +20,87 @@ impl Gpu {
 	pub(in crate::composition) fn new() -> Option<Self> {
 		Some(Self {
 			compute: compute::shared()?,
+			nodes: Default::default(),
 			#[cfg(test)]
 			reads: Default::default(),
 		})
+	}
+	#[cfg(test)]
+	pub(in crate::composition) fn node_count(&self) -> usize {
+		self.nodes.lock().unwrap().entries.len()
+	}
+	pub(in crate::composition) fn reserve_nodes(&self, budget: usize) -> usize {
+		let mut cache = self.nodes.lock().unwrap();
+		let limit = (budget / 3).min(128 << 20);
+		if cache.limit != limit {
+			*cache = Nodes {
+				limit,
+				..Default::default()
+			};
+		}
+		limit
+	}
+	// Cache immutable source nodes only. Downstream masks, transforms and effects
+	// always draw to separate buffers and never modify these entries.
+	pub(super) fn vector(
+		&self,
+		vector: &super::vector::Vector,
+		size: [u32; 2],
+		time: quercus_core::Rational,
+	) -> Result<Buffer, &'static str> {
+		use sha2::{Digest, Sha256};
+		self.cached(
+			size,
+			|| {
+				let mut hash = Sha256::new();
+				hash.update(b"vector");
+				hash.update(serde_json::to_vec(vector).map_err(|_| "invalid vector")?);
+				for n in size {
+					hash.update(n.to_le_bytes());
+				}
+				if vector.animated() {
+					hash.update(time.numerator().to_le_bytes());
+					hash.update(time.denominator().to_le_bytes());
+				}
+				Ok(hash.finalize().into())
+			},
+			|| Ok(self.upload_encoded(&vector.draw(time, size)?, false)),
+		)
+	}
+	fn cached(
+		&self,
+		size: [u32; 2],
+		fingerprint: impl FnOnce() -> Result<[u8; 32], &'static str>,
+		make: impl FnOnce() -> Result<Buffer, &'static str>,
+	) -> Result<Buffer, &'static str> {
+		let cost = super::bytes(size)? * 4;
+		self.compute.check_size(cost / 4)?;
+		if cost > self.nodes.lock().unwrap().limit {
+			return make();
+		}
+		let key = fingerprint()?;
+		{
+			let mut cache = self.nodes.lock().unwrap();
+			if let Some(i) = cache.entries.iter().position(|e| e.0 == key) {
+				let entry = cache.entries.remove(i).unwrap();
+				let hit = entry.2.clone();
+				cache.entries.push_front(entry);
+				return Ok(hit);
+			}
+		}
+		let out = make()?;
+		{
+			let mut cache = self.nodes.lock().unwrap();
+			while cache.used + cost > cache.limit || cache.entries.len() >= 128 {
+				let Some(old) = cache.entries.pop_back() else {
+					return Ok(out);
+				};
+				cache.used -= old.1;
+			}
+			cache.entries.push_front((key, cost, out.clone()));
+			cache.used += cost;
+		}
+		Ok(out)
 	}
 	pub(in crate::composition) fn name(&self) -> String {
 		self.compute.name()
@@ -165,7 +252,22 @@ impl Gpu {
 			b
 		} else {
 			self.compute.check_size(pixels.len())?;
-			uploaded = self.upload_encoded(pixels, false);
+			uploaded = if matches!(image, Image::Shared(_)) {
+				use sha2::{Digest, Sha256};
+				self.cached(
+					size,
+					|| {
+						Ok(Sha256::new()
+							.chain_update(b"art")
+							.chain_update(pixels)
+							.finalize()
+							.into())
+					},
+					|| Ok(self.upload_encoded(pixels, false)),
+				)?
+			} else {
+				self.upload_encoded(pixels, false)
+			};
 			&uploaded
 		};
 		self.compute.dispatch(src, dst, previous, &bytes, canvas)
@@ -221,7 +323,7 @@ impl Gpu {
 
 	// Only the root reaches an output transform. Preview is straight RGBA8.
 	// Opaque video composites on black in linear light before encoding.
-	pub(super) fn deliver(
+	pub(in crate::composition) fn deliver(
 		&self,
 		buf: &Buffer,
 		size: [u32; 2],

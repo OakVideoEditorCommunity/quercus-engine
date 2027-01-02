@@ -351,7 +351,12 @@ impl Pass<'_> {
 					let size = v.size.map(|n| n.div_ceil(self.divider));
 					(
 						size,
-						Image::Nested(v.draw(time - scene.layers[i].start, size)?),
+						match self.gpu {
+							Some(g) => {
+								Image::Device(g.vector(v, size, time - scene.layers[i].start)?)
+							}
+							None => Image::Nested(v.draw(time - scene.layers[i].start, size)?),
+						},
 					)
 				}
 				Kind::Art(art) => {
@@ -826,6 +831,29 @@ impl Project {
 		divider: u32,
 		target: Target,
 	) -> Result<Vec<u8>, String> {
+		self.paint_target(time, media, gpu, divider)?
+			.output(gpu, self.root.size.map(|v| v.div_ceil(divider)), target)
+			.map_err(str::to_owned)
+	}
+	pub(in crate::composition) fn preview_canvas(
+		&self,
+		time: Rational,
+		media: &mut Media,
+		gpu: &gpu::Gpu,
+		divider: u32,
+	) -> Result<quercus_core::backend::compute::Buffer, String> {
+		match self.paint_target(time, media, Some(gpu), divider)? {
+			Image::Device(buf) => Ok(buf),
+			_ => Err("expected device canvas".into()),
+		}
+	}
+	fn paint_target<'a>(
+		&'a self,
+		time: Rational,
+		media: &'a mut Media,
+		gpu: Option<&'a gpu::Gpu>,
+		divider: u32,
+	) -> Result<Image<'a>, String> {
 		let mut pass = Pass {
 			input: None,
 			gpu,
@@ -836,7 +864,6 @@ impl Project {
 			remaining: 384 * 1024 * 1024,
 		};
 		pass.paint(&self.root, time)
-			.and_then(|v| v.output(gpu, self.root.size.map(|v| v.div_ceil(divider)), target))
 			.map_err(|e| pass.error.unwrap_or_else(|| e.to_owned()))
 	}
 

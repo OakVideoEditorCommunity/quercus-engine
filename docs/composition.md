@@ -26,7 +26,12 @@ the declared layer dimensions and selects the shared wgpu device when available.
 
 Dividers 1, 2, 4 and 8 round each dimension up. Allocate
 `PreviewBytes(divider)` bytes for .NET. The cache budget (0–1024 MiB) is
-for completed previews. The engine owns the shared footage cache. Decoder memory,
+shared by completed previews, the latest scene-linear canvas and device-local
+source buffers. Up to one third (128 MiB maximum) is reserved on GPU players
+for immutable vector and artwork sources. Keys cover content and, for vector
+nodes, raster size and animation time when applicable. Replacing the scene
+invalidates the final canvas and delivery frames. Matching source nodes can
+survive replacement. Zero disables all three caches. The engine owns the shared footage cache. Decoder memory,
 the current render, lazy artwork and the encoder are separate. For exact
 color management or other stream selection use the raw frame workflow.
 
@@ -332,7 +337,7 @@ and rendering with replacement on the host. Use zero cache for one-pass export.
 - The high bit of cache_mib (CompositionPlayer.DiskCacheFlag) opts into
   Quercus frameio with a 2 GiB / 2048-frame per-snapshot limit under the
   configured media cache or an absolute OAK_EFFECTS_CACHE_DIR. The low bits
-  retain the 0–1024 MiB memory budget. Replacement drops both cache levels.
+  retain the 0–1024 MiB memory budget. Replacement invalidates both final-frame cache levels.
 
 ### Composition graph ports
 
@@ -368,3 +373,19 @@ The composition itself can store the final output card position in `graph_output
   and noise it accepts text_index (one-based), text_total and selector_value.
   Scale and opacity stack multiplicatively. A selector path uses source
   pixels and is independent of the animation envelope.
+
+
+## Editing and host queries
+
+A host may attach a `comp_ref` resource ID to a layer with a `source.comp`.
+The host resolves resource links and rejects cycles before publishing. Rendering
+and audio read the embedded snapshot without consulting a library or opening
+another project. Existing inline compositions remain independent.
+
+`quercus_composition_query` takes UTF-8 input (at most 4096 bytes) and emits
+UTF-8 JSON. Operation 0 parses one expression with the same allowlist as AEP
+import, in unit scale. Operation 1 lists auxiliary image inputs for the supplied
+effect type. The implicit main input is excluded. A null output measures bytes.
+Zero means unsupported operation or invalid input. No script executes and no
+plug-in instance is created. The managed ExpressionService also resolves
+layer names and Oak syntax using a caller-supplied context.

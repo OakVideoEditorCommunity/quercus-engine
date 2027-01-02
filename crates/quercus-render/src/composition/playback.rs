@@ -53,7 +53,8 @@ impl Reader {
 	}
 	fn stream(path: &str, audio: bool) -> Result<Self, String> {
 		let mapped = quercus_core::pathmapping::resolve_path(Path::new(path));
-		let file = mapped.canonicalize()
+		let file = mapped
+			.canonicalize()
 			.map_err(|e| format!("Cannot locate {path}: {e}"))?;
 		if !file.is_file() {
 			return Err("Expected a local media file".into());
@@ -123,7 +124,10 @@ pub(super) struct Media {
 }
 impl Media {
 	pub(super) fn from_paths(paths: HashMap<String, String>) -> Self {
-		Self { paths, ..Self::default() }
+		Self {
+			paths,
+			..Self::default()
+		}
 	}
 	pub(super) fn samples(
 		&mut self,
@@ -189,6 +193,8 @@ impl Media {
 pub struct Playback {
 	disk: Option<disk::Disk>,
 	budget: usize,
+	// Share one scene-linear GPU canvas between SDR, PQ and eyedropper delivery.
+	canvas: Option<(Rational, u32, quercus_core::backend::compute::Buffer)>,
 	used: usize,
 	gpu: Option<scene::gpu::Gpu>,
 	project: Arc<Project>,
@@ -208,12 +214,15 @@ impl Playback {
 		} else {
 			scene::gpu::Gpu::new()
 		};
+		let total = (cache_mib & 0x7fffffff) as usize * 1048576;
+		let budget = total - gpu.as_ref().map_or(0, |g| g.reserve_nodes(total));
 		Ok(Self {
 			gpu,
 			project,
 			used: 0,
 			disk: disk::Disk::open(cache_mib),
-			budget: (cache_mib & 0x7fffffff) as usize * 1048576,
+			budget,
+			canvas: None,
 			media: Media {
 				paths,
 				..Media::default()
@@ -243,9 +252,11 @@ impl Playback {
 		};
 		self.disk = disk::Disk::open(cache_mib);
 		self.project = project;
+		self.canvas = None;
 		self.frames.clear();
 		self.used = 0;
-		self.budget = (cache_mib & 0x7fffffff) as usize * 1048576;
+		let total = (cache_mib & 0x7fffffff) as usize * 1048576;
+		self.budget = total - self.gpu.as_ref().map_or(0, |g| g.reserve_nodes(total));
 		Ok(())
 	}
 	/// Active compositor, independent of the decoder backend.
@@ -287,13 +298,26 @@ impl Playback {
 			if let Some(hit) = self.disk.as_mut().and_then(|d| d.read(time, divider, len)) {
 				hit
 			} else {
-				let frame = if target == Target::Preview {
+				let frame = if let Some(gpu) = self.gpu.as_ref() {
+					let buf = match &self.canvas {
+						Some((at, div, buf)) if *at == time && *div == scale => buf.clone(),
+						_ => {
+							self.canvas = None;
+							let buf =
+								self.project
+									.preview_canvas(time, &mut self.media, gpu, scale)?;
+							if size[0] as usize * size[1] as usize * 16 <= self.budget / 2 {
+								self.canvas = Some((time, scale, buf.clone()));
+							}
+							buf
+						}
+					};
+					gpu.deliver(&buf, size, target)?
+				} else if target == Target::Preview {
 					self.project
-						.render_media(time, &mut self.media, self.gpu.as_ref(), scale)?
+						.render_media(time, &mut self.media, None, scale)?
 				} else {
-					let gpu = self.gpu.as_ref().ok_or("Float output requires a GPU")?;
-					self.project
-						.render_target(time, &mut self.media, Some(gpu), scale, target)?
+					return Err("Float output requires a GPU".into());
 				};
 				if let Some(d) = self.disk.as_mut() {
 					d.write(time, divider, size, frame)
@@ -302,10 +326,21 @@ impl Playback {
 				}
 			}
 			.into();
-		if pixels.len() <= self.budget {
-			while self.used > self.budget - pixels.len() || self.frames.len() >= 256 {
-				self.used -= self.frames.pop_back().unwrap().1.len()
-			}
+		let reserved = self.canvas.as_ref().map_or(0, |(_, div, _)| {
+			self.project
+				.root
+				.size
+				.map(|v| v.div_ceil(*div) as usize)
+				.iter()
+				.product::<usize>()
+				* 16
+		});
+		let available = self.budget - reserved;
+		let keep = available.checked_sub(pixels.len()).unwrap_or(available);
+		while self.used > keep || self.frames.len() >= 256 {
+			self.used -= self.frames.pop_back().unwrap().1.len()
+		}
+		if pixels.len() <= available {
 			self.used += pixels.len();
 			self.frames.push_front(((time, divider), pixels.clone()))
 		}
@@ -545,7 +580,10 @@ mod tests {
 			}
 		}
 		let _restore = Restore(color::pipeline_working_space());
-		color::set_pipeline_color_settings(WorkingColorSpace::AcesCg, color::pipeline_output_spec());
+		color::set_pipeline_color_settings(
+			WorkingColorSpace::AcesCg,
+			color::pipeline_output_spec(),
+		);
 		let json=br#"{"version":1,"root":{"size":[128,72],"duration":[1,2],"layers":[{"id":1,"source_in":[1,1],"audio":{"pan":-1},"source":{"audio":{"name":"tone"}}},{"id":2,"source":{"media":{"size":[128,72],"name":"clip"}}}]}}"#;
 		let project = Arc::new(Project::load(json).unwrap());
 		let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -642,4 +680,39 @@ impl Playback {
 				.ok_or("GPU unavailable for composition clip")?,
 		)
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn preview_reuses_canvas_and_invalidates_on_replace() {
+	let scene = |red: u8| {
+		Arc::new(Project::load(serde_json::json!({
+		"version":1,"root":{"size":[16,16],"duration":[2,1],"layers":[{
+			"id":1,"source":{"vector":{"size":[16,16],"shapes":[{
+				"contours":[{"keys":[{"time":[0,1],"vertices":[[1,1,0,0,0,0],[15,1,0,0,0,0],[15,15,0,0,0,0],[1,15,0,0,0,0]]}]}],
+				"fill":{"solid":[red,0,0,255]}
+			}]}}
+		}]}
+	}).to_string().as_bytes()).unwrap())
+	};
+	let mut p = Playback::new(scene(255), b"{}", 1).unwrap();
+	if p.gpu.is_none() {
+		return;
+	}
+	let at = Rational::new(0, 1);
+	let a = p.frame(at).unwrap();
+	assert!(p.canvas.is_some());
+	assert_eq!(p.preview(at, 257).unwrap().len(), 16 * 16 * 16);
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 1);
+	p.replace(scene(255), b"{}", 1).unwrap();
+	assert!(p.canvas.is_none());
+	assert_eq!(a, p.frame(at).unwrap());
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 1);
+	p.replace(scene(0), b"{}", 1).unwrap();
+	assert_ne!(a, p.frame(at).unwrap());
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 2);
+	p.replace(scene(0), b"{}", 0).unwrap();
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 0);
+	p.frame(at).unwrap();
+	assert!(p.canvas.is_none());
 }
