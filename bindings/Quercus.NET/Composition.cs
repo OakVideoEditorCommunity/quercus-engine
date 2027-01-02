@@ -21,6 +21,30 @@ public sealed unsafe partial class Composition : SafeHandle
     private static partial nuint CopyNative(Composition scene, uint operation, int num, int den,
         byte* frames, nuint length, byte* output, nuint capacity);
 
+    [LibraryImport("quercus_engine", EntryPoint = "quercus_composition_query")]
+    private static partial nuint QueryNative(uint kind, byte* input, nuint length, byte* output, nuint capacity);
+
+    private static byte[]? Query(uint kind, string text)
+    {
+        if (text.Length is 0 or >4096) return null;
+        var input = System.Text.Encoding.UTF8.GetBytes(text);
+        fixed (byte* src = input)
+        {
+            Span<byte> buffer = stackalloc byte[1024];
+            nuint size;
+            fixed (byte* dst = buffer)
+                size = QueryNative(kind,src,(nuint)input.Length,dst,(nuint)buffer.Length);
+            if (size == 0) return null;
+            if (size <= (nuint)buffer.Length) return buffer[..(int)size].ToArray();
+            var result = new byte[checked((int)size)];
+            fixed (byte* dst = result)
+                return QueryNative(kind,src,(nuint)input.Length,dst,size) == size ? result : null;
+        }
+    }
+
+    public static byte[]? ParseExpression(string text) => Query(0,text);
+    public static byte[]? EffectInputs(string typeId) => Query(1,typeId);
+
     protected override bool ReleaseHandle()
     {
         Release(handle);

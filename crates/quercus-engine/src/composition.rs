@@ -341,3 +341,31 @@ pub unsafe extern "C" fn quercus_composition_player_backend(
 	}
 	name.len()
 }
+
+/// Query expression AST (0) or auxiliary port names (1). Returns required bytes or zero.
+/// # Safety
+/// Input and non-null output must be valid for the supplied byte counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_query(
+	kind: u32,
+	data: *const u8,
+	len: usize,
+	dst: *mut u8,
+	capacity: usize,
+) -> usize {
+	if data.is_null() || len > 4096 {
+		return 0;
+	}
+	let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(data, len) }) else {
+		return 0;
+	};
+	let Some(result) = quercus_render::composition::query(kind, text) else {
+		return 0;
+	};
+	if !dst.is_null() && capacity >= result.len() {
+		unsafe {
+			std::ptr::copy_nonoverlapping(result.as_ptr(), dst, result.len());
+		}
+	}
+	result.len()
+}

@@ -146,22 +146,13 @@ impl Effect {
 			}
 			compile_keys(self.tracks.entry(name).or_default(), keys)?;
 		}
-		let keyer = matches!(
-			self.type_id.as_str(),
-			"org.olivevideoeditor.Olive.chromakey"
-				| "org.olivevideoeditor.Olive.colordifferencekey"
-		);
-		let keymix = self.type_id == "org.olivevideoeditor.Olive.keymix";
-		let merge = self.type_id == "org.olivevideoeditor.Olive.merge";
+		let ports = inputs(&self.type_id);
 		if self.sources.iter().any(|(name, id)| {
-			!earlier.contains(id)
-				|| !((keymix || merge) && name == "blend_in"
-					|| keymix && name == "mask_in"
-					|| keyer && matches!(name.as_str(), "garbage_in" | "core_in"))
+			!earlier.contains(id) || !ports.contains(&name.as_str())
 		}) {
 			return Err("invalid effect input or forward reference");
 		}
-		if self.enabled && (keymix || merge) && !self.sources.contains_key("blend_in") {
+		if self.enabled && ports.contains(&"blend_in") && !self.sources.contains_key("blend_in") {
 			return Err("missing blend layer");
 		}
 		Ok(())
@@ -648,4 +639,13 @@ pub(super) fn alpha(texture: Texture, multiply: bool) -> Result<Texture, &'stati
 			..Default::default()
 		})
 		.ok_or("alpha conversion failed")
+}
+
+pub(in crate::composition) fn inputs(id: &str) -> &'static [&'static str] {
+	match id {
+		"org.olivevideoeditor.Olive.merge" => &["blend_in"],
+		"org.olivevideoeditor.Olive.keymix" => &["blend_in", "mask_in"],
+		"org.olivevideoeditor.Olive.chromakey" | "org.olivevideoeditor.Olive.colordifferencekey" => &["core_in", "garbage_in"],
+		_ => &[],
+	}
 }

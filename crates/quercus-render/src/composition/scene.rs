@@ -6,7 +6,7 @@ pub(super) mod gpu;
 mod operators;
 mod path;
 mod sound;
-mod stack;
+pub(super) mod stack;
 mod vector;
 use quercus_node::keyframe::{Interpolation, Keyframe};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,8 @@ struct Scene {
 struct Item {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	graph_position: Option<[f64; 2]>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	comp_ref: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	graph_output: Option<u64>,
 	#[serde(default)]

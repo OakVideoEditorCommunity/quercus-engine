@@ -290,3 +290,12 @@ mod tests {
 
 #[cfg(test)]
 mod pixels;
+
+/// Host queries share the same parser and input descriptors as imported compositions.
+pub fn query(kind: u32, text: &str) -> Option<Vec<u8>> {
+	match kind {
+		0 => serde_json::to_vec(&aep::expression(text, 1.)?).ok(),
+		1 => serde_json::to_vec(scene::stack::inputs(text)).ok(),
+		_ => None,
+	}
+}

@@ -177,7 +177,7 @@ fn animated(
 	Some(())
 }
 // Parse a single allowlisted expression; never execute imported scripts.
-fn expression(source: &str, unit: f64) -> Option<Value> {
+pub(super) fn expression(source: &str, unit: f64) -> Option<Value> {
 	if source.len() > 4096 || source.split_whitespace().take(97).count() > 96 {
 		return None;
 	}

@@ -16,6 +16,13 @@ use std::ffi::c_void;
 	link(name = "quercus_engine", kind = "dylib")
 )]
 unsafe extern "C" {
+	fn quercus_composition_query(
+		kind: u32,
+		data: *const u8,
+		len: usize,
+		dst: *mut u8,
+		capacity: usize,
+	) -> usize;
 	fn quercus_composition_import_aep(
 		data: *const u8,
 		len: usize,
@@ -285,4 +292,19 @@ fn composition_player_lifetime() {
 	assert!(player.advance().is_err());
 	player.cancel().unwrap();
 	assert!(import_aep(b"RIFX").is_none());
+}
+
+/// Query a data-only expression AST (0) or the effect's auxiliary port names (1) as JSON.
+pub fn composition_query(kind: u32, text: &str) -> Option<Vec<u8>> {
+	let len = unsafe {
+		quercus_composition_query(kind, text.as_ptr(), text.len(), std::ptr::null_mut(), 0)
+	};
+	if len == 0 {
+		return None;
+	}
+	let mut result = vec![0; len];
+	(unsafe {
+		quercus_composition_query(kind, text.as_ptr(), text.len(), result.as_mut_ptr(), len)
+	} == len)
+		.then_some(result)
 }

@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `0abc91d9be906961b835ed9592528a534bc09de031708ff945b67e79f65392de` |
-| Header lines | 1727 |
-| Functions | 847 |
+| Header SHA-256 | `e69242abd87d82260464b6655688a0660faf5e4f53b76d7b07215ff4343cad31` |
+| Header lines | 1728 |
+| Functions | 848 |
 | Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -64,10 +64,10 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
-| [`composition`](#module-composition) | 13 |
+| [`composition`](#module-composition) | 14 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **847** |
+| **Total** | **848** |
 
 ## Enums (16)
 
@@ -4940,7 +4940,7 @@ void quercus_capture_release(void* handle);
 void quercus_capture_stop(void* handle);
 ```
 <a id="module-composition"></a>
-## Module: `composition` (13 functions)
+## Module: `composition` (14 functions)
 
 ### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4990,6 +4990,10 @@ void quercus_composition_player_release(const void* handle);
 ```c
 int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
 ```
+### `quercus_composition_query` — Query a data-only expression AST (0) or the effect's auxiliary port names (1) as JSON.
+```c
+size_t quercus_composition_query(uint32_t kind, const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);
+```
 ### `quercus_composition_release` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
 void quercus_composition_release(const void* handle);
@@ -5038,6 +5042,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 762 | 847 |
-| Functions (neutral fallback) | 85 | 847 |
+| Functions (Rust SDK summary) | 763 | 848 |
+| Functions (neutral fallback) | 85 | 848 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |
