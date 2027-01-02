@@ -131,7 +131,7 @@ fn primitive(props: &Chunk, kind: &str) -> Option<Vec<[f64; 6]>> {
 		[x - w, y - h + r, 0., 0., 0., -t],
 	])
 }
-pub(super) fn style(layer: &Chunk) -> Option<(f64, [u8; 4])> {
+pub(super) fn style(layer: &Chunk) -> Option<(f64, [u8; 4], u8, u16)> {
 	let b = layer
 		.child(b"tdgp")?
 		.named("ADBE Text Properties")?
@@ -161,7 +161,21 @@ pub(super) fn style(layer: &Chunk) -> Option<(f64, [u8; 4])> {
 			rgba[k] = (v.parse::<f64>().ok()? * 255.).round() as u8
 		}
 	}
-	Some((points, rgba))
+	let paragraph = cos
+		.rsplit_once("/1 [ << /0 << /0 (")?
+		.1
+		.split_once("/5 << /0 [ << /0 << /0 << /0 (")
+		.and_then(|(_, s)| s.split_once("/5 << /0 "))
+		.map(|p| p.1)
+		.unwrap_or("");
+	let align = match paragraph.split_whitespace().next() {
+		Some("1") => 2,
+		Some("2") => 1,
+		_ => 0,
+	};
+	// PostScript font names in the story font table are UTF-16BE.
+	let bold = b.windows(10).any(|w| w == b"\0-\0B\0o\0l\0d") || style.contains("/2 true ");
+	Some((points, rgba, align, if bold { 700 } else { 400 }))
 }
 fn path(group: &Chunk, size: [f64; 2], invert: bool) -> Option<Value> {
 	let shapes = group.named("ADBE Mask Shape")?.child(b"omks")?;
@@ -341,6 +355,18 @@ pub(super) fn apply(
 				}
 				rgba
 			};
+			let ramp_color = |slot, default| {
+				let rgba = color(slot, default);
+
+				use quercus_core::colormath::{SourcePrimaries, SourceTransfer, decode_to_acescg};
+				let mut samples = rgba.map(|v| v as f32);
+				decode_to_acescg(
+					&mut samples,
+					SourcePrimaries::Bt709,
+					SourceTransfer::SdrGamma,
+				);
+				samples.map(f64::from)
+			};
 			let point = |slot, y| {
 				let coord = |i| {
 					pair[1]
@@ -358,13 +384,52 @@ pub(super) fn apply(
 					.named(&format!("{id}-{slot:04}"))?
 					.child(b"list")
 			};
+			if result["source"].get("solid").is_some() {
+				if id == "VIDEOCOPILOT OpticalFlares" {
+					result["enabled"] = json!(false);
+					notes.push("Optical Flares unavailable, solid carrier disabled".into());
+					continue;
+				}
+				if id == "ADBE Numbers2" && value(4).unwrap_or(0.) == 0. {
+					let mut keys = json!({});
+					if let Some(prop) = pair[1]
+						.child(b"tdgp")
+						.and_then(|g| g.named("ADBE Numbers2-0003"))
+					{
+						if let Some(list) = prop.child(b"list") {
+							let _ = animated(
+								prop,
+								list,
+								&["number"],
+								8,
+								start,
+								stretch,
+								|_| 1.,
+								budget,
+								&mut keys,
+							);
+						}
+					}
+					let initial = value(3).or_else(|| keys["number"][0]["value"].as_f64());
+					if let Some(n) = initial {
+						let px = value(6).unwrap_or(48.).clamp(1., 2048.);
+						let mut text = json!({"size":size.map(|s|s as u32),"points":px*0.75,"text":format!("{n:.0}"),"weight":700,"align":1,"valign":1,"rgba":[255,255,255,255]});
+						if keys["number"].is_array() {
+							text["numbers"] = keys["number"].take();
+						}
+						result["source"] = json!({"text":text});
+						notes.push("Numbers approximated with centered integer text".into());
+						continue;
+					}
+				}
+			}
 			let mapped = match id.as_str() {
 				"ADBE Tint" => Some(
 					json!({"type_id":"org.olivevideoeditor.Olive.tint","params":{"amount":value(3).unwrap_or(100.)},"vectors":{"color0_in":color(1,[0.,0.,0.,1.]),"color1_in":color(2,[1.;4])}}),
 				),
 				"ADBE Ramp" => Some(json!({"type_id":"org.olivevideoeditor.Olive.ramp",
  "params":{"ramp_mode_in":if value(5)==Some(2.) {1}else{0}},
- "vectors":{"point0_in":point(1,0.),"point1_in":point(3,1.),"color0_in":color(2,[0.,0.,0.,1.]),"color1_in":color(4,[1.;4])}})),
+ "vectors":{"point0_in":point(1,0.),"point1_in":point(3,1.),"color0_in":ramp_color(2,[0.,0.,0.,1.]),"color1_in":ramp_color(4,[1.;4])}})),
 				"ADBE Drop Shadow" if value(6).unwrap_or(0.) == 0. => {
 					Some(json!({"type_id":"org.olivevideoeditor.Olive.dropshadow",
  "params":{"opacity_in":(value(2).unwrap_or(127.5)/255.).clamp(0.,1.),"angle_in":value(3).unwrap_or(135.),"distance_in":value(4).unwrap_or(5.),"radius_in":value(5).unwrap_or(0.)},

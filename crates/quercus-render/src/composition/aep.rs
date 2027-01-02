@@ -604,8 +604,17 @@ impl Import<'_> {
 			} else if d[131] == 3 {
 				if let Some(text) = story(layer) {
 					notes.push("First text style only, approximate font and baseline".into());
-					let (points, rgba) = styles::style(layer).unwrap_or((24., [255; 4]));
-					json!({"text":{"size":[size[0].min(2048),size[1].min(256)],"text":text,"rgba":rgba,"points":points}})
+					let (px, rgba, align, weight) =
+						styles::style(layer).unwrap_or((32., [255; 4], 0, 400));
+					let lines = text.split(['\r', '\n']);
+					let columns = lines
+						.clone()
+						.map(|line| line.chars().count())
+						.max()
+						.unwrap_or(0);
+					let width = (px * (columns as f64 + 1.)).ceil().clamp(1., 4096.) as u32;
+					let height = (px * 1.6 * lines.count() as f64).ceil().clamp(1., 2048.) as u32;
+					json!({"text":{"size":[width,height],"text":text,"rgba":rgba,"points":(px*0.75).max(0.1),"align":align,"weight":weight}})
 				} else {
 					notes.push("Unsupported text story".into());
 					json!("null")
@@ -674,6 +683,21 @@ impl Import<'_> {
 					tracks[anchor] = json!([{"time":[0,1],"value":src[i]/2.}]);
 				}
 			}
+			if let Some(t) = source.get("text") {
+				// AE point text is positioned at the justified baseline.
+				let offsets = [
+					src[0] * t["align"].as_f64().unwrap_or(0.) / 2.,
+					t["points"].as_f64()? / 0.75,
+				];
+				for (axis, delta) in ["anchor_x", "anchor_y"].into_iter().zip(offsets) {
+					if tracks[axis].is_null() {
+						tracks[axis] = json!([{"time":[0,1],"value":0.}]);
+					}
+					for key in tracks[axis].as_array_mut()? {
+						key["value"] = json!(key["value"].as_f64()? + delta);
+					}
+				}
+			}
 			if stretch != 1. {
 				tracks["source_time"] = json!([{"time":[0,1],"value":source_in},{"time":stamp(duration)?,"value":sec(d,28)?}]);
 			}
@@ -726,10 +750,14 @@ impl Import<'_> {
 		for (index, lid, matte, mode) in mattes {
 			if mode <= 4
 				&& layers[index]["id"] == lid
-				&& layers
-					.get(index + 1)
-					.is_some_and(|next| matte == 0 || next["id"] == matte)
-			{
+				&& layers.get(index + 1).is_some_and(|next| {
+					// A missing ID is only evidence of a legacy adjacent matte when the source is hidden.
+					if matte == 0 {
+						next["enabled"] == false
+					} else {
+						next["id"] == matte
+					}
+				}) {
 				layers[index]["matte"] =
 					json!(["", "alpha", "inverted_alpha", "luma", "inverted_luma"][mode as usize]);
 				layers[index + 1]["enabled"] = json!(true);
@@ -1002,4 +1030,50 @@ fn builtin_translation_is_allowlisted() {
 	);
 	assert_eq!(result["effects"][2]["params"]["opacity_in"], 0.5);
 	assert!(notes.last().unwrap().contains("omitted"));
+}
+
+#[cfg(test)]
+#[test]
+fn generated_solids_do_not_leak_the_carrier() {
+	use tests::{chunk, group};
+	for name in ["ADBE Numbers2", "VIDEOCOPILOT OpticalFlares"] {
+		let params = group(
+			b"tdgp",
+			vec![
+				chunk(b"tdmn", b"ADBE Numbers2-0003"),
+				group(b"tdbs", vec![chunk(b"cdat", &42f64.to_be_bytes())]),
+			],
+		);
+		let effects = group(
+			b"tdgp",
+			vec![
+				chunk(b"tdmn", name.as_bytes()),
+				group(b"sspc", vec![params]),
+			],
+		);
+		let bytes = group(
+			b"Layr",
+			vec![group(
+				b"tdgp",
+				vec![chunk(b"tdmn", b"ADBE Effect Parade"), effects],
+			)],
+		);
+		let tree = chunks(&bytes, 0, &mut 50).unwrap();
+		let mut layer =
+			json!({"source":{"solid":{"size":[100,100],"rgba":[255,255,255,255]}},"enabled":true});
+		styles::apply(
+			&tree[0],
+			&mut layer,
+			[100.; 2],
+			&mut vec![],
+			0.,
+			1.,
+			&mut 1000,
+		);
+		if name == "ADBE Numbers2" {
+			assert_eq!(layer["source"]["text"]["text"], "42");
+		} else {
+			assert_eq!(layer["enabled"], false);
+		}
+	}
 }

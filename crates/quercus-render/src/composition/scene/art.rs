@@ -9,6 +9,10 @@ use std::sync::{Arc, OnceLock};
 pub(super) struct Text {
 	pub size: [u32; 2],
 	pub text: String,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub(super) numbers: Vec<Point>,
+	#[serde(skip)]
+	pub(super) counter: KeyframeTrack,
 	pub rgba: [u8; 4],
 	pub points: f64,
 	#[serde(default)]
@@ -50,7 +54,8 @@ fn leading() -> f64 {
 }
 impl Text {
 	fn styled(&self) -> bool {
-		!self.selectors.is_empty()
+		!self.counter.is_empty()
+			|| !self.selectors.is_empty()
 			|| self.animator.is_some()
 			|| self.spacing != 0.
 			|| self.leading != leading()
@@ -170,7 +175,8 @@ impl Artwork {
 		gpu: Option<&gpu::Gpu>,
 	) -> Result<raster::Image<'static>, &'static str> {
 		if let Some(t) = self.text.as_ref().filter(|t| t.styled()) {
-			let animated = !t.selectors.is_empty()
+			let animated = t.counter.keys().last().is_some_and(|key| time < key.time)
+				|| !t.selectors.is_empty()
 				|| t.animator
 					.as_ref()
 					.is_some_and(|a| a.motion != quercus_captions::Motion::Still);
@@ -180,7 +186,10 @@ impl Artwork {
 			let [w, h] = t.size;
 			let style = t.style();
 			let inset = t.inset(&style);
-			let request = t.request((w as f64 - 2. * inset).max(1.));
+			let mut request = t.request((w as f64 - 2. * inset).max(1.));
+			if let Some(NodeValue::Float(n)) = t.counter.value_at(time) {
+				request.text = format!("{:.0}", n.round());
+			}
 			let cue = quercus_captions::Cue::new(0, style.animation.duration, &request.text);
 			use cosmic_text::Align;
 			let align = match t.align {

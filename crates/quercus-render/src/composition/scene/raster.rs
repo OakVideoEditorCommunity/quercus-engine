@@ -368,7 +368,7 @@ impl Pass<'_> {
 					}
 					(art.size, art.image(time - scene.layers[i].start, self.gpu)?)
 				}
-				Kind::Solid(size, c) => (*size, Image::Solid(*c)),
+				Kind::Solid(size, c) => (size.map(|v| v.div_ceil(self.divider)), Image::Solid(*c)),
 				Kind::Media(size, name) => {
 					let count = super::media_bytes(*size)?;
 					if let Some(media) = self.media.as_mut() {
@@ -406,6 +406,21 @@ impl Pass<'_> {
 					}
 				}
 				Kind::Comp(child) => {
+					// A trimmed precomp can outlive all of its visual children.
+					// Avoid allocating, filtering and drawing a transparent canvas.
+					if content.effects.is_empty()
+						&& !last_use.contains_key(&sample.id)
+						&& content.graph_output.is_none()
+						&& (t.numerator() < 0
+							|| t >= child.duration
+							|| !child.layers.iter().any(|l| {
+								l.enabled
+									&& l.start <= t
+									&& t < l.end
+									&& !matches!(l.source.kind, Kind::Audio(_) | Kind::Null)
+							})) {
+						continue;
+					}
 					let cost = len * 3;
 					self.remaining = self
 						.remaining
@@ -482,13 +497,18 @@ impl Pass<'_> {
 			}
 			let native = match &content.kind {
 				Kind::Adjustment | Kind::Branch(_) => scene.size,
-				Kind::Media(s, _) => *s,
+				Kind::Media(s, _) | Kind::Solid(s, _) => *s,
 				Kind::Comp(c) => c.size,
 				Kind::Vector(v) => v.size,
 				_ => size,
 			};
-			for m in &content.masks {
-				image = m.apply(image, self.gpu, size, native, time - scene.layers[i].start)?;
+			// A ramp generates new alpha. Clip the generated pixels on masked solids.
+			let clip_ramp = matches!(content.kind, Kind::Solid(..))
+				&& matches!(content.effects.as_slice(),[fx] if fx.is_ramp());
+			if !clip_ramp {
+				for m in &content.masks {
+					image = m.apply(image, self.gpu, size, native, time - scene.layers[i].start)?;
+				}
 			}
 			let mut routed = BTreeMap::new();
 			for id in content
@@ -537,7 +557,7 @@ impl Pass<'_> {
 				.and_then(|g| {
 					stack::static_key(&content.effects, &image, size, native).map(|k| (g, k))
 				});
-			let image = if let Some(hit) = cache.and_then(|(g, k)| g.lookup(k)) {
+			let mut image = if let Some(hit) = cache.and_then(|(g, k)| g.lookup(k)) {
 				Image::Device(hit)
 			} else {
 				let image = stack::run(
@@ -558,6 +578,11 @@ impl Pass<'_> {
 				}
 				image
 			};
+			if clip_ramp {
+				for m in &content.masks {
+					image = m.apply(image, self.gpu, size, native, time - scene.layers[i].start)?;
+				}
+			}
 			// Route post-effect, pre-transform layer textures without readback.
 			for id in routed.keys() {
 				if last_use.get(id) == Some(&i) {

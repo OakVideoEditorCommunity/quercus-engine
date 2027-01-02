@@ -31,7 +31,9 @@ impl Gpu {
 	}
 	pub(in crate::composition) fn reserve_nodes(&self, budget: usize) -> usize {
 		let mut cache = self.nodes.lock().unwrap();
-		let limit = (budget / 3).min(128 << 20);
+		// Seven packed UHD masks fit in 64 MiB. Keep the total budget
+		// unchanged and leave at least half for decoded frames.
+		let limit = (budget / 2).min(128 << 20);
 		if cache.limit != limit {
 			*cache = Nodes {
 				limit,

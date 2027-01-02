@@ -727,3 +727,30 @@ fn particle_field_is_seekable() {
 	assert_ne!(a, render(1));
 	assert_eq!(a, render(0));
 }
+
+#[test]
+fn counter_text_survives_save_and_backward_seek() {
+	let doc = json!({"version":1,"root":{"size":[160,80],"duration":[3,1],"layers":[
+		{"id":1,"source":{"text":{"size":[160,80],"text":"0","points":36,
+			"align":1,"valign":1,"rgba":[255,255,255,255],
+			"numbers":[{"time":[0,1],"value":0},{"time":[1,1],"value":88}]}}}
+	]}});
+	let original = Project::load(doc.to_string().as_bytes()).unwrap();
+	let p = Project::load(original.save()).unwrap();
+	let end = p.render([2,1], &[]).unwrap();
+	let start = p.render([0,1], &[]).unwrap();
+	assert_ne!(start, end);
+	assert_eq!(end, p.render([1,1], &[]).unwrap());
+	assert_eq!(start, p.render([0,1], &[]).unwrap());
+}
+
+#[test]
+fn empty_child_does_not_obscure_active_siblings() {
+	let p = project(json!([solid(1,[12,34,56,255]),
+		{"id":2,"source":{"comp":{"size":[2,1],"duration":[4,1],"layers":[
+			{"id":3,"end":[1,1],"source":{"solid":{"size":[2,1],"rgba":[255,255,255,255]}}}
+		]}}}
+	])).unwrap();
+	assert_eq!(&p.render([0,1],&[]).unwrap()[..4], &[255;4]);
+	assert_eq!(&p.render([1,1],&[]).unwrap()[..4], &[12,34,56,255]);
+}

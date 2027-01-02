@@ -347,7 +347,8 @@ impl Scene {
 				Source::Audio { name } => Kind::Audio(name),
 				Source::Adjustment => Kind::Adjustment,
 				Source::Null => Kind::Null,
-				Source::Text(t) => {
+				Source::Text(mut t) => {
+					compile_keys(&mut t.counter, std::mem::take(&mut t.numbers))?;
 					bytes(t.size)?;
 					if !t.style().design_valid()
 						|| t.align > 2

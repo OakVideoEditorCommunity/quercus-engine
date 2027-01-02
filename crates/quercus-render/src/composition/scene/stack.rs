@@ -31,6 +31,9 @@ fn component(name: &str) -> Option<(&str, usize)> {
 }
 
 impl Effect {
+	pub(super) fn is_ramp(&self) -> bool {
+		self.enabled && self.type_id == "org.olivevideoeditor.Olive.ramp"
+	}
 	fn motion_params(&self, native: [u32; 2], time: Rational) -> Option<[f32; 16]> {
 		let mut data = [0.; 16];
 		let get = |key: &str, default: f64| {
