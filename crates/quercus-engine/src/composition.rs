@@ -369,3 +369,40 @@ pub unsafe extern "C" fn quercus_composition_query(
 	}
 	result.len()
 }
+
+/// Sample one pixel in a GPU preview, returning four straight sRGB bytes.
+/// # Safety
+/// Handle must be live and dst must point to four writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quercus_composition_player_pixel(
+	handle: *const CompositionPlayer,
+	num: i32,
+	den: i32,
+	divider: u32,
+	x: u32,
+	y: u32,
+	dst: *mut u8,
+) -> usize {
+	let Some(h) = (unsafe { handle.as_ref() }) else {
+		return 0;
+	};
+	if den <= 0 || dst.is_null() {
+		return 0;
+	}
+	let Ok(mut s) = h.0.lock() else { return 0 };
+	match s.player.sample_pixel(
+		quercus_core::Rational::new(num.into(), den.into()),
+		divider,
+		x,
+		y,
+	) {
+		Ok(pixel) => {
+			unsafe { std::ptr::copy_nonoverlapping(pixel.as_ptr(), dst, 4) };
+			4
+		}
+		Err(e) => {
+			s.error = e;
+			0
+		}
+	}
+}

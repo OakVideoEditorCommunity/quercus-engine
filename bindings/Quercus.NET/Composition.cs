@@ -219,6 +219,20 @@ public sealed unsafe partial class CompositionPlayer : SafeHandle
                 throw Failure();
     }
 
+    [LibraryImport("quercus_engine",EntryPoint="quercus_composition_player_pixel")]
+    private static partial nuint Pixel(CompositionPlayer player,int n,int d,uint scale,uint x,uint y,byte* dst);
+
+    /// <summary>Read one straight sRGB pixel at preview resolution.</summary>
+    public byte[] SamplePixel(int n,int d,uint scale,int x,int y)
+    {
+        if (d <= 0) throw new ArgumentOutOfRangeException(nameof(d));
+        var pixel = new byte[4];
+        fixed (byte* dst = pixel)
+            if (Pixel(this,n,d,scale,checked((uint)x),checked((uint)y),dst) != 4)
+                throw Failure();
+        return pixel;
+    }
+
     /// <summary>Opaque F32 display RGB over black, in sRGB or BT.2020/PQ. Alpha is unused.</summary>
     public void RenderDisplay(int numerator, int denominator, Span<float> rgba, uint divider = 1, bool pq = false)
     {

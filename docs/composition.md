@@ -28,10 +28,10 @@ Dividers 1, 2, 4 and 8 round each dimension up. Allocate
 `PreviewBytes(divider)` bytes for .NET. The cache budget (0–1024 MiB) is
 shared by completed previews, the latest scene-linear canvas and device-local
 source buffers. Up to one third (128 MiB maximum) is reserved on GPU players
-for immutable vector and artwork sources. Keys cover content and, for vector
+for immutable vector and artwork sources and eligible native effect stacks. Keys cover content and, for vector
 nodes, raster size and animation time when applicable. Replacing the scene
-invalidates the final canvas and delivery frames. Matching source nodes can
-survive replacement. Zero disables all three caches. The engine owns the shared footage cache. Decoder memory,
+invalidates the final canvas and delivery frames. Matching source nodes and deterministic stacks on solid or shared artwork
+can survive replacement. Animated, routed and plugin stacks bypass that cache. Zero disables all three caches. The engine owns the shared footage cache. Decoder memory,
 the current render, lazy artwork and the encoder are separate. For exact
 color management or other stream selection use the raw frame workflow.
 
@@ -389,3 +389,8 @@ effect type. The implicit main input is excluded. A null output measures bytes.
 Zero means unsupported operation or invalid input. No script executes and no
 plug-in instance is created. The managed ExpressionService also resolves
 layer names and Oak syntax using a caller-supplied context.
+
+For GPU preview sampling, `quercus_composition_player_pixel` accepts coordinates
+in the downscaled raster. It returns four straight sRGB bytes from a 1×1 GPU
+crop using the normal preview transform. If the canvas was evicted, it is
+rendered again. The call never requires a second full RGBA8 display readback.

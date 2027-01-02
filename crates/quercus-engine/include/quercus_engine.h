@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-/* 63 POD structs, 16 enums, 848 functions. */
+/* 63 POD structs, 16 enums, 849 functions. */
 
 /* 3x3 color matrix returned by the colormath helpers. */
 typedef struct QuercusMat3 { float v[3][3]; } QuercusMat3;
@@ -1027,6 +1027,7 @@ size_t quercus_composition_player_backend(const void* handle, uint8_t* dst, size
 size_t quercus_composition_player_copy(const void* handle, int32_t num, int32_t den, uint32_t divider, uint8_t* dst, size_t capacity);
 int32_t quercus_composition_player_export(const void* handle, uint32_t action, const uint8_t* path, size_t len, int32_t num, int32_t den);
 const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+size_t quercus_composition_player_pixel(const void* handle, int32_t num, int32_t den, uint32_t divider, uint32_t x, uint32_t y, uint8_t* dst);
 void quercus_composition_player_release(const void* handle);
 int32_t quercus_composition_player_replace(const void* handle, const void* scene, const uint8_t* bindings, size_t len, uint32_t cache_mib);
 size_t quercus_composition_query(uint32_t kind, const uint8_t* data, size_t len, uint8_t* dst, size_t capacity);

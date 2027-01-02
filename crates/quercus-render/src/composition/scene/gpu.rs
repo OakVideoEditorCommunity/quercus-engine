@@ -40,7 +40,7 @@ impl Gpu {
 		}
 		limit
 	}
-	// Cache immutable source nodes only. Downstream masks, transforms and effects
+	// Cache immutable node results only. Downstream masks, transforms and effects
 	// always draw to separate buffers and never modify these entries.
 	pub(super) fn vector(
 		&self,
@@ -79,28 +79,37 @@ impl Gpu {
 			return make();
 		}
 		let key = fingerprint()?;
-		{
-			let mut cache = self.nodes.lock().unwrap();
-			if let Some(i) = cache.entries.iter().position(|e| e.0 == key) {
-				let entry = cache.entries.remove(i).unwrap();
-				let hit = entry.2.clone();
-				cache.entries.push_front(entry);
-				return Ok(hit);
-			}
+		if let Some(hit) = self.lookup(key) {
+			return Ok(hit);
 		}
 		let out = make()?;
-		{
-			let mut cache = self.nodes.lock().unwrap();
-			while cache.used + cost > cache.limit || cache.entries.len() >= 128 {
-				let Some(old) = cache.entries.pop_back() else {
-					return Ok(out);
-				};
-				cache.used -= old.1;
-			}
-			cache.entries.push_front((key, cost, out.clone()));
-			cache.used += cost;
-		}
+		self.remember(key, cost, &out);
 		Ok(out)
+	}
+	pub(super) fn fits(&self, cost: usize) -> bool {
+		cost <= self.nodes.lock().unwrap().limit
+	}
+	pub(super) fn lookup(&self, key: [u8; 32]) -> Option<Buffer> {
+		let mut cache = self.nodes.lock().unwrap();
+		let i = cache.entries.iter().position(|e| e.0 == key)?;
+		let entry = cache.entries.remove(i)?;
+		let hit = entry.2.clone();
+		cache.entries.push_front(entry);
+		Some(hit)
+	}
+	pub(super) fn remember(&self, key: [u8; 32], cost: usize, out: &Buffer) {
+		let mut cache = self.nodes.lock().unwrap();
+		if cost > cache.limit {
+			return;
+		}
+		while cache.used + cost > cache.limit || cache.entries.len() >= 128 {
+			let Some(old) = cache.entries.pop_back() else {
+				return;
+			};
+			cache.used -= old.1;
+		}
+		cache.entries.push_front((key, cost, out.clone()));
+		cache.used += cost;
 	}
 	pub(in crate::composition) fn name(&self) -> String {
 		self.compute.name()
@@ -323,6 +332,31 @@ impl Gpu {
 
 	// Only the root reaches an output transform. Preview is straight RGBA8.
 	// Opaque video composites on black in linear light before encoding.
+	pub(in crate::composition) fn pixel(
+		&self,
+		buf: &Buffer,
+		size: [u32; 2],
+		x: u32,
+		y: u32,
+	) -> Result<[u8; 4], &'static str> {
+		let dst = self.canvas(4)?;
+		self.draw(
+			&dst,
+			None,
+			[1, 1],
+			size,
+			&Image::Device(buf.clone()),
+			[[1., 0., -(x as f64)], [0., 1., -(y as f64)]],
+			1.,
+			[1.; 2],
+			0,
+			0.,
+			None,
+		)?;
+		self.deliver(&dst, [1, 1], Target::Preview)?
+			.try_into()
+			.map_err(|_| "invalid sample")
+	}
 	pub(in crate::composition) fn deliver(
 		&self,
 		buf: &Buffer,

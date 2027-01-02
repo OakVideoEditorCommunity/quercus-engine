@@ -5,9 +5,9 @@
 | Property | Value |
 | --- | --- |
 | Source header | `crates/quercus-engine/include/quercus_engine.h` |
-| Header SHA-256 | `e69242abd87d82260464b6655688a0660faf5e4f53b76d7b07215ff4343cad31` |
-| Header lines | 1728 |
-| Functions | 848 |
+| Header SHA-256 | `044aad09af66ece6e399fc441bc2506f7b091c1c4d9afb028b26cdf7e63803e7` |
+| Header lines | 1729 |
+| Functions | 849 |
 | Modules | 28 |
 | Named POD structs | 63 |
 | Additional inline structs | 1 (`QuercusMat3`) |
@@ -64,10 +64,10 @@ python3 tooling/gen_c_header.py --check     # verify the source header
 | [`worker`](#module-worker) | 2 |
 | [`generator`](#module-generator) | 1 |
 | [`capture`](#module-capture) | 4 |
-| [`composition`](#module-composition) | 14 |
+| [`composition`](#module-composition) | 15 |
 | [`folder`](#module-folder) | 3 |
 | [`video`](#module-video) | 5 |
-| **Total** | **848** |
+| **Total** | **849** |
 
 ## Enums (16)
 
@@ -4940,7 +4940,7 @@ void quercus_capture_release(void* handle);
 void quercus_capture_stop(void* handle);
 ```
 <a id="module-composition"></a>
-## Module: `composition` (14 functions)
+## Module: `composition` (15 functions)
 
 ### `quercus_composition_add_ref` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -4981,6 +4981,10 @@ int32_t quercus_composition_player_export(const void* handle, uint32_t action, c
 ### `quercus_composition_player_new` — Bind approved local files by name using UTF-8 JSON and a cache budget up to 1024 MiB.
 ```c
 const void* quercus_composition_player_new(const void* handle, const uint8_t* bindings, size_t len, uint32_t cache_mib);
+```
+### `quercus_composition_player_pixel` — No Rust SDK doc comment is attached to this C ABI entry point.
+```c
+size_t quercus_composition_player_pixel(const void* handle, int32_t num, int32_t den, uint32_t divider, uint32_t x, uint32_t y, uint8_t* dst);
 ```
 ### `quercus_composition_player_release` — No Rust SDK doc comment is attached to this C ABI entry point.
 ```c
@@ -5042,6 +5046,6 @@ Summaries are harvested from contiguous `///` blocks in the Rust SDK by matching
 
 | Item | Documented | Total |
 | --- | ---: | ---: |
-| Functions (Rust SDK summary) | 763 | 848 |
-| Functions (neutral fallback) | 85 | 848 |
+| Functions (Rust SDK summary) | 763 | 849 |
+| Functions (neutral fallback) | 86 | 849 |
 | Types and callbacks (Rust SDK summary) | 70 | 93 |

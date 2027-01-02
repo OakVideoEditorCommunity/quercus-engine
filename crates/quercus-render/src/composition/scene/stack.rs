@@ -425,6 +425,38 @@ impl Effect {
 	}
 }
 
+// Only reuse deterministic native stacks whose complete input is known.
+// Never infer plugin purity, or key on a GPU handle that can be recycled.
+pub(super) fn static_key(
+	effects: &[Effect], image: &Image<'_>, size: [u32;2], native: [u32;2],
+) -> Option<[u8;32]> {
+	use sha2::{Digest,Sha256};
+	let mut active = false;
+	for effect in effects.iter().filter(|e| e.enabled) {
+		if !effect.tracks.is_empty() || !effect.sources.is_empty() { return None; }
+		let kind = effect.type_id.strip_prefix("org.olivevideoeditor.Olive.");
+		match kind {
+			Some("gamma" | "blur" | "saturation" | "invert" | "opacity" | "clamp" |
+				"sharpen" | "ramp" | "tint" | "posterize" | "vignette" | "transform" |
+				"crop" | "flip" | "mirror" | "grade" | "colormatrix") => (),
+			None if matches!(effect.type_id.as_str(), "invert" | "exposure" | "blur" | "saturation") => (),
+			_ => return None,
+		}
+		active = true;
+	}
+	if !active { return None; }
+	let mut hash = Sha256::new();
+	hash.update(b"static-stack");
+	for n in size.into_iter().chain(native) { hash.update(n.to_le_bytes()); }
+	match image {
+		Image::Solid(rgba) => { hash.update([0]); hash.update(rgba); }
+		Image::Shared(data) => { hash.update([1]); hash.update(data); }
+		_ => return None,
+	}
+	hash.update(serde_json::to_vec(effects).ok()?);
+	Some(hash.finalize().into())
+}
+
 pub(super) fn run<'a>(
 	effects: &[Effect],
 	inputs: &BTreeMap<u64, Texture>,

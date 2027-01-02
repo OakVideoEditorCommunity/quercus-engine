@@ -493,19 +493,34 @@ impl Pass<'_> {
 				};
 				routed.insert(*id, tex);
 			}
-			let image = stack::run(
-				&content.effects,
-				&routed,
-				image,
-				size,
-				native,
-				time - scene.layers[i].start,
-				self.gpu,
-			)
-			.map_err(|e| {
-				self.error = Some(e);
-				"effect failed"
-			})?;
+			let cost = bytes(size)? * 4;
+			let cache = self
+				.gpu
+				.filter(|g| !content.effects.is_empty() && g.fits(cost))
+				.and_then(|g| {
+					stack::static_key(&content.effects, &image, size, native).map(|k| (g, k))
+				});
+			let image = if let Some(hit) = cache.and_then(|(g, k)| g.lookup(k)) {
+				Image::Device(hit)
+			} else {
+				let image = stack::run(
+					&content.effects,
+					&routed,
+					image,
+					size,
+					native,
+					time - scene.layers[i].start,
+					self.gpu,
+				)
+				.map_err(|e| {
+					self.error = Some(e);
+					"effect failed"
+				})?;
+				if let (Some((g, key)), Image::Device(buf)) = (cache, &image) {
+					g.remember(key, cost, buf);
+				}
+				image
+			};
 			// Route post-effect, pre-transform layer textures without readback.
 			for id in routed.keys() {
 				if last_use.get(id) == Some(&i) {

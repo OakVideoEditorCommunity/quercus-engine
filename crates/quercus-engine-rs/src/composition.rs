@@ -55,6 +55,15 @@ unsafe extern "C" {
 		dst: *mut f32,
 		capacity: usize,
 	) -> usize;
+	fn quercus_composition_player_pixel(
+		handle: *const c_void,
+		num: i32,
+		den: i32,
+		divider: u32,
+		x: u32,
+		y: u32,
+		dst: *mut u8,
+	) -> usize;
 	fn quercus_composition_player_copy(
 		handle: *const c_void,
 		num: i32,
@@ -237,6 +246,14 @@ impl Player {
 	/// Decode and composite one RGBA8 frame at the requested rational time.
 	pub fn frame(&mut self, [n, d]: [i32; 2]) -> Result<Vec<u8>, String> {
 		self.preview([n, d], 1)
+	}
+	/// Read one straight sRGB pixel at preview resolution on GPU players.
+	pub fn pixel(&mut self, [n, d]: [i32; 2], divider: u32, x: u32, y: u32) -> Option<[u8; 4]> {
+		let mut rgba = [0; 4];
+		(unsafe {
+			quercus_composition_player_pixel(self.0, n, d, divider, x, y, rgba.as_mut_ptr())
+		} == 4)
+			.then_some(rgba)
 	}
 	/// Render at a resolution divider of 1, 2, 4 or 8.
 	pub fn preview(&mut self, [n, d]: [i32; 2], divider: u32) -> Result<Vec<u8>, String> {

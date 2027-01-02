@@ -346,6 +346,34 @@ impl Playback {
 		}
 		Ok(pixels)
 	}
+	/// Sample straight sRGB without reading a full second display frame.
+	pub fn sample_pixel(
+		&mut self,
+		time: Rational,
+		scale: u32,
+		x: u32,
+		y: u32,
+	) -> Result<[u8; 4], String> {
+		if !matches!(scale, 1 | 2 | 4 | 8)
+			|| time.is_nan()
+			|| time.numerator() < 0
+			|| time >= self.project.root.duration
+		{
+			return Err("Invalid sample time or scale".into());
+		}
+		let size = self.project.root.size.map(|v| v.div_ceil(scale));
+		if x >= size[0] || y >= size[1] {
+			return Err("Sample outside image".into());
+		}
+		let gpu = self.gpu.as_ref().ok_or("GPU required for pixel sampling")?;
+		let buf = match &self.canvas {
+			Some((at, div, buf)) if *at == time && *div == scale => buf.clone(),
+			_ => self
+				.project
+				.preview_canvas(time, &mut self.media, gpu, scale)?,
+		};
+		Ok(gpu.pixel(&buf, size, x, y)?)
+	}
 	/// Interleaved stereo at 48 kHz. Start and count are per-channel sample frames.
 	pub fn audio(&mut self, start: i64, count: usize) -> Result<Vec<f32>, String> {
 		if !(0..=i64::MAX / 2).contains(&start) || !(1..=480000).contains(&count) {
@@ -702,6 +730,11 @@ fn preview_reuses_canvas_and_invalidates_on_replace() {
 	let at = Rational::new(0, 1);
 	let a = p.frame(at).unwrap();
 	assert!(p.canvas.is_some());
+	for (x, y) in [(0, 0), (1, 1), (8, 4), (15, 15)] {
+		let i = ((16 * y + x) * 4) as usize;
+		assert_eq!(p.sample_pixel(at, 1, x, y).unwrap(), a[i..i + 4]);
+	}
+	assert!(p.sample_pixel(at, 1, 16, 0).is_err());
 	assert_eq!(p.preview(at, 257).unwrap().len(), 16 * 16 * 16);
 	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 1);
 	p.replace(scene(255), b"{}", 1).unwrap();
@@ -711,6 +744,31 @@ fn preview_reuses_canvas_and_invalidates_on_replace() {
 	p.replace(scene(0), b"{}", 1).unwrap();
 	assert_ne!(a, p.frame(at).unwrap());
 	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 2);
+	let background = |stops: f64, top: u8| {
+		Arc::new(
+			Project::load(
+				serde_json::json!({
+					"version":1,"root":{"size":[16,16],"duration":[2,1],"layers":[
+						{"id":1,"source":{"solid":{"size":[16,16],"rgba":[128,0,0,255]}},
+						 "effects":[{"type_id":"exposure","params":{"stops":stops}}]},
+						{"id":2,"source":{"solid":{"size":[16,16],"rgba":[0,top,0,64]}}}
+					]}
+				})
+				.to_string()
+				.as_bytes(),
+			)
+			.unwrap(),
+		)
+	};
+	p.replace(background(0., 0), b"{}", 1).unwrap();
+	let before = p.frame(at).unwrap();
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 3);
+	p.replace(background(0., 255), b"{}", 1).unwrap();
+	assert_ne!(before, p.frame(at).unwrap());
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 3);
+	p.replace(background(1., 0), b"{}", 1).unwrap();
+	assert_ne!(before, p.frame(at).unwrap());
+	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 4);
 	p.replace(scene(0), b"{}", 0).unwrap();
 	assert_eq!(p.gpu.as_ref().unwrap().node_count(), 0);
 	p.frame(at).unwrap();
