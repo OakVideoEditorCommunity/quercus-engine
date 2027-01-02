@@ -1438,8 +1438,27 @@ impl PluginCache {
 		}
 		let mut bundles = Vec::new();
 		walk_dirs(&canonical, 0, 3, &mut bundles);
+		// Disposable host diagnostics can narrow the normal search, never add
+		// an arbitrary binary. Hex framing keeps newlines in filenames harmless.
+		let probe = env::var_os("QUERCUS_OFX_PROBE").is_some();
+		let only = env::var_os("QUERCUS_OFX_PROBE_ONLY");
 		for bundle in bundles {
+			if !probe {
+				self.load_bundle(&bundle);
+				continue;
+			}
+			if only.as_ref().is_some_and(|path| path != bundle.as_os_str()) {
+				continue;
+			}
+			let name: String = bundle
+				.to_string_lossy()
+				.bytes()
+				.map(|b| format!("{b:02x}"))
+				.collect();
+			let before = self.count();
+			eprintln!("OAK_OFX_BEGIN {name}");
 			self.load_bundle(&bundle);
+			eprintln!("OAK_OFX_END {} {name}", self.count().saturating_sub(before));
 		}
 		Ok(())
 	}
